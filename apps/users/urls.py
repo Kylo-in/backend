@@ -6,6 +6,7 @@ from .views import (
     PasswordResetRequestView,
     PasswordResetConfirmView,
     EmailVerificationView,
+    MeView
 )
 from rest_framework_simplejwt.views import TokenRefreshView, TokenVerifyView
 
@@ -17,6 +18,7 @@ urlpatterns = [
     path("password-reset/", PasswordResetRequestView.as_view(), name="password-reset"),
     path("password-reset/confirm/", PasswordResetConfirmView.as_view(), name="password-reset-confirm"),
     path("verify-email/", EmailVerificationView.as_view(), name="verify-email"),
+    path("me/", MeView.as_view(), name="me"),
 
      # Add JWT endpoints here
     path("token/refresh/", TokenRefreshView.as_view(), name="token_refresh"),

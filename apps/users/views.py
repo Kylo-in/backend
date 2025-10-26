@@ -15,6 +15,7 @@ from .serializers import (
     PasswordResetRequestSerializer,
     PasswordResetConfirmSerializer,
     EmailVerificationSerializer,
+    UserSerializer,
 )
 from .tokens import generate_token_string
 from .services.email_service import send_password_reset_email, send_email_verification
@@ -215,3 +216,15 @@ class LogoutView(APIView):
         response.delete_cookie("access")
         response.delete_cookie("refresh")
         return response
+    
+
+
+# -------------------------------------------------------------------
+# Get Current User Info
+# -------------------------------------------------------------------
+class MeView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        serializer = UserSerializer(request.user)
+        return Response(serializer.data)
