@@ -9,13 +9,14 @@ https://docs.djangoproject.com/en/5.2/topics/settings/
 
 from pathlib import Path
 from datetime import timedelta
-
-
+from dotenv import load_dotenv
+import os
 # ------------------------------------------------------------------------------
 # BASE CONFIGURATION
 # ------------------------------------------------------------------------------
-
+load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent.parent
+GOOGLE_OAUTH_CLIENT_ID = os.getenv('GOOGLE_OAUTH_CLIENT_ID')
 
 
 # ------------------------------------------------------------------------------
@@ -41,6 +42,27 @@ CSRF_TRUSTED_ORIGINS = [
     "http://localhost:5173",
     "http://127.0.0.1:5173",
 ]
+
+# Add these CORS headers specifically for Google OAuth
+CORS_ALLOW_HEADERS = [
+    'accept',
+    'accept-encoding',
+    'authorization',
+    'content-type',
+    'dnt',
+    'origin',
+    'user-agent',
+    'x-csrftoken',
+    'x-requested-with',
+    'sec-fetch-dest',
+    'sec-fetch-mode',
+    'sec-fetch-site',
+]
+
+# Set a more permissive Content Security Policy for development
+CSP_DEFAULT_SRC = ("'self'", "https://accounts.google.com")
+CSP_SCRIPT_SRC = ("'self'", "'unsafe-inline'", "https://accounts.google.com")
+CSP_FRAME_SRC = ("'self'", "https://accounts.google.com")
 
 SESSION_COOKIE_SECURE = not DEBUG
 CSRF_COOKIE_SECURE = not DEBUG
@@ -74,16 +96,18 @@ INSTALLED_APPS = [
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
-
-    # Must be placed before CommonMiddleware
     'corsheaders.middleware.CorsMiddleware',
-
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
+    'apps.users.middleware.FedCMMiddleware',
 ]
+
+SECURE_CROSS_ORIGIN_OPENER_POLICY = None
+X_FRAME_OPTIONS = 'SAMEORIGIN'
+
 
 # ------------------------------------------------------------------------------
 # URL CONFIGURATION

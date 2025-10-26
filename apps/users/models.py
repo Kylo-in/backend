@@ -70,6 +70,9 @@ class User(AbstractBaseUser, PermissionsMixin):
     is_deleted = models.BooleanField(default=False)
     deleted_at = models.DateTimeField(null=True, blank=True)
 
+    # First login tracking 
+    is_first_login = models.BooleanField(default=True)  # 👈 Add this field
+
     # Tracking
     last_login_ip = models.GenericIPAddressField(null=True, blank=True)
     last_login_device = models.CharField(max_length=255, blank=True, null=True)

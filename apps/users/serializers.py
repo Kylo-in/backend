@@ -90,4 +90,4 @@ class EmailVerificationSerializer(serializers.Serializer):
 class UserSerializer(serializers.ModelSerializer):
     class Meta:
         model = User
-        fields = ["id", "email", "full_name", "is_email_verified", "auth_provider"]
+        fields = ["id", "email", "full_name", "is_email_verified", "auth_provider", "is_first_login"]

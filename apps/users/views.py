@@ -1,6 +1,7 @@
 from django.contrib.auth import get_user_model
 from django.utils import timezone
 from django.db import transaction
+from django.conf import settings 
 from rest_framework import generics, status, permissions
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -85,7 +86,10 @@ class LoginView(generics.GenericAPIView):
 # -------------------------------------------------------------------
 # Google Auth
 # -------------------------------------------------------------------
-class GoogleAuthView(generics.GenericAPIView):
+# Create separate views for login and signup
+
+class GoogleLoginView(generics.GenericAPIView):
+    """Google OAuth for existing users only"""
     serializer_class = GoogleAuthSerializer
     permission_classes = [permissions.AllowAny]
 
@@ -100,31 +104,61 @@ class GoogleAuthView(generics.GenericAPIView):
             return Response({"detail": "Invalid Google token"}, status=400)
 
         email = info.get("email", "").lower()
-        google_id = info.get("sub")
-        name = info.get("name")
+        
+        # Check if user exists
+        user = User.objects.filter(email=email).first()
+        if not user:
+            return Response(
+                {"detail": "No account found. Please sign up first."},
+                status=status.HTTP_404_NOT_FOUND
+            )
 
-        user, created = User.objects.get_or_create(
+        # Login existing user
+        tokens = issue_jwt_for_user(user)
+        return Response({
+            "user": {"email": user.email, "full_name": user.full_name},
+            "tokens": tokens
+        })
+
+
+class GoogleSignupView(generics.GenericAPIView):
+    """Google OAuth for new user registration"""
+    serializer_class = GoogleAuthSerializer
+    permission_classes = [permissions.AllowAny]
+
+    def post(self, request):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        id_token_str = serializer.validated_data["id_token"]
+
+        try:
+            info = verify_google_id_token(id_token_str)
+        except Exception:
+            return Response({"detail": "Invalid Google token"}, status=400)
+
+        email = info.get("email", "").lower()
+        
+        # Check if user already exists
+        if User.objects.filter(email=email).exists():
+            return Response(
+                {"detail": "Account already exists. Please sign in instead."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        # Create new user
+        user = User.objects.create(
             email=email,
-            defaults={
-                "auth_provider": User.AUTH_PROVIDER_GOOGLE,
-                "google_id": google_id,
-                "full_name": name,
-                "is_email_verified": True,
-            },
+            auth_provider=User.AUTH_PROVIDER_GOOGLE,
+            google_id=info.get("sub"),
+            full_name=info.get("name"),
+            is_email_verified=True,
         )
 
-        if not created and not user.google_id:
-            user.google_id = google_id
-            user.auth_provider = User.AUTH_PROVIDER_GOOGLE
-            user.save()
-
-        return Response(
-            {
-                "user": {"email": user.email, "full_name": user.full_name},
-                "tokens": issue_jwt_for_user(user),
-            }
-        )
-
+        tokens = issue_jwt_for_user(user)
+        return Response({
+            "user": {"email": user.email, "full_name": user.full_name},
+            "tokens": tokens
+        }, status=status.HTTP_201_CREATED)
 
 # -------------------------------------------------------------------
 # Password Reset Request
@@ -228,3 +262,15 @@ class MeView(APIView):
     def get(self, request):
         serializer = UserSerializer(request.user)
         return Response(serializer.data)
+
+# -------------------------------------------------------------------
+# First Login Complete
+# -------------------------------------------------------------------
+class FirstLoginCompleteView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        user = request.user
+        user.is_first_login = False
+        user.save(update_fields=['is_first_login'])
+        return Response({"detail": "First login marked complete."})
