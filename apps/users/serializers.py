@@ -3,6 +3,9 @@ from django.contrib.auth import authenticate, get_user_model
 from django.utils import timezone
 from .models import PasswordResetToken, EmailVerificationToken
 from .tokens import generate_token_string
+from .utils import is_disposable_email
+from django.conf import settings
+
 
 User = get_user_model()
 
@@ -18,7 +21,14 @@ class RegisterSerializer(serializers.ModelSerializer):
         fields = ["email", "full_name", "password"]
 
     def validate_email(self, value):
-        value = value.lower()
+        value = value.strip().lower()
+
+        # Block disposable domains
+        extra = getattr(settings, "DISPOSABLE_EMAIL_DOMAINS", None)
+        if is_disposable_email(value, extra_denylist=extra):
+            raise serializers.ValidationError("Please enter a valid personal email address.")
+
+        # Existing email check
         if User.objects.filter(email=value).exists():
             raise serializers.ValidationError("Email already registered.")
         return value
