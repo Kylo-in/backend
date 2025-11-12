@@ -20,9 +20,10 @@ urlpatterns = [
 
     # ✅ Authentication (EPIC 1)
     path('api/v1/auth/', include('apps.users.urls')),
-    
-    # path('api/v1/chatbots/', include('apps.chatbots.urls')),
-    # path('api/v1/knowledgebase/', include('apps.knowledgebase.urls')),
-    # path('api/v1/subscriptions/', include('apps.subscriptions.urls')),
-    # path('api/v1/analytics/', include('apps.analytics.urls')),
+
+    # API routes grouped by app
+    path("api/v1/core/", include("apps.core.urls")),
+    path("api/v1/knowledgebase/", include("apps.knowledgebase.urls")),
+    path("api/v1/chatbots/", include("apps.chatbots.urls")),
+
 ]
