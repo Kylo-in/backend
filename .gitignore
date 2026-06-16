@@ -1,0 +1,135 @@
+# -----------------------
+# Python / bytecode
+# -----------------------
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Byte-compiled C extensions
+*.so
+
+# -----------------------
+# Virtual environments
+# -----------------------
+kylovenv/
+venv/
+.env/
+env/
+.venv/
+pyvenv.cfg
+
+# -----------------------
+# Environment / secrets
+# -----------------------
+# Main env file with DB/API keys
+.env
+.env.*
+secrets.json
+instance/
+*.key
+*.pem
+
+# -----------------------
+# Logs / runtime files
+# -----------------------
+*.log
+kylo.log
+celerybeat-schedule
+celerybeat-schedule.*
+celerybeat.pid
+*.pid
+*.sock
+
+# -----------------------
+# Database files
+# -----------------------
+# keep local sqlite out (you use Postgres, but exclude if present)
+*.sqlite3
+db.sqlite3
+
+# -----------------------
+# Django generated
+# -----------------------
+media/
+staticfiles/
+# compiled static files from collectstatic (only ignore if you build them elsewhere)
+static/
+# local settings overrides (if you have settings/local.py)
+*/settings/local.py
+
+# -----------------------
+# Migrations (OPTIONAL)
+# -----------------------
+# Usually you SHOULD commit migrations. If you intentionally want to ignore them:
+# **Not recommended** for collaborative projects. Uncomment only if you know what you're doing.
+# */migrations/*.py
+# !*/migrations/__init__.py
+
+# -----------------------
+# Testing / coverage / caches
+# -----------------------
+.coverage
+coverage/
+htmlcov/
+.tox/
+.pytest_cache/
+.cache/
+nose2-junit.xml
+pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# -----------------------
+# Build / packaging
+# -----------------------
+*.egg-info/
+dist/
+build/
+pip-wheel-metadata/
+wheelhouse/
+
+# -----------------------
+# Editor / OS files
+# -----------------------
+.vscode/
+.idea/
+*.sublime-workspace
+*.sublime-project
+*.swp
+.DS_Store
+Thumbs.db
+
+# -----------------------
+# Node / frontend (if present)
+# -----------------------
+node_modules/
+npm-debug.log
+yarn-error.log
+.next/
+out/
+
+# -----------------------
+# Docker
+# -----------------------
+docker-compose.override.yml
+docker-compose.*.local.yml
+*.env.*.local
+*.dockerignore
+
+# -----------------------
+# Keys, tokens and IDE run configs
+# -----------------------
+*.crt
+*.csr
+*.der
+*.jks
+*.p12
+run/
+
+# -----------------------
+# Added: misc binaries / caches / scratch
+# -----------------------
+*.deb
+.tiktoken_cache/
+.antigravitycli/
+inde.html

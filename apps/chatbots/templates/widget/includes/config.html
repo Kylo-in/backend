@@ -1,0 +1,31 @@
+<!-- apps/chatbots/templates/widget/includes/config.html -->
+<script>
+  // Widget configuration from Django backend.
+  // Every value below is embedded inside a JS string literal, so we run
+  // it through `escapejs` instead of letting Django's default HTML auto-
+  // escape kick in. Without that, an apostrophe in (say) the welcome
+  // message becomes `&#x27;` and renders literally in the chat bubble.
+  window.KYLO_CONFIG = {
+    token:           "{{ token|escapejs }}",
+    wsUrl:           "{{ websocket_url|escapejs }}",
+    restUrl:         "/api/v1/chatbots/widget/{{ token|escapejs }}/message/",
+    botName:         "{{ avatar_name|escapejs }}",
+    botAvatar:       "{{ avatar_url|default:''|escapejs }}",
+    welcomeMessage:  "{{ config.welcome_message|default:'👋 Hi there! How can I help you today?'|escapejs }}",
+    placeholder:     "{{ config.placeholder|default:'Type your message...'|escapejs }}",
+    primaryColor:    "{{ config.primary_color|default:'#6366f1'|escapejs }}",
+    secondaryColor:  "{{ config.secondary_color|default:'#4f46e5'|escapejs }}",
+    headerTextColor: "{{ config.header_text_color|default:'#ffffff'|escapejs }}",
+    theme:           "{{ config.theme|default:'light'|escapejs }}",
+    showBranding:    {{ config.show_branding|default:True|lower }}
+  };
+
+  // Debug logging
+  console.log('🤖 Kylo Widget Config:', {
+    botName:         window.KYLO_CONFIG.botName,
+    botAvatar:       window.KYLO_CONFIG.botAvatar,
+    primaryColor:    window.KYLO_CONFIG.primaryColor,
+    secondaryColor:  window.KYLO_CONFIG.secondaryColor,
+    hasAvatar:       !!window.KYLO_CONFIG.botAvatar
+  });
+</script>

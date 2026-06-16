@@ -1,0 +1,2283 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>{{ config.bot_name|default:chatbot.name }}</title>
+
+  <style>
+    :root {
+      --primary: {{ config.primary_color|default:"#6366f1" }};
+      --primary-soft: {{ config.primary_color|default:"#818cf8" }};
+      --accent: {{ config.secondary_color|default:"#4f46e5" }};
+      --header-text: {{ config.header_text_color|default:"#ffffff" }};
+
+      --bg: #f3f4f6;
+      --bg-elevated: #f8fafc;
+      --surface: #ffffff;
+      --surface-alt: #f8fafc;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --muted: #64748b;
+
+      --user-bubble: linear-gradient(135deg, var(--primary) 0%, var(--accent) 100%);
+      --bot-bubble: #ffffff;
+
+      --shadow: 0 20px 25px -5px rgba(15, 23, 42, 0.2),
+                0 10px 10px -5px rgba(15, 23, 42, 0.15);
+
+      /* Brand-tinted surfaces & glows — derived from --primary so a custom
+         brand color stays consistent everywhere, in light AND dark themes.
+         (color-mix is supported in all current evergreen browsers.) */
+      --primary-a06: color-mix(in srgb, var(--primary) 6%, transparent);
+      --primary-a08: color-mix(in srgb, var(--primary) 8%, transparent);
+      --primary-a10: color-mix(in srgb, var(--primary) 10%, transparent);
+      --primary-a12: color-mix(in srgb, var(--primary) 12%, transparent);
+      --primary-a14: color-mix(in srgb, var(--primary) 14%, transparent);
+      --primary-a16: color-mix(in srgb, var(--primary) 16%, transparent);
+      --primary-a20: color-mix(in srgb, var(--primary) 20%, transparent);
+      --primary-a30: color-mix(in srgb, var(--primary) 30%, transparent);
+      --primary-a40: color-mix(in srgb, var(--primary) 40%, transparent);
+      --glow-primary: 0 6px 18px color-mix(in srgb, var(--primary) 28%, transparent);
+      --glow-primary-strong: 0 10px 26px color-mix(in srgb, var(--primary) 38%, transparent);
+    }
+
+    {% if config.theme == "dark" %}
+    :root {
+      --bg: #020617;
+      --bg-elevated: #020617;
+      --surface: #020617;
+      --surface-alt: #0f172a;
+      --border: #1f2937;
+      --text: #e5e7eb;
+      --muted: #9ca3af;
+      --bot-bubble: #111827;
+    }
+    {% endif %}
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    /* The iframe document must never scroll — only the .messages list does.
+       Without overflow:hidden the card (+ body padding + the slide-up
+       transform) briefly exceeds the iframe height on first open and the
+       browser paints a document scrollbar. */
+    html, body { height: 100%; overflow: hidden; background: transparent; }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      /* Transparent so the iframe shows ONLY the card. A filled body painted a
+         full-size light box behind the card during the open animation (card
+         fades in from opacity 0), which read as a big white flash. */
+      background: transparent;
+      color: var(--text);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      /* No padding — the card fills the iframe edge-to-edge so the host page
+         never shows around it. The iframe element itself supplies the rounded
+         corners + drop shadow that make the widget float. */
+      padding: 0;
+    }
+
+    .chat-root {
+      width: 100%;
+      /* Fill the iframe completely so the opaque card — its background AND its
+         content — appears as one unit. The open animation lives on the iframe
+         element itself (widget.js), so the card here is static and opaque:
+         nothing fades in within the frame to reveal the host page. */
+      max-width: 100%;
+      height: 100%;
+      /* Keep the inner column width change in step with the frame's
+         expand/collapse animation instead of snapping. */
+      transition: max-width 0.32s cubic-bezier(0.16,1,0.3,1);
+    }
+
+    .chat-card {
+      width: 100%;
+      height: 100%;
+      background: var(--surface);
+      /* Match the iframe's corner radius (set in widget.js) so the filled card
+         and the iframe round together — no transparent corner slivers. */
+      border-radius: 16px;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    .header {
+      display: flex;
+      align-items: center;
+      padding: 20px;
+      background: linear-gradient(135deg, var(--primary) 0%, var(--accent) 100%);
+      color: var(--header-text);
+      position: relative;
+      overflow: hidden;
+    }
+
+    .header::before {
+      content: '';
+      position: absolute;
+      top: -50%;
+      right: -50%;
+      width: 200%;
+      height: 200%;
+      background: radial-gradient(circle, rgba(255,255,255,0.12) 0%, transparent 70%);
+      animation: pulse 8s ease-in-out infinite;
+    }
+
+    @keyframes pulse {
+      0%, 100% { transform: scale(1); opacity: 0.5; }
+      50% { transform: scale(1.05); opacity: 0.9; }
+    }
+
+    .avatar-wrapper {
+      position: relative;
+      margin-right: 14px;
+      z-index: 1;
+    }
+
+    .avatar {
+      width: 48px;
+      height: 48px;
+      border-radius: 50%;
+      background: linear-gradient(135deg, #fbbf24 0%, #f97316 100%);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 22px;
+      font-weight: 700;
+      color: #fefce8;
+      overflow: hidden;
+      box-shadow: 0 4px 12px rgba(0,0,0,0.18);
+      border: 3px solid rgba(255,255,255,0.5);
+    }
+
+    .avatar img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+    }
+
+    .status-dot {
+      position: absolute;
+      bottom: 2px;
+      right: 2px;
+      width: 14px;
+      height: 14px;
+      border-radius: 50%;
+      background: #22c55e;
+      border: 3px solid rgba(15,23,42,0.9);
+      box-shadow: 0 0 0 0 rgba(34,197,94,0.8);
+      animation: statusPulse 2s ease-in-out infinite;
+    }
+
+    @keyframes statusPulse {
+      0%, 100% { box-shadow: 0 0 0 0 rgba(34,197,94,0.6); }
+      50% { box-shadow: 0 0 0 6px rgba(34,197,94,0); }
+    }
+
+    .header-text { flex: 1; z-index: 1; }
+
+    .header-name {
+      font-size: 18px;
+      font-weight: 700;
+      line-height: 1.2;
+      letter-spacing: -0.02em;
+    }
+
+    .header-status {
+      font-size: 13px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      opacity: 0.95;
+      font-weight: 500;
+      margin-top: 4px;
+    }
+
+    .header-status-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #22c55e;
+      box-shadow: 0 0 8px rgba(34,197,94,0.7);
+    }
+
+    .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      z-index: 1;
+    }
+
+    .header-btn {
+      border: none;
+      background: rgba(255,255,255,0.18);
+      color: #ffffff;
+      cursor: pointer;
+      width: 34px;
+      height: 34px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 999px;
+      transition: background 0.2s ease, transform 0.2s ease;
+      flex-shrink: 0;
+    }
+
+    .header-btn:hover {
+      background: rgba(255,255,255,0.32);
+    }
+
+    .header-btn:active {
+      transform: scale(0.93);
+    }
+
+    .close-btn {
+      border: none;
+      background: rgba(255,255,255,0.18);
+      color: #ffffff;
+      font-size: 20px;
+      cursor: pointer;
+      width: 34px;
+      height: 34px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 999px;
+      transition: background 0.2s ease, transform 0.2s ease;
+      z-index: 1;
+    }
+
+    .close-btn:hover {
+      background: rgba(255,255,255,0.32);
+    }
+
+    .close-btn:active {
+      transform: scale(0.93);
+    }
+
+    .messages {
+      flex: 1;
+      background: var(--bg-elevated);
+      padding: 20px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      scroll-behavior: smooth;
+      scrollbar-width: thin;
+      scrollbar-color: #cbd5e1 transparent;
+    }
+
+    .messages::-webkit-scrollbar { width: 6px; }
+    .messages::-webkit-scrollbar-track { background: transparent; }
+    .messages::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 10px; }
+    .messages::-webkit-scrollbar-thumb:hover { background: #94a3b8; }
+
+
+    .message-row {
+      display: flex;
+      align-items: flex-end;
+      gap: 10px;
+      animation: messageSlide 0.25s ease-out;
+    }
+
+    @keyframes messageSlide {
+      from { opacity: 0; transform: translateY(10px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    .message-row.user { justify-content: flex-end; }
+
+    /* ── Timestamp + read receipt ─────────────────────────────────── */
+    .message-meta {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 10px;
+      color: var(--muted);
+      margin-top: 3px;
+      animation: fadeIn 0.3s ease-out;
+    }
+
+    .message-row.user .message-meta {
+      justify-content: flex-end;
+      padding-right: 2px;
+    }
+
+    .message-row.bot .message-meta {
+      padding-left: 42px;
+    }
+
+    .read-tick {
+      display: inline-flex;
+      align-items: center;
+      gap: 1px;
+    }
+
+    .read-tick svg {
+      display: block;
+    }
+
+    .message-bubble {
+      max-width: 75%;
+      padding: 11px 15px;
+      border-radius: 18px;
+      font-size: 15px;
+      line-height: 1.5;
+      word-wrap: break-word;
+      display: flex;
+      align-items: center;
+      /* Morph bubble width in lockstep with the iframe expand/collapse so the
+         content doesn't snap while the frame is still animating around it. */
+      transition: max-width 0.32s cubic-bezier(0.16,1,0.3,1);
+    }
+
+    /* ============================================================
+       MARKDOWN RENDERED CONTENT STYLES
+       Applied to .md-content inside bot bubbles
+    ============================================================ */
+    .md-content {
+      width: 100%;
+    }
+
+    /* Block-level elements need normal flow */
+    .message-row.bot .message-bubble {
+      display: block;
+    }
+
+    .md-content p {
+      margin: 0 0 8px 0;
+      white-space: pre-wrap;
+    }
+
+    .md-content p:last-child {
+      margin-bottom: 0;
+    }
+
+    .md-content strong {
+      font-weight: 700;
+    }
+
+    .md-content em {
+      font-style: italic;
+    }
+
+    .md-content code {
+      background: var(--primary-a10);
+      border: 1px solid var(--primary-a20);
+      border-radius: 6px;
+      padding: 1px 5px;
+      font-family: 'Menlo', 'Monaco', 'Courier New', monospace;
+      font-size: 13px;
+      color: var(--primary);
+    }
+
+    /* Dark theme code inline */
+    {% if config.theme == "dark" %}
+    .md-content code {
+      background: var(--primary-a16);
+      border-color: var(--primary-a30);
+      color: #a5b4fc;
+    }
+    {% endif %}
+
+    .md-content pre {
+      background: #1e293b;
+      border-radius: 8px;
+      padding: 12px 14px;
+      overflow-x: auto;
+      margin: 8px 0;
+    }
+
+    .md-content pre code {
+      background: none;
+      border: none;
+      padding: 0;
+      color: #e2e8f0;
+      font-size: 13px;
+      line-height: 1.6;
+    }
+
+    .md-content ul,
+    .md-content ol {
+      padding-left: 18px;
+      margin: 6px 0;
+    }
+
+    .md-content ul { list-style: disc; }
+    .md-content ol { list-style: decimal; }
+
+    .md-content li {
+      margin: 3px 0;
+      line-height: 1.5;
+    }
+
+    .md-content li > ul,
+    .md-content li > ol {
+      margin: 2px 0;
+    }
+
+    .md-content h1,
+    .md-content h2,
+    .md-content h3,
+    .md-content h4 {
+      font-weight: 700;
+      margin: 10px 0 4px 0;
+      line-height: 1.3;
+    }
+
+    .md-content h1 { font-size: 18px; }
+    .md-content h2 { font-size: 16px; }
+    .md-content h3 { font-size: 15px; }
+    .md-content h4 { font-size: 14px; }
+
+    .md-content h1:first-child,
+    .md-content h2:first-child,
+    .md-content h3:first-child {
+      margin-top: 0;
+    }
+
+    .md-content blockquote {
+      border-left: 3px solid var(--primary);
+      margin: 8px 0;
+      padding: 6px 12px;
+      background: var(--primary-a06);
+      border-radius: 0 6px 6px 0;
+      color: var(--muted);
+      font-style: italic;
+    }
+
+    .md-content a {
+      color: var(--primary);
+      text-decoration: underline;
+      text-decoration-color: var(--primary-a40);
+      word-break: break-all;
+    }
+
+    .md-content a:hover {
+      text-decoration-color: var(--primary);
+    }
+
+    .md-content hr {
+      border: none;
+      border-top: 1px solid var(--border);
+      margin: 10px 0;
+    }
+
+    .md-content table {
+      border-collapse: collapse;
+      width: 100%;
+      font-size: 13px;
+      margin: 8px 0;
+    }
+
+    .md-content th,
+    .md-content td {
+      border: 1px solid var(--border);
+      padding: 6px 10px;
+      text-align: left;
+    }
+
+    .md-content th {
+      background: var(--primary-a08);
+      font-weight: 600;
+    }
+
+    /* Streaming: plain text shown while streaming, before full parse */
+    .message-row.bot .message-bubble .streaming-text {
+      white-space: pre-wrap;
+    }
+
+    /* ============================================================ */
+
+    .message-row.bot .message-bubble {
+      background: var(--bot-bubble);
+      border: 1px solid var(--border);
+      box-shadow: 0 1px 2px rgba(15,23,42,0.05), 0 4px 12px rgba(15,23,42,0.05);
+      border-bottom-left-radius: 6px;
+      color: var(--text);
+    }
+
+    .message-row.user .message-bubble {
+      background: var(--user-bubble);
+      color: #f9fafb;
+      border-bottom-right-radius: 6px;
+      box-shadow: 0 4px 14px var(--primary-a20);
+      display: flex;
+      align-items: center;
+    }
+
+    /* ── Error bubble + Retry button ──────────────────────────────── */
+    .message-row.bot .message-bubble.error-bubble {
+      border-color: rgba(239,68,68,0.4);
+    }
+
+    .retry-btn {
+      margin-top: 10px;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      background: linear-gradient(135deg, var(--primary) 0%, var(--accent) 100%);
+      color: #fff;
+      border: none;
+      border-radius: 999px;
+      padding: 7px 14px;
+      font-size: 13px;
+      font-weight: 600;
+      font-family: inherit;
+      cursor: pointer;
+      transition: transform 0.2s ease, box-shadow 0.2s ease;
+    }
+
+    .retry-btn:hover {
+      transform: translateY(-1px);
+      box-shadow: var(--glow-primary);
+    }
+
+    .retry-btn:active { transform: translateY(0); }
+
+    .retry-btn svg { display: block; }
+
+    .typing-dots {
+      display: flex;
+      gap: 4px;
+      padding: 4px 0;
+    }
+
+    .typing-dots span {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--muted);
+      animation: typingPulse 1.4s infinite ease-in-out;
+    }
+
+    .typing-dots span:nth-child(1) { animation-delay: 0s; }
+    .typing-dots span:nth-child(2) { animation-delay: 0.2s; }
+    .typing-dots span:nth-child(3) { animation-delay: 0.4s; }
+
+    @keyframes typingPulse {
+      0%, 60%, 100% { transform: translateY(0); opacity: 0.4; }
+      30% { transform: translateY(-6px); opacity: 1; }
+    }
+
+    /* First-open skeleton — faint shimmering placeholders shown until the real
+       greeting / restored history renders, so the card is never blank. */
+    .skeleton-wrap {
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      padding: 4px 0;
+      animation: skelFade 0.3s ease;
+    }
+    .skeleton-row { display: flex; align-items: flex-end; gap: 10px; }
+    .skeleton-avatar {
+      width: 34px; height: 34px; border-radius: 50%; flex-shrink: 0;
+    }
+    .skeleton-bubble {
+      border-radius: 18px; border-bottom-left-radius: 6px;
+      padding: 14px 16px; display: flex; flex-direction: column; gap: 8px;
+      max-width: 72%;
+    }
+    .skeleton-line { height: 9px; border-radius: 6px; }
+    .skeleton-avatar, .skeleton-bubble, .skeleton-line {
+      background: linear-gradient(100deg,
+        rgba(148,163,184,0.14) 30%,
+        rgba(148,163,184,0.28) 50%,
+        rgba(148,163,184,0.14) 70%);
+      background-size: 200% 100%;
+      animation: skelShimmer 1.3s infinite linear;
+    }
+    @keyframes skelShimmer {
+      0% { background-position: 200% 0; }
+      100% { background-position: -200% 0; }
+    }
+    @keyframes skelFade { from { opacity: 0; } to { opacity: 1; } }
+
+    .quick-replies {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin: 8px 0 0 54px;
+      animation: fadeIn 0.35s ease-out 0.25s both;
+    }
+
+    @keyframes fadeIn {
+      from { opacity: 0; transform: translateY(4px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    .quick-reply {
+      padding: 8px 14px;
+      border-radius: 999px;
+      border: 1px solid var(--primary-a20);
+      font-size: 13px;
+      background: var(--primary-a08);
+      color: var(--primary);
+      cursor: pointer;
+      transition: background 0.2s ease, border-color 0.2s ease, transform 0.2s ease, box-shadow 0.2s ease;
+      font-weight: 500;
+    }
+
+    .quick-reply:hover {
+      background: var(--primary-a14);
+      border-color: var(--primary-soft);
+      transform: translateY(-1px);
+      box-shadow: 0 4px 12px var(--primary-a20);
+    }
+
+    /* ── Suggested prompts (shown on welcome, disappear after first send) ──
+       Styled like the user's own replies: right-aligned pills pinned to the
+       bottom of the thread (margin-top:auto), just above the input. Solid
+       surface fill + neutral text keeps them readable on ANY brand colour
+       (the configured --primary can be light, e.g. light grey), while the
+       border and hover pick up the brand so they still match the theme. */
+    .suggested-prompts {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+      gap: 8px;
+      margin-top: auto;
+      padding: 10px 0 2px 0;
+      animation: fadeIn 0.4s ease-out 0.45s both;
+    }
+
+    .suggested-prompt {
+      max-width: 100%;
+      padding: 9px 15px;
+      border-radius: 999px;
+      border: 1px solid color-mix(in srgb, var(--text) 16%, transparent);
+      font-size: 13.5px;
+      background: var(--surface);
+      color: var(--text);
+      cursor: pointer;
+      transition: background 0.18s ease, border-color 0.18s ease, color 0.18s ease, transform 0.18s ease, box-shadow 0.18s ease;
+      font-weight: 500;
+      text-align: left;
+      line-height: 1.35;
+      box-shadow: 0 1px 2px rgba(15,23,42,0.05);
+    }
+
+    .suggested-prompt:hover {
+      background: var(--primary-a10);
+      border-color: var(--primary);
+      transform: translateY(-1px);
+      box-shadow: 0 4px 12px var(--primary-a20);
+    }
+
+    /* ── Message rating ─────────────────────────────────────────────────── */
+    .rating-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin: 6px 0 0 42px;
+      opacity: 0;
+      transform: translateY(4px);
+      transition: opacity 0.25s ease, transform 0.25s ease;
+      height: 0;
+      overflow: hidden;
+    }
+
+    .rating-row.visible {
+      opacity: 1;
+      transform: translateY(0);
+      height: auto;
+      overflow: visible;
+    }
+
+    .rating-label {
+      font-size: 11px;
+      color: var(--muted);
+      font-weight: 500;
+      white-space: nowrap;
+    }
+
+    .rating-btn {
+      background: none;
+      border: 1.5px solid var(--border);
+      border-radius: 999px;
+      width: 30px;
+      height: 30px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      font-size: 14px;
+      transition: border-color 0.18s ease, background 0.18s ease, transform 0.18s ease;
+      flex-shrink: 0;
+      line-height: 1;
+      padding: 0;
+    }
+
+    .rating-btn:hover {
+      border-color: var(--primary-soft);
+      background: var(--primary-a08);
+      transform: scale(1.1);
+    }
+
+    .rating-btn.selected-up {
+      background: rgba(34,197,94,0.12);
+      border-color: #22c55e;
+    }
+
+    .rating-btn.selected-down {
+      background: rgba(239,68,68,0.1);
+      border-color: #ef4444;
+    }
+
+    .rating-btn.dimmed {
+      opacity: 0.3;
+    }
+
+    .rating-done {
+      font-size: 11px;
+      color: var(--muted);
+      font-style: italic;
+    }
+
+    /* ── Thumbs-down comment box ──────────────────────────────────────────── */
+    .rating-comment-box {
+      margin: 6px 0 0 42px;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 12px 14px;
+      animation: fadeIn 0.2s ease-out;
+      max-width: 320px;
+    }
+
+    .rating-comment-box p {
+      font-size: 12px;
+      color: var(--muted);
+      margin-bottom: 8px;
+      font-weight: 500;
+    }
+
+    .rating-comment-input {
+      width: 100%;
+      border: 1.5px solid var(--border);
+      border-radius: 10px;
+      padding: 8px 10px;
+      font-size: 13px;
+      font-family: inherit;
+      color: var(--text);
+      background: var(--surface);
+      resize: none;
+      outline: none;
+      transition: border-color 0.2s ease;
+      min-height: 60px;
+    }
+
+    .rating-comment-input:focus {
+      border-color: var(--primary-soft);
+      box-shadow: 0 0 0 3px var(--primary-a12);
+    }
+
+    .rating-comment-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      margin-top: 8px;
+    }
+
+    .rating-skip-btn {
+      background: none;
+      border: none;
+      font-size: 12px;
+      color: var(--muted);
+      cursor: pointer;
+      padding: 6px 10px;
+      border-radius: 8px;
+      transition: color 0.2s ease;
+    }
+
+    .rating-skip-btn:hover { color: var(--text); }
+
+    .rating-submit-btn {
+      background: linear-gradient(135deg, var(--primary) 0%, var(--accent) 100%);
+      border: none;
+      border-radius: 8px;
+      padding: 6px 14px;
+      font-size: 12px;
+      font-weight: 600;
+      color: #fff;
+      cursor: pointer;
+      transition: transform 0.2s ease, box-shadow 0.2s ease;
+    }
+
+    .rating-submit-btn:hover {
+      transform: translateY(-1px);
+      box-shadow: var(--glow-primary);
+    }
+
+    .message-avatar {
+      width: 32px;
+      height: 32px;
+      border-radius: 50%;
+      overflow: hidden;
+      background: linear-gradient(135deg, #fbbf24 0%, #f97316 100%);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 16px;
+      font-weight: 700;
+      color: #fefce8;
+      flex-shrink: 0;
+      box-shadow: 0 2px 8px rgba(0,0,0,0.18);
+    }
+
+    .message-avatar img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+    }
+
+    .input-wrapper {
+      border-top: 1px solid var(--border);
+      background: var(--surface);
+      padding: 16px 20px;
+    }
+
+    .input-inner {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      background: var(--surface-alt);
+      border-radius: 24px;
+      padding: 8px 12px 8px 20px;
+      border: 1.5px solid transparent;
+      transition: background 0.2s ease, border-color 0.2s ease, box-shadow 0.2s ease;
+    }
+
+    .input-inner:focus-within {
+      border-color: var(--primary-soft);
+      {% if config.theme == "dark" %}
+      background: #020617;
+      {% else %}
+      background: #ffffff;
+      {% endif %}
+      box-shadow: 0 0 0 3px var(--primary-a16);
+    }
+
+    .input {
+      border: none;
+      background: transparent;
+      resize: none;
+      font-size: 15px;
+      flex: 1;
+      max-height: 100px;
+      outline: none;
+      padding: 6px 0;
+      color: var(--text);
+      font-family: inherit;
+    }
+
+    .input::placeholder { color: var(--muted); }
+
+    .send-btn {
+      border: none;
+      background: linear-gradient(135deg, var(--primary) 0%, var(--accent) 100%);
+      width: 40px;
+      height: 40px;
+      border-radius: 999px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: transform 0.2s ease, box-shadow 0.2s ease, opacity 0.2s ease;
+      box-shadow: var(--glow-primary);
+    }
+
+    .send-btn:hover:not([disabled]) {
+      transform: translateY(-2px) scale(1.04);
+      box-shadow: var(--glow-primary-strong);
+    }
+
+    .send-btn:active:not([disabled]) {
+      transform: translateY(0) scale(1);
+    }
+
+    .send-icon {
+      width: 16px;
+      height: 16px;
+      border-radius: 2px;
+      border: 2.5px solid #ffffff;
+      border-left: none;
+      border-bottom: none;
+      transform: rotate(45deg) translate(1px, -1px);
+    }
+
+    .send-btn[disabled] {
+      opacity: 0.5;
+      cursor: not-allowed;
+      box-shadow: none;
+    }
+
+    .branding {
+      text-align: center;
+      font-size: 12px;
+      color: var(--muted);
+      padding: 10px 0 12px;
+      border-top: 1px solid var(--border);
+      background: var(--surface);
+      font-weight: 500;
+    }
+
+    .branding a {
+      color: var(--primary);
+      text-decoration: none;
+      font-weight: 600;
+      transition: color 0.2s ease;
+    }
+
+    .branding a:hover { color: var(--accent); }
+
+    @media (max-width: 480px) {
+      body { padding: 0; background: var(--surface); }
+      .chat-root { max-width: 100%; height: 100vh; height: 100dvh; }
+      .chat-card { border-radius: 0; box-shadow: none; }
+      .header { padding: 16px; }
+      .avatar { width: 40px; height: 40px; font-size: 18px; border-width: 2px; }
+      .avatar-wrapper { margin-right: 12px; }
+      .status-dot { width: 12px; height: 12px; border-width: 2px; }
+      .header-name { font-size: 16px; }
+      .header-status { font-size: 12px; gap: 4px; }
+      .header-status-dot { width: 7px; height: 7px; }
+      .close-btn { width: 32px; height: 32px; font-size: 22px; }
+      .messages { padding: 16px 12px; gap: 14px; }
+      .message-row { gap: 8px; }
+      .message-bubble { max-width: 82%; padding: 10px 14px; font-size: 14px; border-radius: 16px; }
+      .message-row.bot .message-bubble { border-bottom-left-radius: 4px; }
+      .message-row.user .message-bubble { border-bottom-right-radius: 4px; }
+      .message-avatar { width: 28px; height: 28px; font-size: 14px; }
+      .quick-replies { margin: 6px 0 0 38px; gap: 6px; }
+      .quick-reply { padding: 7px 12px; font-size: 12px; }
+      .input-wrapper { padding: 12px 12px 12px; padding-bottom: max(12px, env(safe-area-inset-bottom)); }
+      .input-inner { padding: 6px 10px 6px 16px; gap: 10px; border-radius: 20px; }
+      .input { font-size: 14px; padding: 5px 0; max-height: 80px; }
+      .send-btn { width: 36px; height: 36px; }
+      .send-icon { width: 14px; height: 14px; }
+      .branding { font-size: 11px; padding: 8px 0 8px; padding-bottom: max(8px, env(safe-area-inset-bottom)); }
+      .messages::-webkit-scrollbar { width: 4px; }
+    }
+
+    @media (max-width: 360px) {
+      .header { padding: 14px 12px; }
+      .avatar { width: 36px; height: 36px; font-size: 16px; }
+      .avatar-wrapper { margin-right: 10px; }
+      .header-name { font-size: 15px; }
+      .header-status { font-size: 11px; }
+      .close-btn { width: 30px; height: 30px; font-size: 20px; }
+      .messages { padding: 14px 10px; gap: 12px; }
+      .message-bubble { max-width: 85%; padding: 9px 12px; font-size: 13px; }
+      .message-avatar { width: 26px; height: 26px; font-size: 13px; }
+      .quick-replies { margin: 6px 0 0 36px; }
+      .quick-reply { padding: 6px 10px; font-size: 11px; }
+      .input-wrapper { padding: 10px; padding-bottom: max(10px, env(safe-area-inset-bottom)); }
+      .input-inner { padding: 5px 8px 5px 14px; gap: 8px; }
+      .input { font-size: 13px; }
+      .send-btn { width: 34px; height: 34px; }
+      .branding { font-size: 10px; padding: 7px 0; padding-bottom: max(7px, env(safe-area-inset-bottom)); }
+    }
+
+    @media (max-width: 812px) and (orientation: landscape) {
+      .chat-root { height: 100vh; }
+      .header { padding: 12px 16px; }
+      .avatar { width: 36px; height: 36px; font-size: 16px; }
+      .messages { padding: 12px; }
+      .input-wrapper { padding: 10px 12px; padding-bottom: max(10px, env(safe-area-inset-bottom)); }
+    }
+
+    @media (min-width: 481px) and (max-width: 768px) {
+      .chat-root { max-width: 500px; height: 700px; }
+    }
+
+    @media (hover: none) and (pointer: coarse) {
+      .quick-reply, .send-btn, .close-btn { min-height: 44px; min-width: 44px; }
+      .quick-reply { padding: 10px 14px; }
+    }
+
+    /* ── Dashboard preview mode (?preview=1) ──────────────────────────────
+       The standalone widget is normally a 420×650 floating card centered on
+       a full page. Inside the dashboard's preview iframe that overflows and
+       clips the header. In preview mode the card fills the frame edge-to-edge
+       — no backdrop, no rounding, no scroll. Production embeds never get this
+       class, so their look is unchanged. */
+    .kylo-preview body {
+      padding: 0;
+      background: var(--surface);
+      display: block;
+      height: 100%;
+    }
+    .kylo-preview .chat-root {
+      max-width: 100%;
+      width: 100%;
+      height: 100%;
+      animation: none;
+    }
+    .kylo-preview .chat-card {
+      border-radius: 0;
+      box-shadow: none;
+      backdrop-filter: none;
+    }
+    /* The inline rail is a passive chat-only preview — hide the widget's own
+       expand/close chrome. (The "on your site" modal uses the real widget.js,
+       which keeps its launcher and controls.) */
+    .kylo-preview #expand-btn,
+    .kylo-preview #close {
+      display: none !important;
+    }
+
+    /* ── Expanded layout ──────────────────────────────────────────────────
+       The expand button grows the OUTER iframe (handled in widget.js). Inside
+       the frame, ONLY the box should grow — the card fills the larger iframe,
+       but message bubbles and text must stay their normal (docked) size and
+       NOT stretch to fill the wider frame.
+       - The first rule cancels the 481–768px media query that otherwise
+         shrinks the card to 500×700 when the iframe is widened.
+       - The second rule caps bubble width so long responses keep a compact,
+         readable column instead of ballooning across the whole width. */
+    body.is-expanded .chat-root {
+      max-width: 100%;
+      height: 100%;
+    }
+
+    body.is-expanded .message-bubble {
+      /* In the wider expanded box, bubbles grow to a comfortable reading
+         width (~70% of the column) but never sprawl edge-to-edge — the 500px
+         cap keeps long replies readable instead of running full-width. */
+      max-width: min(70%, 500px);
+    }
+
+    /* ── Keyboard focus rings (premium + accessible) ──────────────────────
+       Visible only for keyboard users (:focus-visible), so mouse clicks stay
+       clean. The input keeps its own focus-within ring on .input-inner. */
+    .quick-reply:focus-visible,
+    .suggested-prompt:focus-visible,
+    .rating-btn:focus-visible,
+    .retry-btn:focus-visible,
+    .rating-submit-btn:focus-visible,
+    .rating-skip-btn:focus-visible {
+      outline: 2px solid var(--primary);
+      outline-offset: 2px;
+    }
+
+    .header-btn:focus-visible,
+    .close-btn:focus-visible {
+      outline: 2px solid rgba(255,255,255,0.9);
+      outline-offset: 2px;
+    }
+
+    .input:focus-visible { outline: none; }
+
+    /* ── Respect reduced-motion preference ────────────────────────────────
+       Disable the decorative pulses, shimmer, slide-ins and typing bounce for
+       users who ask their OS to minimize motion. */
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.001ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.001ms !important;
+        scroll-behavior: auto !important;
+      }
+    }
+  </style>
+  <script>
+    // Add the preview class as early as possible (before paint) so the
+    // dashboard iframe renders the chat filling the frame with no flash.
+    try {
+      var kp = new URLSearchParams(window.location.search);
+      if (kp.get('preview') === '1') {
+        document.documentElement.classList.add('kylo-preview');
+      }
+    } catch (e) {}
+  </script>
+</head>
+<body>
+  <div class="chat-root">
+    <div class="chat-card">
+      <div class="header">
+        <div class="avatar-wrapper">
+          <div class="avatar">
+            {% if config.bot_avatar %}
+              {% if config.bot_avatar|slice:":4" == "http" %}
+                <img src="{{ config.bot_avatar }}" alt="{{ config.bot_name|default:avatar_name|default:chatbot.name }}" />
+              {% else %}
+                {{ config.bot_avatar }}
+              {% endif %}
+            {% elif avatar_url %}
+              <img src="{{ avatar_url }}" alt="{{ avatar_name|default:chatbot.name }}" />
+            {% else %}
+              {{ config.bot_name|default:avatar_name|default:chatbot.name|first|upper }}
+            {% endif %}
+          </div>
+          <span class="status-dot"></span>
+        </div>
+        <div class="header-text">
+          <div class="header-name">{{ config.bot_name|default:avatar_name|default:chatbot.name }}</div>
+          <div class="header-status">
+            <span class="header-status-dot"></span>
+            Online
+          </div>
+        </div>
+        <div class="header-actions">
+          <button id="expand-btn" class="header-btn" aria-label="Expand chat" title="Expand">
+            <!-- expand icon -->
+            <svg id="expand-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="15 3 21 3 21 9"></polyline>
+              <polyline points="9 21 3 21 3 15"></polyline>
+              <line x1="21" y1="3" x2="14" y2="10"></line>
+              <line x1="3" y1="21" x2="10" y2="14"></line>
+            </svg>
+          </button>
+          <button id="close" class="close-btn" aria-label="Close">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round">
+              <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <div id="messages" class="messages">
+        <div id="skeleton" class="skeleton-wrap" aria-hidden="true">
+          <div class="skeleton-row">
+            <div class="skeleton-avatar"></div>
+            <div class="skeleton-bubble">
+              <div class="skeleton-line" style="width: 180px;"></div>
+              <div class="skeleton-line" style="width: 140px;"></div>
+              <div class="skeleton-line" style="width: 90px;"></div>
+            </div>
+          </div>
+          <div class="skeleton-row">
+            <div class="skeleton-avatar"></div>
+            <div class="skeleton-bubble">
+              <div class="skeleton-line" style="width: 120px;"></div>
+              <div class="skeleton-line" style="width: 160px;"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="input-wrapper">
+        <div class="input-inner">
+          <textarea
+            id="input"
+            class="input"
+            rows="1"
+            placeholder="{{ config.placeholder|default:'Type your message...' }}"
+          ></textarea>
+          <button id="send" class="send-btn" aria-label="Send">
+            <div class="send-icon"></div>
+          </button>
+        </div>
+      </div>
+
+      {% if config.show_branding|default:True %}
+      <div class="branding">
+        Powered by <a href="#" target="_blank">Kylo</a>
+      </div>
+      {% endif %}
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      /* ============================================================
+         MARKDOWN PARSER
+         Handles: bold, italic, inline code, code blocks, headers,
+         unordered/ordered lists, blockquotes, horizontal rules,
+         links, tables, and line breaks.
+         No external dependency — ~80 lines, safe for streaming.
+      ============================================================ */
+      function parseMarkdown(text) {
+        if (!text) return '';
+
+        // Escape HTML in the raw text first to prevent XSS, then we'll
+        // un-escape only the parts we deliberately render as HTML.
+        function escHtml(s) {
+          return s
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;');
+        }
+
+        // Protect fenced code blocks first (```) so inner content isn't parsed
+        var codeBlocks = [];
+        text = text.replace(/```(\w*)\n?([\s\S]*?)```/g, function (_, lang, code) {
+          var idx = codeBlocks.length;
+          var escaped = escHtml(code.trim());
+          var langAttr = lang ? ' class="language-' + lang + '"' : '';
+          codeBlocks.push('<pre><code' + langAttr + '>' + escaped + '</code></pre>');
+          return '\x00CODE' + idx + '\x00';
+        });
+
+        // Protect inline code (`) so inner content isn't parsed
+        var inlineCodes = [];
+        text = text.replace(/`([^`\n]+)`/g, function (_, code) {
+          var idx = inlineCodes.length;
+          inlineCodes.push('<code>' + escHtml(code) + '</code>');
+          return '\x00INLINE' + idx + '\x00';
+        });
+
+        // Escape remaining HTML
+        text = escHtml(text);
+
+        // Headers (must come before bold so ### isn't eaten)
+        text = text.replace(/^#{4}\s+(.+)$/gm, '<h4>$1</h4>');
+        text = text.replace(/^#{3}\s+(.+)$/gm, '<h3>$1</h3>');
+        text = text.replace(/^#{2}\s+(.+)$/gm, '<h2>$1</h2>');
+        text = text.replace(/^#{1}\s+(.+)$/gm, '<h1>$1</h1>');
+
+        // Bold + italic combined: ***text***
+        text = text.replace(/\*\*\*(.+?)\*\*\*/g, '<strong><em>$1</em></strong>');
+        text = text.replace(/___(.+?)___/g, '<strong><em>$1</em></strong>');
+
+        // Bold: **text** or __text__
+        text = text.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+        text = text.replace(/__(.+?)__/g, '<strong>$1</strong>');
+
+        // Italic: *text* or _text_ (careful not to eat list bullets)
+        text = text.replace(/(?<![*_])\*(?![*\s])(.+?)(?<!\s)\*(?![*_])/g, '<em>$1</em>');
+        text = text.replace(/(?<![*_])_(?![_\s])(.+?)(?<!\s)_(?![*_])/g, '<em>$1</em>');
+
+        // Strikethrough: ~~text~~
+        text = text.replace(/~~(.+?)~~/g, '<del>$1</del>');
+
+        // Horizontal rule
+        text = text.replace(/^[-*_]{3,}\s*$/gm, '<hr>');
+
+        // Blockquotes
+        text = text.replace(/^&gt;\s?(.+)$/gm, '<blockquote>$1</blockquote>');
+        // Merge consecutive blockquotes
+        text = text.replace(/<\/blockquote>\n<blockquote>/g, '\n');
+
+        // Links [text](url)
+        text = text.replace(
+          /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
+          '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>'
+        );
+
+        // Tables (simple: | col | col |)
+        text = text.replace(
+          /((?:^\|.+\|\n?)+)/gm,
+          function (block) {
+            var rows = block.trim().split('\n');
+            if (rows.length < 2) return block;
+            var html = '<table>';
+            rows.forEach(function (row, i) {
+              // Skip separator row (|---|---|)
+              if (/^\|[\s\-:]+\|/.test(row)) return;
+              var cells = row.replace(/^\||\|$/g, '').split('|');
+              var tag = (i === 0) ? 'th' : 'td';
+              html += '<tr>' + cells.map(function (c) {
+                return '<' + tag + '>' + c.trim() + '</' + tag + '>';
+              }).join('') + '</tr>';
+            });
+            html += '</table>';
+            return html;
+          }
+        );
+
+        // Lists — process line by line to handle nesting
+        var lines = text.split('\n');
+        var out = [];
+        var inUL = false, inOL = false;
+
+        for (var i = 0; i < lines.length; i++) {
+          var line = lines[i];
+          var ulMatch = line.match(/^(\s*)[-*+]\s+(.+)/);
+          var olMatch = line.match(/^(\s*)\d+\.\s+(.+)/);
+
+          if (ulMatch) {
+            if (!inUL) { out.push('<ul>'); inUL = true; }
+            if (inOL) { out.push('</ol>'); inOL = false; }
+            out.push('<li>' + ulMatch[2] + '</li>');
+          } else if (olMatch) {
+            if (!inOL) { out.push('<ol>'); inOL = true; }
+            if (inUL) { out.push('</ul>'); inUL = false; }
+            out.push('<li>' + olMatch[2] + '</li>');
+          } else {
+            if (inUL) { out.push('</ul>'); inUL = false; }
+            if (inOL) { out.push('</ol>'); inOL = false; }
+            out.push(line);
+          }
+        }
+        if (inUL) out.push('</ul>');
+        if (inOL) out.push('</ol>');
+        text = out.join('\n');
+
+        // Paragraphs: wrap consecutive non-block lines in <p> tags.
+        // Block elements that shouldn't be wrapped:
+        var blockTags = /^<(h[1-6]|ul|ol|li|blockquote|pre|table|tr|th|td|hr|div)/i;
+        var paraLines = text.split('\n');
+        var paraOut = [];
+        var paraBuffer = [];
+
+        function flushPara() {
+          var joined = paraBuffer.join('\n').trim();
+          if (joined) paraOut.push('<p>' + joined + '</p>');
+          paraBuffer = [];
+        }
+
+        for (var j = 0; j < paraLines.length; j++) {
+          var pl = paraLines[j];
+          if (blockTags.test(pl.trim()) || pl.includes('\x00CODE')) {
+            flushPara();
+            paraOut.push(pl);
+          } else if (pl.trim() === '') {
+            flushPara();
+          } else {
+            // Convert single line breaks inside a paragraph to <br> only
+            // when inside a paragraph — preserve natural line breaks
+            paraBuffer.push(pl);
+          }
+        }
+        flushPara();
+        text = paraOut.join('\n');
+
+        // Restore protected blocks
+        text = text.replace(/\x00CODE(\d+)\x00/g, function (_, i) {
+          return codeBlocks[parseInt(i)];
+        });
+        text = text.replace(/\x00INLINE(\d+)\x00/g, function (_, i) {
+          return inlineCodes[parseInt(i)];
+        });
+
+        return text;
+      }
+
+      /* ============================================================
+         WIDGET CORE
+      ============================================================ */
+      var $ = function (id) { return document.getElementById(id); };
+      var msgs = $('messages');
+      var input = $('input');
+      var send = $('send');
+      var close = $('close');
+      var expandBtn = $('expand-btn');
+      var expandIcon = $('expand-icon');
+
+      /* ── Expand / collapse ───────────────────────────────────────── */
+      var isExpanded = false;
+
+      var EXPAND_ICON = '<polyline points="15 3 21 3 21 9"></polyline><polyline points="9 21 3 21 3 15"></polyline><line x1="21" y1="3" x2="14" y2="10"></line><line x1="3" y1="21" x2="10" y2="14"></line>';
+      var COMPRESS_ICON = '<polyline points="4 14 10 14 10 20"></polyline><polyline points="20 10 14 10 14 4"></polyline><line x1="10" y1="14" x2="3" y2="21"></line><line x1="21" y1="3" x2="14" y2="10"></line>';
+
+      function setExpandedLayout(on) {
+        document.body.classList.toggle('is-expanded', !!on);
+      }
+
+      if (expandBtn) {
+        expandBtn.onclick = function () {
+          isExpanded = !isExpanded;
+          expandIcon.innerHTML = isExpanded ? COMPRESS_ICON : EXPAND_ICON;
+          expandBtn.setAttribute('aria-label', isExpanded ? 'Compress chat' : 'Expand chat');
+          expandBtn.setAttribute('title', isExpanded ? 'Compress' : 'Expand');
+          setExpandedLayout(isExpanded);
+          if (window.parent !== window) {
+            window.parent.postMessage({ type: 'kylo_toggle_expand', expanded: isExpanded }, '*');
+          }
+        };
+      }
+
+      var TOKEN = '{{ token }}';
+      var WS_URL = '{{ websocket_url }}';
+      var REST_URL = '/api/v1/chatbots/widget/{{ token }}/message/';
+      var STATUS_URL = '/api/v1/chatbots/widget/{{ token }}/reply-status/';
+      var HISTORY_URL = '/api/v1/chatbots/widget/{{ token }}/history/';
+      var SESSION_KEY = 'kylo_session_id';
+      var CONV_KEY = 'kylo_conv_' + TOKEN;
+
+      /* ── Ephemeral preview / test chat ───────────────────────────
+         When the dashboard opens this widget with ?preview=1&pt=<token>, the
+         chat runs in an ephemeral mode: the backend generates replies but
+         stores nothing, so we keep the transcript here in `historyLog` and
+         replay it on each send. We also skip all persistence (no saved
+         conversation id, no agent-reply history polling). */
+      var _kp = new URLSearchParams(window.location.search);
+      var IS_PREVIEW = _kp.get('preview') === '1';
+      var PREVIEW_TOKEN = _kp.get('pt') || '';
+      var historyLog = [];
+
+      var convId = null;
+      var ws = null;
+      var wsReady = false;
+      var sending = false;
+      var streamingState = null;   // { row, bubble, contentEl, rawText }
+      var wsConnecting = false;
+
+      /* ── Live agent delivery (REST history polling) ───────────────
+         Agent replies posted from the dashboard inbox are persisted, then
+         picked up here by polling /history every POLL_MS and rendered as
+         "Agent" bubbles. WebSocket is disabled (USE_WS=false) in this build
+         so it never errors on customer sites; the consumer code stays ready
+         for a future Channels deployment. */
+      var USE_WS = false;
+      var POLL_MS = 3000;
+      var pollTimer = null;
+      var seenIds = {};
+      var liveNoteShown = false;
+
+      /* ── Session ─────────────────────────────────────────────── */
+      function getSessionId() {
+        try {
+          var s = localStorage.getItem(SESSION_KEY);
+          if (!s) {
+            s = 'session_' + Date.now() + '_' + Math.random().toString(36).substr(2, 9);
+            localStorage.setItem(SESSION_KEY, s);
+          }
+          return s;
+        } catch (e) {
+          return 'session_' + Date.now() + '_' + Math.random().toString(36).substr(2, 9);
+        }
+      }
+
+      var sessionId = getSessionId();
+
+      function restoreConv() {
+        try { convId = localStorage.getItem(CONV_KEY); } catch (e) {}
+      }
+
+      function saveConv() {
+        if (convId) try { localStorage.setItem(CONV_KEY, convId); } catch (e) {}
+      }
+
+      /* ── Scroll ───────────────────────────────────────────────── */
+      function scroll() {
+        requestAnimationFrame(function () { msgs.scrollTop = msgs.scrollHeight; });
+      }
+
+      /* ── Avatar element ─────────────────────────────────────────  */
+      function makeAvatar() {
+        var div = document.createElement('div');
+        div.className = 'message-avatar';
+        {% if config.bot_avatar %}
+          {% if config.bot_avatar|slice:":4" == "http" %}
+            div.innerHTML = '<img src="{{ config.bot_avatar }}" alt="{{ config.bot_name|default:chatbot.name }}" />';
+          {% else %}
+            div.textContent = '{{ config.bot_avatar }}';
+          {% endif %}
+        {% else %}
+          div.textContent = '{{ config.bot_name|default:chatbot.name|first|upper }}';
+        {% endif %}
+        return div;
+      }
+
+      /* ── Render markdown into an element ─────────────────────── */
+      function renderMarkdown(el, text) {
+        el.innerHTML = '<div class="md-content">' + parseMarkdown(text) + '</div>';
+      }
+
+      /* ── Rating ─────────────────────────────────────────────────── */
+      var RATE_URL = '/api/v1/chatbots/widget/' + TOKEN + '/rate/';
+
+      function attachRating(row, messageId) {
+        if (!messageId) return;
+
+        var ratingRow = document.createElement('div');
+        ratingRow.className = 'rating-row';
+        ratingRow.innerHTML =
+          '<span class="rating-label">Was this helpful?</span>' +
+          '<button class="rating-btn" data-r="up" title="Helpful">👍</button>' +
+          '<button class="rating-btn" data-r="down" title="Not helpful">👎</button>';
+
+        var upBtn   = ratingRow.querySelector('[data-r="up"]');
+        var downBtn = ratingRow.querySelector('[data-r="down"]');
+
+        function submitRating(rating, comment) {
+          fetch(RATE_URL, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ message_id: messageId, rating: rating, comment: comment || '' })
+          }).catch(function () {});  // silent fail — rating is best-effort
+        }
+
+        function markDone(rating) {
+          ratingRow.innerHTML =
+            '<span class="rating-done">' +
+            (rating === 'up' ? '👍 Thanks for the feedback!' : '👎 Thanks, we\'ll work on it.') +
+            '</span>';
+        }
+
+        upBtn.onclick = function () {
+          submitRating('up', '');
+          markDone('up');
+          // Remove any open comment box
+          var cb = row.nextSibling;
+          if (cb && cb.classList && cb.classList.contains('rating-comment-box')) cb.remove();
+        };
+
+        downBtn.onclick = function () {
+          // Visual: select down, dim up
+          downBtn.classList.add('selected-down');
+          upBtn.classList.add('dimmed');
+
+          // Remove any existing comment box first
+          var existingCb = row.nextSibling;
+          if (existingCb && existingCb.classList && existingCb.classList.contains('rating-comment-box')) {
+            existingCb.remove();
+          }
+
+          // Show comment box
+          var cb = document.createElement('div');
+          cb.className = 'rating-comment-box';
+          cb.innerHTML =
+            '<p>What could be improved? (optional)</p>' +
+            '<textarea class="rating-comment-input" placeholder="Tell us more..." rows="2"></textarea>' +
+            '<div class="rating-comment-actions">' +
+              '<button class="rating-skip-btn">Skip</button>' +
+              '<button class="rating-submit-btn">Send feedback</button>' +
+            '</div>';
+
+          var textarea   = cb.querySelector('.rating-comment-input');
+          var skipBtn    = cb.querySelector('.rating-skip-btn');
+          var submitBtn  = cb.querySelector('.rating-submit-btn');
+
+          skipBtn.onclick = function () {
+            submitRating('down', '');
+            cb.remove();
+            markDone('down');
+          };
+
+          submitBtn.onclick = function () {
+            submitRating('down', textarea.value.trim());
+            cb.remove();
+            markDone('down');
+          };
+
+          // Insert the comment box right after the rating row.
+          ratingRow.parentNode.insertBefore(cb, ratingRow.nextSibling);
+
+          scroll();
+        };
+
+        // Insert after the message row
+        row.parentNode.insertBefore(ratingRow, row.nextSibling);
+
+        // Streaming has already finished — reveal the rating right away and
+        // scroll it into view so the user never has to scroll down to find it.
+        requestAnimationFrame(function () {
+          ratingRow.classList.add('visible');
+          scroll();
+        });
+      }
+
+      /* ── Time helper ─────────────────────────────────────────── */
+      function formatTime(date) {
+        var h = date.getHours();
+        var m = date.getMinutes();
+        var ampm = h >= 12 ? 'PM' : 'AM';
+        h = h % 12 || 12;
+        return h + ':' + (m < 10 ? '0' : '') + m + ' ' + ampm;
+      }
+
+      /* ── Add message ─────────────────────────────────────────── */
+      function clearSkeleton() {
+        var sk = document.getElementById('skeleton');
+        if (sk) sk.remove();
+      }
+
+      function addMsg(role, text, isTyping) {
+        clearSkeleton();
+        var row = document.createElement('div');
+        row.className = 'message-row ' + role;
+        var bubble = document.createElement('div');
+        bubble.className = 'message-bubble';
+
+        if (role === 'bot' && isTyping) {
+          var dots = document.createElement('div');
+          dots.className = 'typing-dots';
+          dots.innerHTML = '<span></span><span></span><span></span>';
+          bubble.appendChild(dots);
+          streamingState = { row: row, bubble: bubble, rawText: '', messageId: null };
+        } else if (role === 'bot') {
+          renderMarkdown(bubble, text);
+        } else {
+          bubble.textContent = text;
+        }
+
+        if (role === 'bot') {
+          row.appendChild(makeAvatar());
+          row.appendChild(bubble);
+        } else {
+          row.appendChild(bubble);
+        }
+
+        msgs.appendChild(row);
+
+        // ── Timestamp + read receipt ──────────────────────────────
+        if (!isTyping) {
+          var meta = document.createElement('div');
+          meta.className = 'message-meta';
+          var timeStr = formatTime(new Date());
+
+          if (role === 'user') {
+            // Sent tick (single grey → double blue after bot replies)
+            meta.innerHTML =
+              '<span>' + timeStr + '</span>' +
+              '<span class="read-tick" title="Sent">' +
+                '<svg width="14" height="10" viewBox="0 0 14 10" fill="none">' +
+                  '<path d="M1 5L4.5 8.5L9 3" stroke="#94a3b8" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>' +
+                '</svg>' +
+              '</span>';
+            // Mark as "Read" after bot responds
+            row._readTickEl = meta.querySelector('.read-tick');
+          } else {
+            meta.innerHTML = '<span>' + timeStr + '</span>';
+          }
+
+          msgs.appendChild(meta);
+          row._metaEl = meta;
+        }
+
+        scroll();
+        return { row: row, bubble: bubble };
+      }
+
+      /* ── Mark last user message as read (called when bot responds) ── */
+      function markLastUserMsgRead() {
+        var rows = msgs.querySelectorAll('.message-row.user');
+        if (!rows.length) return;
+        var lastRow = rows[rows.length - 1];
+        if (lastRow && lastRow._readTickEl) {
+          lastRow._readTickEl.innerHTML =
+            '<svg width="18" height="10" viewBox="0 0 18 10" fill="none">' +
+              '<path d="M1 5L4.5 8.5L9 3" stroke="#6366f1" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>' +
+              '<path d="M6 5L9.5 8.5L14 3" stroke="#6366f1" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>' +
+            '</svg>';
+          lastRow._readTickEl.title = 'Read';
+        }
+      }
+
+      /* ── Stream text character-by-character with markdown re-render ── */
+      function streamText(fullText, onComplete) {
+        if (!streamingState) return;
+
+        var bubble = streamingState.bubble;
+        // Clear typing dots immediately — show text right away
+        bubble.innerHTML = '';
+
+        var i = 0;
+        var batchSize = 4;   // render N chars per tick for smooth but fast output
+
+        function tick() {
+          if (!streamingState) return;  // aborted
+          if (i >= fullText.length) {
+            // Final render: full markdown parse when streaming is done
+            renderMarkdown(bubble, fullText);
+            streamingState = null;
+            scroll();
+            if (typeof onComplete === 'function') onComplete();
+            return;
+          }
+
+          var end = Math.min(i + batchSize, fullText.length);
+          streamingState.rawText = fullText.slice(0, end);
+
+          // During streaming, show raw text (avoids broken markdown mid-stream)
+          // but apply safe inline formatting that won't break mid-word
+          renderMarkdown(bubble, streamingState.rawText);
+
+
+          i = end;
+          scroll();
+          requestAnimationFrame(tick);
+        }
+
+        requestAnimationFrame(tick);
+      }
+
+      /* ── Update streaming bubble directly (for WS delta events) ─ */
+      function updateStreamDelta(deltaText) {
+        if (!streamingState) return;
+        streamingState.rawText += deltaText;
+        streamingState.bubble.innerHTML = '<span class="streaming-text">' +
+          streamingState.rawText
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;') +
+          '</span>';
+        scroll();
+      }
+
+      /* ── Finalize streaming bubble with full markdown parse ─────── */
+      function finalizeStream(fullText, messageId) {
+        if (!streamingState) return;
+        var row    = streamingState.row;
+        var bubble = streamingState.bubble;
+        var mid    = messageId || streamingState.messageId;
+        renderMarkdown(bubble, fullText || streamingState.rawText);
+
+        // Add timestamp for bot message now that it's finalized
+        var meta = document.createElement('div');
+        meta.className = 'message-meta';
+        meta.innerHTML = '<span>' + formatTime(new Date()) + '</span>';
+        row.parentNode.insertBefore(meta, row.nextSibling);
+
+        streamingState = null;
+        scroll();
+
+        // Mark last user msg as read
+        markLastUserMsgRead();
+
+        // Attach rating buttons after streaming completes
+        if (mid) attachRating(row, mid);
+      }
+
+      /* ── Quick replies (dynamic, from flow nodes) ──────────── */
+      function showQuickReplies(replies) {
+        // Remove any existing quick-reply row
+        var existing = msgs.querySelector('.quick-replies');
+        if (existing) existing.remove();
+
+        if (!replies || !replies.length) return;
+
+        var div = document.createElement('div');
+        div.className = 'quick-replies';
+        replies.forEach(function (t) {
+          if (!t) return;
+          var btn = document.createElement('button');
+          btn.className = 'quick-reply';
+          btn.textContent = t;
+          btn.onclick = function () {
+            // Remove ALL quick-reply rows once user picks one
+            msgs.querySelectorAll('.quick-replies').forEach(function (el) { el.remove(); });
+            sendText(t);
+          };
+          div.appendChild(btn);
+        });
+        msgs.appendChild(div);
+        scroll();
+      }
+
+      /* ── Suggested prompts (from template, shown on welcome) ──────── */
+      var SUGGESTED_PROMPTS      = {{ suggested_prompts|default:"[]"|safe }};
+      var WELCOME_QUICK_REPLIES  = {{ flow_quick_replies|default:"[]"|safe }};
+      var suggestedPromptsShown  = false;
+
+      function showSuggestedPrompts() {
+        // Flow quick replies take priority over template suggested prompts
+        if (WELCOME_QUICK_REPLIES.length) {
+          showQuickReplies(WELCOME_QUICK_REPLIES);
+          return;
+        }
+        if (!SUGGESTED_PROMPTS.length || suggestedPromptsShown) return;
+        suggestedPromptsShown = true;
+
+        var container = document.createElement('div');
+        container.className = 'suggested-prompts';
+        container.id = 'suggested-prompts-container';
+
+        SUGGESTED_PROMPTS.forEach(function (prompt) {
+          var btn = document.createElement('button');
+          btn.className = 'suggested-prompt';
+          btn.textContent = prompt;
+          btn.onclick = function () {
+            // Remove all suggested prompts once user picks one
+            var el = document.getElementById('suggested-prompts-container');
+            if (el) el.remove();
+            sendText(prompt);
+          };
+          container.appendChild(btn);
+        });
+
+        msgs.appendChild(container);
+        scroll();
+      }
+
+      function quickReplies() {
+        showSuggestedPrompts();
+      }
+
+      // Suggested prompts are also dismissed inside sendText() on first manual send
+
+      /* ── Sending state ───────────────────────────────────────── */
+      function setSending(s) {
+        sending = s;
+        send.disabled = s;
+      }
+
+      /* ── REST fallback ────────────────────────────────────────── */
+      function restAPI(text) {
+        var body = { message: text, session_id: sessionId };
+        if (IS_PREVIEW) {
+          // Ephemeral: send the signed token + client-held history, never a
+          // conversation id (there's no stored conversation to resume).
+          body.preview = true;
+          if (PREVIEW_TOKEN) body.preview_token = PREVIEW_TOKEN;
+          body.history = historyLog.slice(-20);
+        } else if (convId) {
+          body.conversation_id = convId;
+        }
+
+        return fetch(REST_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body)
+        }).then(function (res) {
+          if (!res.ok) throw new Error('Network error');
+          return res.json();
+        }).then(function (data) {
+          // In preview mode conversation_id is a sentinel ('preview') — ignore it.
+          if (data.conversation_id && !IS_PREVIEW) { convId = data.conversation_id; saveConv(); }
+          // Return full data object so caller can access quick_replies etc.
+          return data;
+        });
+      }
+
+      /* ── Poll for an async (Celery-generated) reply ───────────────
+         After the message endpoint returns 202 + task_id, the reply is being
+         produced by a worker. Poll the status endpoint until it's ready. */
+      function pollReply(taskId, attempt) {
+        attempt = attempt || 0;
+        var MAX_ATTEMPTS = 90;   // ~90s ceiling
+        var DELAY_MS = 1000;
+        function again() {
+          return new Promise(function (resolve) {
+            setTimeout(function () { resolve(pollReply(taskId, attempt + 1)); }, DELAY_MS);
+          });
+        }
+        if (attempt > MAX_ATTEMPTS) {
+          return Promise.resolve({ response: 'Sorry, that took too long. Please try again.' });
+        }
+        return fetch(STATUS_URL + '?task_id=' + encodeURIComponent(taskId))
+          .then(function (r) { return r.ok ? r.json() : null; })
+          .then(function (d) {
+            if (!d) return again();
+            if (d.status === 'ready') return d;
+            if (d.status === 'error') return { response: d.response || 'Sorry, something went wrong.' };
+            return again();   // still pending
+          })
+          .catch(function () { return again(); });
+      }
+
+      /* ── Agent bubble (human reply, left-aligned like the bot) ──── */
+      function addAgentMsg(text) {
+        var row = document.createElement('div');
+        row.className = 'message-row bot';
+        var bubble = document.createElement('div');
+        bubble.className = 'message-bubble';
+        renderMarkdown(bubble, text);
+        row.appendChild(makeAvatar());
+        row.appendChild(bubble);
+        msgs.appendChild(row);
+
+        var meta = document.createElement('div');
+        meta.className = 'message-meta';
+        meta.innerHTML =
+          '<span style="font-weight:600;color:#6366f1;">Agent</span>' +
+          '<span>· ' + formatTime(new Date()) + '</span>';
+        msgs.appendChild(meta);
+        scroll();
+      }
+
+      /* ── Centered system note (e.g. "you're chatting with a person") ── */
+      function addSystemNote(text) {
+        var note = document.createElement('div');
+        note.className = 'message-meta';
+        note.style.justifyContent = 'center';
+        note.style.textAlign = 'center';
+        note.style.opacity = '0.8';
+        note.style.margin = '6px 0';
+        note.textContent = text;
+        msgs.appendChild(note);
+        scroll();
+      }
+
+      /* ── History polling: surfaces agent (human) replies live ───── */
+      function handleAgentMessages(messages, opts) {
+        var seedOnly = opts && opts.seedOnly;
+        for (var i = 0; i < messages.length; i++) {
+          var m = messages[i];
+          if (!m || !m.id) continue;
+          if (seenIds[m.id]) continue;
+          seenIds[m.id] = true;
+          if (seedOnly) continue;          // mark-as-seen pass, don't render
+          if (m.role === 'agent') {
+            // A human is replying — drop any lingering AI typing indicator.
+            if (streamingState) { streamingState.row.remove(); streamingState = null; setSending(false); }
+            if (!liveNoteShown) { addSystemNote('You’re now chatting with our team.'); liveNoteShown = true; }
+            addAgentMsg(m.content);
+          }
+        }
+      }
+
+      function fetchHistory() {
+        if (!convId) return Promise.resolve(null);
+        return fetch(HISTORY_URL + '?conversation_id=' + encodeURIComponent(convId))
+          .then(function (r) { return r.ok ? r.json() : null; })
+          .catch(function () { return null; });
+      }
+
+      // Seed pass: mark all existing messages as seen WITHOUT rendering, so we
+      // only surface agent replies that arrive AFTER the widget loads.
+      function seedSeen() {
+        return fetchHistory().then(function (d) {
+          if (d && d.messages) handleAgentMessages(d.messages, { seedOnly: true });
+        });
+      }
+
+      function pollHistory() {
+        fetchHistory().then(function (d) {
+          if (d && d.messages) handleAgentMessages(d.messages, { seedOnly: false });
+        });
+      }
+
+      function startPolling() {
+        if (pollTimer) return;
+        pollTimer = setInterval(pollHistory, POLL_MS);
+      }
+
+      /* ── WebSocket (disabled unless USE_WS) ─────────────────────── */
+      function connectWS() {
+        if (!USE_WS) return;
+        if (wsConnecting || (ws && ws.readyState <= 1)) return;
+        wsConnecting = true;
+
+        try { ws = new WebSocket(WS_URL); } catch (e) { wsConnecting = false; return; }
+
+        ws.addEventListener('open', function () {
+          wsReady = true;
+          wsConnecting = false;
+
+          // Resume existing conversation so the server has context loaded
+          if (convId) {
+            ws.send(JSON.stringify({ type: 'resume', conversation_id: convId }));
+          }
+
+          // ── WARM-UP PING ─────────────────────────────────────────
+          // Send a no-op ping immediately after connect so the Django
+          // Channels consumer is fully initialized and the OpenAI client
+          // is imported before the user sends their first real message.
+          // The consumer must handle type="ping" gracefully (no-op reply).
+          ws.send(JSON.stringify({ type: 'ping' }));
+        });
+
+        ws.onmessage = function (e) {
+          try {
+            var data = JSON.parse(e.data);
+
+            // Ignore pong / ping ack
+            if (data.type === 'pong' || data.type === 'ping_ack') return;
+
+            if (data.type === 'error') {
+              setSending(false);
+              if (streamingState) { streamingState.row.remove(); streamingState = null; }
+              addMsg('bot', data.message || 'Sorry, an error occurred.');
+              return;
+            }
+
+            if (data.type === 'subscription_error') {
+              setSending(false);
+              if (streamingState) { streamingState.row.remove(); streamingState = null; }
+              addMsg('bot', data.message || 'Service unavailable. Please try again later.');
+              return;
+            }
+
+            if (data.type === 'message_start') {
+              setSending(false);
+              if (data.conversation_id) { convId = data.conversation_id; saveConv(); }
+              // Store message_id early if provided at start
+              if (data.message_id && streamingState) streamingState.messageId = data.message_id;
+            } else if (data.type === 'message_delta') {
+              if (data.content && streamingState) {
+                updateStreamDelta(data.content);
+              }
+            } else if (data.type === 'message') {
+              setSending(false);
+              if (data.conversation_id) { convId = data.conversation_id; saveConv(); }
+
+              var content   = data.content || '';
+              var msgId     = data.message_id || null;
+
+              if (streamingState) {
+                // Store message_id so finalizeStream can use it
+                if (msgId) streamingState.messageId = msgId;
+                // If we have accumulated delta text, finalize with markdown
+                if (streamingState.rawText) {
+                  finalizeStream(content || streamingState.rawText, msgId);
+                } else {
+                  // No deltas came through — animate the full response, then
+                  // attach the rating the instant streaming finishes.
+                  var _row = streamingState ? streamingState.row : null;
+                  streamText(content, function () {
+                    if (msgId && _row) attachRating(_row, msgId);
+                  });
+                }
+              } else {
+                // No streaming state (edge case): create a new bot message
+                var newMsg = addMsg('bot', '', true);
+                streamText(content, function () {
+                  if (msgId) attachRating(newMsg.row, msgId);
+                });
+              }
+
+              // ── Render quick-reply buttons from flow nodes ──────────
+              if (data.quick_replies && data.quick_replies.length) {
+                // Small delay so the text animation finishes first
+                setTimeout(function () {
+                  showQuickReplies(data.quick_replies);
+                }, 300);
+              }
+            }
+          } catch (err) {
+            console.error('WS parse error:', err);
+            setSending(false);
+            if (streamingState) { streamingState.row.remove(); streamingState = null; }
+            addMsg('bot', 'Sorry, something went wrong.');
+          }
+        };
+
+        ws.onclose = ws.onerror = function () {
+          wsReady = false;
+          wsConnecting = false;
+          ws = null;
+        };
+      }
+
+      /* ── Error bubble with Retry ──────────────────────────────────
+         A failed send keeps the user's message in the thread and offers a
+         Retry button that re-dispatches the same text — without adding a
+         duplicate user bubble. */
+      function addErrorRetry(originalText) {
+        clearSkeleton();
+        var row = document.createElement('div');
+        row.className = 'message-row bot';
+        var bubble = document.createElement('div');
+        bubble.className = 'message-bubble error-bubble';
+        bubble.innerHTML =
+          '<div class="md-content"><p>Sorry, something went wrong.</p></div>' +
+          '<button class="retry-btn" type="button" aria-label="Retry sending">' +
+            '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">' +
+              '<polyline points="23 4 23 10 17 10"></polyline>' +
+              '<path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>' +
+            '</svg>Retry</button>';
+        row.appendChild(makeAvatar());
+        row.appendChild(bubble);
+        msgs.appendChild(row);
+
+        bubble.querySelector('.retry-btn').onclick = function () {
+          row.remove();
+          deliver(originalText);
+        };
+        scroll();
+      }
+
+      /* ── Send a message ──────────────────────────────────────── */
+      function sendText(text) {
+        var t = (text || '').trim();
+        if (!t || sending) return;
+
+        // Dismiss suggested prompts on first real send
+        var sp = document.getElementById('suggested-prompts-container');
+        if (sp) sp.remove();
+
+        addMsg('user', t);
+        input.value = '';
+        input.style.height = 'auto';
+        scroll();
+
+        deliver(t);
+      }
+
+      /* ── Deliver a message to the backend (also used by Retry) ── */
+      function deliver(t) {
+        setSending(true);
+        addMsg('bot', '', true);   // typing indicator
+
+        // Try WS first; fall back to REST if not ready
+        if (ws && wsReady) {
+          try {
+            ws.send(JSON.stringify({
+              type: 'message',
+              content: t,
+              conversation_id: convId,
+              session_id: sessionId
+            }));
+            return;
+          } catch (err) {
+            console.error('WS send failed, falling back to REST:', err);
+          }
+        }
+
+        // ── REST path ────────────────────────────────────────────
+        // The AI reply is generated off-request: /message/ returns 202 +
+        // task_id and we poll /reply-status/. (Preview + the broker-down inline
+        // fallback return the reply directly, handled by the same chain.)
+        restAPI(t).then(function (data) {
+          // Agent has taken over: backend ran no AI. Drop the typing
+          // indicator and let history polling surface the human's reply.
+          if (data && data.human_active) {
+            setSending(false);
+            if (streamingState) { streamingState.row.remove(); streamingState = null; }
+            if (!liveNoteShown) { addSystemNote('You’re now chatting with our team.'); liveNoteShown = true; }
+            startPolling();
+            return null;
+          }
+          // Async reply being generated by a worker — keep the typing
+          // indicator and poll until it's ready.
+          if (data && data.pending && data.task_id) {
+            return pollReply(data.task_id);
+          }
+          // Synchronous reply (preview, or inline fallback).
+          return data;
+        }).then(function (data) {
+          if (data === null || data === undefined) return;
+          setSending(false);
+
+          var reply = typeof data === 'string' ? data : (data.response || '');
+          var msgId = data && data.message_id ? data.message_id : null;
+          var _stateRow = streamingState ? streamingState.row : null;
+
+          // Preview keeps its own transcript (backend stores nothing).
+          if (IS_PREVIEW) {
+            historyLog.push({ role: 'user', content: t });
+            if (reply) historyLog.push({ role: 'assistant', content: reply });
+          }
+
+          if (reply) {
+            streamText(reply, function () {
+              if (msgId && _stateRow) attachRating(_stateRow, msgId);
+            });
+          } else if (streamingState) {
+            // No text came back — remove the dangling typing indicator.
+            streamingState.row.remove(); streamingState = null;
+          }
+
+          // Show quick-reply buttons from flow nodes
+          if (data && data.quick_replies && data.quick_replies.length) {
+            setTimeout(function () { showQuickReplies(data.quick_replies); }, 300);
+          }
+        }).catch(function () {
+          setSending(false);
+          if (streamingState) { streamingState.row.remove(); streamingState = null; }
+          addErrorRetry(t);
+        });
+      }
+
+      /* ── Event listeners ─────────────────────────────────────── */
+      send.onclick = function () { sendText(input.value); };
+
+      input.onkeydown = function (e) {
+        if (e.key === 'Enter' && !e.shiftKey) {
+          e.preventDefault();
+          sendText(input.value);
+        }
+      };
+
+      input.oninput = function () {
+        input.style.height = 'auto';
+        input.style.height = Math.min(input.scrollHeight, 100) + 'px';
+      };
+
+      close.onclick = function () {
+        if (window.parent !== window) {
+          window.parent.postMessage({ type: 'kylo_close' }, '*');
+        } else {
+          window.close();
+        }
+      };
+
+      /* ── Live config updates ─────────────────────────────────── */
+      window.addEventListener('message', function (event) {
+        if (event.data && event.data.type === 'kylo_set_expanded') {
+          isExpanded = !!event.data.expanded;
+          if (expandIcon) expandIcon.innerHTML = isExpanded ? COMPRESS_ICON : EXPAND_ICON;
+          setExpandedLayout(isExpanded);
+          return;
+        }
+        if (!event.data || event.data.type !== 'kylo_update_config' || !event.data.config) return;
+
+        var c = event.data.config;
+        var root = document.documentElement;
+
+        if (c.primary_color) {
+          root.style.setProperty('--primary', c.primary_color);
+          root.style.setProperty('--primary-soft', c.primary_color);
+        }
+        if (c.secondary_color) root.style.setProperty('--accent', c.secondary_color);
+        else if (c.button_color) root.style.setProperty('--accent', c.button_color);
+        else if (c.primary_color) root.style.setProperty('--accent', c.primary_color);
+
+        if (c.header_text_color) root.style.setProperty('--header-text', c.header_text_color);
+
+        if (c.theme === 'dark') {
+          root.style.setProperty('--bg', '#020617');
+          root.style.setProperty('--bg-elevated', '#020617');
+          root.style.setProperty('--surface', '#020617');
+          root.style.setProperty('--surface-alt', '#0f172a');
+          root.style.setProperty('--border', '#1f2937');
+          root.style.setProperty('--text', '#e5e7eb');
+          root.style.setProperty('--muted', '#9ca3af');
+          root.style.setProperty('--bot-bubble', '#111827');
+        } else if (c.theme === 'light') {
+          root.style.setProperty('--bg', '#f3f4f6');
+          root.style.setProperty('--bg-elevated', '#f8fafc');
+          root.style.setProperty('--surface', '#ffffff');
+          root.style.setProperty('--surface-alt', '#f8fafc');
+          root.style.setProperty('--border', '#e2e8f0');
+          root.style.setProperty('--text', '#0f172a');
+          root.style.setProperty('--muted', '#64748b');
+          root.style.setProperty('--bot-bubble', '#ffffff');
+        }
+
+        if (c.bot_name) {
+          var nameEl = document.querySelector('.header-name');
+          if (nameEl) nameEl.textContent = c.bot_name;
+        }
+
+        if (c.bot_avatar !== undefined) {
+          document.querySelectorAll('.avatar, .message-avatar').forEach(function (el) {
+            if (c.bot_avatar && c.bot_avatar.startsWith('http')) {
+              el.innerHTML = '<img src="' + c.bot_avatar + '" alt="Avatar" />';
+            } else if (c.bot_avatar) {
+              el.textContent = c.bot_avatar;
+            }
+          });
+        }
+
+        if (c.placeholder) input.placeholder = c.placeholder;
+
+        var branding = document.querySelector('.branding');
+        if (branding) branding.style.display = c.show_branding === false ? 'none' : 'block';
+      });
+
+      /* ── Bootstrap ───────────────────────────────────────────── */
+      // Preview/test chats are ephemeral: no stored conversation to restore and
+      // no agent-reply polling (nothing is persisted server-side).
+      if (!IS_PREVIEW) {
+        restoreConv();
+
+        // Real-time agent replies via REST history polling. Seed the "seen" set
+        // with any existing messages (so we only surface NEW agent replies),
+        // then start the poll loop. WebSocket stays disabled (USE_WS=false).
+        seedSeen().then(startPolling);
+        connectWS();  // no-op unless USE_WS is enabled
+      }
+
+      // Show welcome message.
+      // `escapejs` is the right filter here — the value lives inside a JS
+      // string literal, so Django's default HTML auto-escape turns `'` into
+      // `&#x27;` which then renders literally in the chat bubble. `escapejs`
+      // uses JS unicode escapes (' etc.) that the JS parser converts
+      // back to the real character before the DOM ever sees them.
+      var welcome = '{{ config.welcome_message|default:"👋 Hi there! How can I help you today?"|escapejs }}';
+      if (welcome) {
+        setTimeout(function () {
+          addMsg('bot', '', true);
+          setTimeout(function () {
+            streamText(welcome, quickReplies);
+          }, 400);
+        }, 300);
+      } else {
+        clearSkeleton();
+      }
+      // Safety net — never let the skeleton linger if nothing renders.
+      setTimeout(clearSkeleton, 6000);
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,17 @@
+<!-- apps/chatbots/templates/widget/includes/head.html -->
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>{{ config.bot_name|default:chatbot.name }}</title>
+  
+  {% load static %}
+  
+  <!-- CSS Modules -->
+  <link rel="stylesheet" href="{% static 'widget/css/variables.css' %}" />
+  <link rel="stylesheet" href="{% static 'widget/css/layout.css' %}" />
+  <link rel="stylesheet" href="{% static 'widget/css/components.css' %}" />
+  <link rel="stylesheet" href="{% static 'widget/css/responsive.css' %}" />
+  
+  <!-- Include dynamic styles from Django template -->
+  {% include 'widget/includes/styles.html' %}
+</head>

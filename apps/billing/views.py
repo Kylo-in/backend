@@ -1,0 +1,847 @@
+# apps/billing/views.py
+#
+# Billing API views — HTTP layer only.
+# All business logic lives in apps/billing/services/.
+
+from __future__ import annotations
+
+# ── stdlib ────────────────────────────────────────────────────────────────────
+import json
+import logging
+
+# ── Django ────────────────────────────────────────────────────────────────────
+from django.conf import settings
+from django.http import HttpResponse
+from django.utils import timezone
+from django.views.decorators.csrf import csrf_exempt
+from django.views.decorators.http import require_POST
+
+# ── DRF ───────────────────────────────────────────────────────────────────────
+from rest_framework import status
+from rest_framework.exceptions import ValidationError
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+# ── Local — same app ──────────────────────────────────────────────────────────
+from apps.billing.models import Invoice, Payment, Plan, Subscription, WebhookEvent
+from apps.billing.services.gates_service import get_subscription, get_subscription_status
+from apps.billing.services.razorpay_service import (
+    get_client as get_razorpay_client,
+    verify_payment_signature,
+    verify_webhook_signature,
+)
+from apps.billing.services.upgrade_service import (
+    UpgradeError,
+    compute_proration,
+    create_upgrade_order,
+    finalize_upgrade,
+)
+from apps.billing.services.webhook_service import dispatch as dispatch_webhook
+
+logger = logging.getLogger(__name__)
+
+
+# ── Plans ─────────────────────────────────────────────────────────────────────
+
+class PlansListView(APIView):
+    """GET /api/v1/billing/plans/ — active purchasable plans for the pricing page."""
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        # Active, non-trial plans for the pricing grid. PLUS the user's own
+        # plan even if it's been retired (`is_active=False`) — otherwise a
+        # user grandfathered into a discontinued tier sees no "current plan"
+        # indicator anywhere, which makes upgrade/downgrade comparisons
+        # break (`currentPrice` defaults to 0 → every plan looks like an
+        # upgrade). We still mark the row as retired via `is_active` so the
+        # frontend can show a "your tier is retired, please move to a
+        # current one" hint without writing it twice.
+        from django.db.models import Q
+        try:
+            user_plan_id = request.user.subscription.plan_id
+        except (AttributeError, Subscription.DoesNotExist):
+            user_plan_id = None
+
+        plans = (
+            Plan.objects
+            .filter(
+                Q(is_active=True, is_trial=False)
+                | Q(pk=user_plan_id)
+            )
+            .order_by("sort_order")
+            .distinct()
+        )
+        return Response([
+            {
+                "id":                          p.id,
+                "name":                        p.name,
+                "display_name":                p.display_name,
+                "version":                     p.version,
+                "price_inr":                   str(p.price_inr),
+                "requires_sales_call":         p.requires_sales_call,
+                "max_chatbots":                p.max_chatbots,
+                "max_conversations_per_month": p.max_conversations_per_month,
+                "max_pages_scraped":           p.max_pages_scraped,
+                "max_documents":               p.max_documents,
+                "model_tier":                  p.model_tier,
+                "billing_period":              p.billing_period,
+                "sort_order":                  p.sort_order,
+                "is_active":                   p.is_active,
+                # Exposed so the pricing grid can hide the trial pseudo-plan
+                # (it's still returned because we include the user's own plan
+                # for "current plan" lookups, but it's not purchasable).
+                "is_trial":                    p.is_trial,
+            }
+            for p in plans
+        ])
+
+
+# ── Subscription ──────────────────────────────────────────────────────────────
+
+class SubscriptionDetailView(APIView):
+    """GET /api/v1/billing/subscription/ — current user's full subscription state."""
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        return Response(get_subscription_status(request.user))
+
+
+class CreateSubscriptionView(APIView):
+    """
+    POST /api/v1/billing/subscribe/
+    Body: { "plan_id": <Plan.id> }
+
+    Validates plan → creates Razorpay subscription → saves pending row.
+    Returns { subscription_id, key_id } for the frontend Razorpay checkout.
+    """
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        plan_id = request.data.get("plan_id")
+        if not plan_id:
+            raise ValidationError({"plan_id": "This field is required."})
+
+        try:
+            plan = Plan.objects.get(
+                id=plan_id,
+                is_active=True,
+                is_trial=False,
+                requires_sales_call=False,
+            )
+        except Plan.DoesNotExist:
+            return Response(
+                {"detail": "Invalid or unavailable plan."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        if not plan.razorpay_plan_id:
+            raise ValidationError(
+                {"detail": "This plan is not yet configured for payment. Contact support."}
+            )
+
+        user = request.user
+        sub  = get_subscription(user)
+
+        if sub.has_paid_access:
+            raise ValidationError({"detail": "You already have an active subscription."})
+
+        client = get_razorpay_client()
+
+        # ── Cancel any orphan Razorpay subscription from an abandoned checkout ──
+        # When a user clicks "Get Started", we create a Razorpay subscription
+        # and stash its id on `sub.razorpay_subscription_id`. If they then
+        # close the modal without paying and start over with a different
+        # plan, this view runs again — overwriting the id. Without cancelling
+        # the old one first, the previous Razorpay subscription lingers and
+        # may eventually fire authorisation flows, webhook events, or even
+        # charge attempts under a sub our DB no longer points at. Cancel it
+        # first; ignore any error (it may already be expired or cancelled at
+        # Razorpay's side).
+        if sub.razorpay_subscription_id and sub.status == Subscription.STATUS_PENDING:
+            try:
+                client.subscription.cancel(
+                    sub.razorpay_subscription_id,
+                    {"cancel_at_cycle_end": 0},
+                )
+                logger.info(
+                    "Cancelled orphan Razorpay sub %s for user %s before re-subscribe",
+                    sub.razorpay_subscription_id, user.email,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Razorpay cancel of orphan %s failed (continuing): %s",
+                    sub.razorpay_subscription_id, exc,
+                )
+
+        try:
+            rp_sub = client.subscription.create({
+                "plan_id":         plan.razorpay_plan_id,
+                "total_count":     120,
+                "quantity":        1,
+                "customer_notify": 1,
+                "notes": {
+                    "user_id":    str(user.id),
+                    "user_email": user.email,
+                    "plan_name":  plan.display_name,
+                },
+            })
+        except Exception as exc:
+            logger.exception(
+                "Razorpay subscription create failed for user %s: %s", user.email, exc
+            )
+            return Response(
+                {"detail": "Payment service error. Please try again."},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+
+        # IMPORTANT: don't overwrite `sub.plan` until payment lands. If we
+        # flip the FK to the target tier here, the user is "on Launch with
+        # no payment" — `get_effective_plan()` returns None for PENDING and
+        # every limit gate raises "no active plan" until they pay. Worse,
+        # the UI shows them as already on the paid plan, which is misleading
+        # and triggers chatbot-limit-reached modals at 0/1 usage. Stash the
+        # intended plan on `pending_plan` instead; `handle_charged` and
+        # VerifyPaymentView promote it to `plan` on success.
+        sub.razorpay_subscription_id = rp_sub["id"]
+        sub.pending_plan = plan
+        sub.status = Subscription.STATUS_PENDING
+        sub.save(update_fields=[
+            "razorpay_subscription_id", "pending_plan", "status", "updated_at",
+        ])
+
+        # Prefill contact for the Razorpay modal — without it, the SDK shows
+        # the "Contact details" gate even though we already know the user.
+        # Razorpay expects E.164-ish format. Concatenate cc + number when both
+        # are present; pass empty string when either is missing so the modal
+        # falls back to its own field (instead of sending "+91None").
+        cc = (getattr(user, "phone_country_code", "") or "").strip().lstrip("+")
+        num = (getattr(user, "phone_number", "") or "").strip()
+        contact = f"+{cc}{num}" if cc and num else (num or "")
+
+        return Response({
+            "subscription_id": rp_sub["id"],
+            "key_id":          settings.RAZORPAY_KEY_ID,
+            "amount":          int(plan.price_inr * 100),
+            "currency":        "INR",
+            "plan_name":       plan.display_name,
+            "prefill": {
+                "name":    getattr(user, "full_name", "") or "",
+                "email":   user.email,
+                "contact": contact,
+            },
+        })
+
+
+class VerifyPaymentView(APIView):
+    """
+    POST /api/v1/billing/verify-payment/
+    Body: { razorpay_payment_id, razorpay_subscription_id, razorpay_signature }
+
+    Frontend calls this after checkout succeeds. Verifies HMAC signature and
+    optimistically activates. The webhook remains the authoritative source of truth.
+    """
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        payment_id      = request.data.get("razorpay_payment_id", "")
+        subscription_id = request.data.get("razorpay_subscription_id", "")
+        signature       = request.data.get("razorpay_signature", "")
+
+        if not all([payment_id, subscription_id, signature]):
+            raise ValidationError({"detail": "Missing payment verification fields."})
+
+        if not verify_payment_signature(subscription_id, payment_id, signature):
+            logger.warning("Payment signature mismatch for user %s", request.user.email)
+            return Response(
+                {"detail": "Payment verification failed."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            sub = Subscription.objects.get(
+                razorpay_subscription_id=subscription_id,
+                user=request.user,
+            )
+        except Subscription.DoesNotExist:
+            return Response(
+                {"detail": "Subscription not found."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        if sub.status == Subscription.STATUS_PENDING:
+            # Optimistic flip — webhook is still source of truth.
+            sub.status = Subscription.STATUS_ACTIVE
+
+            # Promote the pending target plan to the active plan. CreateSubscriptionView
+            # stashes it on `pending_plan` so we don't strand users on a paid tier they
+            # haven't actually paid for; we apply it here once the signature checks out.
+            # handle_charged also performs this swap when the webhook arrives, so this
+            # is a no-op there if the webhook beats the frontend.
+            update_fields = ["status", "updated_at"]
+            if sub.pending_plan_id:
+                sub.plan_id = sub.pending_plan_id
+                sub.pending_plan = None
+                update_fields += ["plan", "pending_plan"]
+
+            # Defensive period defaults. The authoritative current_period_*
+            # values come from the `subscription.charged` webhook, but if the
+            # webhook is delayed or misrouted (local dev with no tunnel, prod
+            # outage on Razorpay's side), the user's `current_period_end`
+            # stays None forever — usage meter breaks, period rollover never
+            # fires. Seeding now+30d gives the UI something sensible to
+            # display; the webhook handler unconditionally overwrites these
+            # with the real period boundaries when it arrives.
+            now = timezone.now()
+            if sub.current_period_start is None:
+                sub.current_period_start = now
+                update_fields.append("current_period_start")
+            if sub.current_period_end is None:
+                from datetime import timedelta
+                sub.current_period_end = now + timedelta(days=30)
+                update_fields.append("current_period_end")
+            sub.save(update_fields=update_fields)
+
+        return Response({
+            "detail": "Payment verified. Your subscription is now active.",
+            "status": sub.status,
+            "plan":   sub.plan.display_name,
+        })
+
+
+# ── Upgrade (mid-cycle proration) ─────────────────────────────────────────────
+
+def _resolve_target_plan(plan_id):
+    """Shared helper for the three upgrade endpoints."""
+    try:
+        return Plan.objects.get(
+            id=plan_id,
+            is_active=True,
+            is_trial=False,
+            requires_sales_call=False,
+        )
+    except Plan.DoesNotExist:
+        return None
+
+
+class UpgradeQuoteView(APIView):
+    """
+    POST /api/v1/billing/upgrade-quote/
+    Body: { "plan_id": <target Plan.id> }
+
+    Returns a non-binding preview of the proration breakdown. No external
+    calls, no DB mutation. The frontend uses this to render a "you'll be
+    charged ₹X today, full Y/mo from next cycle" confirmation.
+    """
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        plan_id = request.data.get("plan_id")
+        target  = _resolve_target_plan(plan_id)
+        if target is None:
+            return Response({"detail": "Invalid or unavailable plan."}, status=404)
+
+        sub = get_subscription(request.user)
+        try:
+            quote = compute_proration(sub, target)
+        except UpgradeError as exc:
+            raise ValidationError({"detail": str(exc)})
+
+        # Decimal isn't JSON-serializable by DRF without a renderer — cast.
+        return Response({k: (str(v) if hasattr(v, "quantize") else v)
+                         for k, v in quote.items()})
+
+
+class CreateUpgradeView(APIView):
+    """
+    POST /api/v1/billing/upgrade/
+    Body: { "plan_id": <target Plan.id> }
+
+    Creates a Razorpay Order for the proration differential. Returns the
+    checkout config for the frontend Razorpay modal. A DRAFT Invoice is
+    issued at this point — verify endpoint attaches the payment + flips
+    to PAID.
+    """
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        plan_id = request.data.get("plan_id")
+        target  = _resolve_target_plan(plan_id)
+        if target is None:
+            return Response({"detail": "Invalid or unavailable plan."}, status=404)
+        if not target.razorpay_plan_id:
+            raise ValidationError(
+                {"detail": "This plan is not yet configured for payment. Contact support."}
+            )
+
+        sub = get_subscription(request.user)
+        try:
+            checkout = create_upgrade_order(sub, target)
+        except UpgradeError as exc:
+            raise ValidationError({"detail": str(exc)})
+
+        return Response(checkout)
+
+
+class VerifyUpgradeView(APIView):
+    """
+    POST /api/v1/billing/verify-upgrade/
+    Body: {
+        razorpay_payment_id,
+        razorpay_order_id,
+        razorpay_signature,
+        plan_id            (target plan; verified against original quote)
+    }
+
+    Verifies the HMAC signature, then runs finalize_upgrade — cancels the
+    old Razorpay subscription, creates the new one, swaps our DB pointer,
+    attaches the payment to the draft invoice.
+
+    Idempotent: a re-call with the same payment_id is a no-op.
+    """
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        payment_id = request.data.get("razorpay_payment_id", "")
+        order_id   = request.data.get("razorpay_order_id", "")
+        signature  = request.data.get("razorpay_signature", "")
+        plan_id    = request.data.get("plan_id")
+
+        if not all([payment_id, order_id, signature, plan_id]):
+            raise ValidationError({"detail": "Missing upgrade verification fields."})
+
+        if not verify_payment_signature(order_id, payment_id, signature):
+            logger.warning("Upgrade signature mismatch for user %s", request.user.email)
+            return Response({"detail": "Payment verification failed."}, status=400)
+
+        target = _resolve_target_plan(plan_id)
+        if target is None:
+            return Response({"detail": "Invalid plan."}, status=404)
+
+        sub = get_subscription(request.user)
+        try:
+            finalize_upgrade(
+                sub, target,
+                razorpay_payment_id=payment_id,
+                razorpay_order_id=order_id,
+            )
+        except UpgradeError as exc:
+            return Response({"detail": str(exc)}, status=502)
+
+        return Response({
+            "detail": f"Upgraded to {target.display_name}.",
+            "plan":   target.display_name,
+            "status": sub.status,
+        })
+
+
+class DowngradeView(APIView):
+    """
+    POST /api/v1/billing/downgrade/
+    Body: { "plan_id": <target Plan.id> }
+
+    Schedules a downgrade for the next billing cycle. We deliberately do NOT
+    proration this — the user paid for the higher tier through to
+    current_period_end, so they keep those features until then. At cycle end
+    `handle_charged` reads `Subscription.pending_plan` and swaps the FK.
+
+    Idempotent: setting the same pending plan twice is a no-op. Clearing
+    happens by passing `plan_id` of the user's current plan (returns to the
+    same plan = effectively "cancel the pending downgrade").
+
+    Validation:
+      - Target must be a real, purchasable, lower-priced plan.
+      - User must currently have paid access (cannot downgrade from trial).
+    """
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        plan_id = request.data.get("plan_id")
+        target  = _resolve_target_plan(plan_id)
+        if target is None:
+            return Response({"detail": "Invalid or unavailable plan."}, status=404)
+
+        sub = get_subscription(request.user)
+
+        if not sub.has_paid_access:
+            raise ValidationError(
+                {"detail": "Downgrade requires an active paid subscription."}
+            )
+
+        # Same plan → clear any pending downgrade (acts as undo).
+        if target.id == sub.plan_id:
+            if sub.pending_plan_id is not None:
+                sub.pending_plan = None
+                sub.save(update_fields=["pending_plan", "updated_at"])
+                return Response({"detail": "Pending downgrade cancelled.", "pending_plan": None})
+            raise ValidationError({"detail": "You're already on this plan."})
+
+        # Only allow downgrades — upgrades go through the proration endpoint
+        # so the user gets immediate access and we collect the differential.
+        from decimal import Decimal
+        if Decimal(target.price_inr) >= Decimal(sub.plan.price_inr):
+            raise ValidationError({
+                "detail": "Use the upgrade flow for higher-priced plans."
+            })
+
+        sub.pending_plan = target
+        sub.save(update_fields=["pending_plan", "updated_at"])
+
+        end = sub.current_period_end.isoformat() if sub.current_period_end else None
+        return Response({
+            "detail": f"You'll move to {target.display_name} at the end of your current billing period.",
+            "pending_plan": {
+                "id":           target.id,
+                "display_name": target.display_name,
+            },
+            "effective_at": end,
+        })
+
+
+class CancelSubscriptionView(APIView):
+    """
+    POST /api/v1/billing/cancel/
+    Cancels at cycle end — user keeps access until current_period_end.
+    """
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        user = request.user
+        try:
+            sub = user.subscription
+        except Subscription.DoesNotExist:
+            return Response(
+                {"detail": "No subscription found."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        if not sub.has_paid_access:
+            raise ValidationError({"detail": "No active paid subscription to cancel."})
+
+        if sub.cancel_at_period_end:
+            raise ValidationError(
+                {"detail": "Subscription is already scheduled for cancellation."}
+            )
+
+        try:
+            client = get_razorpay_client()
+            client.subscription.cancel(
+                sub.razorpay_subscription_id, {"cancel_at_cycle_end": 1}
+            )
+        except Exception as exc:
+            logger.exception(
+                "Razorpay cancel failed for user %s: %s", user.email, exc
+            )
+            return Response(
+                {"detail": "Could not cancel with payment provider. Please try again."},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+
+        sub.cancel_at_period_end = True
+        sub.save(update_fields=["cancel_at_period_end", "updated_at"])
+
+        period_end = (
+            sub.current_period_end.strftime("%d %b %Y")
+            if sub.current_period_end else "end of period"
+        )
+        return Response({
+            "detail": f"Subscription cancelled. You have access until {period_end}.",
+            "current_period_end": (
+                sub.current_period_end.isoformat() if sub.current_period_end else None
+            ),
+        })
+
+
+# ── Reactivate (halted → new mandate) ─────────────────────────────────────────
+
+class ReactivateSubscriptionView(APIView):
+    """
+    POST /api/v1/billing/reactivate/
+    Optional body: { "plan_id": <Plan.id> }   # defaults to current plan
+
+    For users in `halted` (Razorpay gave up after retries) or `cancelled`
+    (cycle already ended) states. Razorpay e-mandates are immutable once
+    halted — you can't "update payment method" on the existing sub. The
+    only path is: cancel the old Razorpay subscription, open a fresh
+    checkout with a new mandate.
+
+    Returns the same checkout config shape as /subscribe/ so the frontend
+    can drop right into Razorpay Checkout.
+    """
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        sub = get_subscription(request.user)
+
+        if sub.status not in (
+            Subscription.STATUS_HALTED,
+            Subscription.STATUS_CANCELLED,
+            Subscription.STATUS_EXPIRED,
+            Subscription.STATUS_TRIAL_EXPIRED,
+        ):
+            raise ValidationError({
+                "detail": "Your subscription doesn't need reactivation.",
+            })
+
+        # Resolve target plan — default to the user's existing one so the
+        # "Reactivate" sidebar button just works without parameters.
+        plan_id = request.data.get("plan_id") or sub.plan_id
+        target  = _resolve_target_plan(plan_id)
+        if target is None:
+            return Response({"detail": "Invalid or unavailable plan."}, status=404)
+        if not target.razorpay_plan_id:
+            raise ValidationError({
+                "detail": "This plan is not yet configured for payment. Contact support."
+            })
+
+        client = get_razorpay_client()
+
+        # Best-effort cancel of the previous Razorpay subscription so we don't
+        # leave dangling mandates that could mistrigger Razorpay webhooks
+        # against a sub our DB no longer owns.
+        if sub.razorpay_subscription_id:
+            try:
+                client.subscription.cancel(
+                    sub.razorpay_subscription_id, {"cancel_at_cycle_end": 0}
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Razorpay cancel of %s during reactivate failed: %s",
+                    sub.razorpay_subscription_id, exc,
+                )
+
+        try:
+            rp_sub = client.subscription.create({
+                "plan_id":         target.razorpay_plan_id,
+                "total_count":     120,
+                "quantity":        1,
+                "customer_notify": 1,
+                "notes": {
+                    "user_id":     str(request.user.id),
+                    "user_email":  request.user.email,
+                    "plan_name":   target.display_name,
+                    "reactivate":  "true",
+                },
+            })
+        except Exception as exc:
+            logger.exception(
+                "Razorpay subscription create (reactivate) failed for user %s: %s",
+                request.user.email, exc,
+            )
+            return Response(
+                {"detail": "Payment service error. Please try again."},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+
+        # Same rationale as CreateSubscriptionView: park the target plan on
+        # `pending_plan` until payment lands. The user's prior plan FK stays
+        # intact so the dashboard doesn't look like they've already upgraded.
+        sub.razorpay_subscription_id = rp_sub["id"]
+        sub.pending_plan = target
+        sub.status = Subscription.STATUS_PENDING
+        sub.halted_at = None
+        sub.cancelled_at = None
+        sub.cancel_at_period_end = False
+        sub.save(update_fields=[
+            "razorpay_subscription_id", "pending_plan", "status",
+            "halted_at", "cancelled_at", "cancel_at_period_end", "updated_at",
+        ])
+
+        # Same shape as /subscribe/ so the frontend Razorpay-Checkout helper
+        # can reuse the existing openRazorpayCheckout function unchanged.
+        cc  = (getattr(request.user, "phone_country_code", "") or "").strip().lstrip("+")
+        num = (getattr(request.user, "phone_number", "") or "").strip()
+        contact = f"+{cc}{num}" if cc and num else (num or "")
+        return Response({
+            "subscription_id": rp_sub["id"],
+            "key_id":          settings.RAZORPAY_KEY_ID,
+            "amount":          int(target.price_inr * 100),
+            "currency":        "INR",
+            "plan_name":       target.display_name,
+            "prefill": {
+                "name":    getattr(request.user, "full_name", "") or "",
+                "email":   request.user.email,
+                "contact": contact,
+            },
+        })
+
+
+# ── Invoices ──────────────────────────────────────────────────────────────────
+
+class InvoiceListView(APIView):
+    """
+    GET /api/v1/billing/invoices/
+
+    Returns the authenticated user's invoices, newest first. Only includes
+    rows in a customer-visible state — DRAFT invoices (proration holds that
+    haven't been paid yet) are filtered out so abandoned-checkout artifacts
+    don't leak into the UI.
+    """
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        invoices = (
+            Invoice.objects
+            .filter(subscription__user=request.user)
+            .exclude(status=Invoice.STATUS_DRAFT)
+            .order_by("-issued_at")
+        )
+        return Response([
+            {
+                "id":              inv.id,
+                "invoice_number":  inv.invoice_number,
+                "issued_at":       inv.issued_at.isoformat(),
+                "period_start":    inv.period_start.isoformat(),
+                "period_end":      inv.period_end.isoformat(),
+                "subtotal_inr":    str(inv.subtotal_inr),
+                "cgst_inr":        str(inv.cgst_inr),
+                "sgst_inr":        str(inv.sgst_inr),
+                "igst_inr":        str(inv.igst_inr),
+                "total_inr":       str(inv.total_inr),
+                "status":          inv.status,
+                "pdf_url":         inv.pdf_url or None,
+                "plan_name":       inv.subscription.plan.display_name,
+            }
+            for inv in invoices
+        ])
+
+
+class InvoicePdfView(APIView):
+    """
+    GET /api/v1/billing/invoices/<int:invoice_id>/pdf/
+
+    Returns the PDF (or 202 + retry hint if it's still rendering). Ownership-
+    checked: only the subscription owner can fetch their own invoice. The
+    file itself lives at MEDIA_URL/invoices/... or in S3 — this view is the
+    single auth-checked entry point so the URLs in the listing stay stable.
+
+    Re-renders on demand if `pdf_url` is missing — covers the case where
+    Celery was down when the invoice was issued.
+    """
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, invoice_id):
+        try:
+            invoice = (
+                Invoice.objects
+                .select_related("subscription__user")
+                .get(id=invoice_id, subscription__user=request.user)
+            )
+        except Invoice.DoesNotExist:
+            return Response(
+                {"detail": "Invoice not found."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        if not invoice.pdf_url:
+            # Synchronous render here is acceptable — it's user-initiated and
+            # only fires on the (rare) cache-miss path. Keeps the retry story
+            # simple: a 200 with a download link is always the response.
+            try:
+                from apps.billing.tasks import render_invoice_pdf
+                render_invoice_pdf(invoice.id)
+                invoice.refresh_from_db(fields=["pdf_url"])
+            except Exception as exc:
+                logger.exception("On-demand invoice render failed: %s", exc)
+                return Response(
+                    {"detail": "Invoice PDF is not ready yet. Try again in a moment."},
+                    status=status.HTTP_202_ACCEPTED,
+                )
+
+        return Response({
+            "invoice_number": invoice.invoice_number,
+            "pdf_url":        invoice.pdf_url,
+        })
+
+
+# ── Webhook ───────────────────────────────────────────────────────────────────
+
+@csrf_exempt
+@require_POST
+def razorpay_webhook(request):
+    """
+    POST /api/v1/billing/webhook/razorpay/
+
+    Razorpay delivers each event with a unique `X-Razorpay-Event-Id` header
+    and retries on any non-2xx response (up to 5 attempts over ~24h). We
+    persist every received event before dispatching so that:
+      - duplicate deliveries collapse into a single processing run
+      - failed runs leave a row support can inspect + replay
+      - unhandled event types are recorded (status=ignored) instead of
+        silently dropped
+
+    Authentication: HMAC-SHA256 on the raw body using
+    `RAZORPAY_WEBHOOK_SECRET`. We never trust query params or headers other
+    than the signature itself.
+    """
+    signature     = request.headers.get("X-Razorpay-Signature", "")
+    event_id      = request.headers.get("X-Razorpay-Event-Id", "")
+    payload_bytes = request.body
+
+    if not verify_webhook_signature(payload_bytes, signature):
+        logger.warning("Razorpay webhook: invalid signature")
+        return HttpResponse(status=400)
+
+    try:
+        event = json.loads(payload_bytes)
+    except json.JSONDecodeError:
+        return HttpResponse(status=400)
+
+    event_type = event.get("event", "unknown")
+
+    # Fallback event id if Razorpay ever omits the header — derive a stable
+    # hash from the payload so we still get dedupe protection.
+    if not event_id:
+        import hashlib
+        event_id = "sha:" + hashlib.sha256(payload_bytes).hexdigest()[:50]
+
+    # Idempotency: atomic get_or_create keyed by event_id. If `created` is
+    # False we have to decide whether to short-circuit or replay:
+    #   - status=processed / ignored → genuine duplicate, return 200.
+    #   - status=failed              → previous run blew up. We WANT Razorpay
+    #     to retry; reset the row to received and re-dispatch below so the
+    #     handler gets another chance and the audit trail stays accurate.
+    we, created = WebhookEvent.objects.get_or_create(
+        event_id=event_id,
+        defaults={
+            "event_type":  event_type,
+            "raw_payload": event,
+            "status":      WebhookEvent.STATUS_RECEIVED,
+        },
+    )
+    if not created:
+        if we.status in (WebhookEvent.STATUS_PROCESSED, WebhookEvent.STATUS_IGNORED):
+            logger.info(
+                "Webhook duplicate ignored: %s (%s)", event_id, event_type,
+            )
+            return HttpResponse(status=200)
+        # Previously received / failed → reset and replay.
+        logger.info(
+            "Webhook retry of previously %s row: %s (%s)",
+            we.status, event_id, event_type,
+        )
+        we.status      = WebhookEvent.STATUS_RECEIVED
+        we.error       = ""
+        we.raw_payload = event
+        we.save(update_fields=["status", "error", "raw_payload"])
+
+    # Dispatch under the row's lifecycle. Handler errors flip status to
+    # 'failed' and surface a 500 so Razorpay retries; unknown event types
+    # land on 'ignored' so they aren't re-tried indefinitely.
+    try:
+        handled = dispatch_webhook(event)
+    except Exception as exc:
+        logger.exception("Webhook handler failed: %s (event_id=%s)", event_type, event_id)
+        we.status = WebhookEvent.STATUS_FAILED
+        we.error  = f"{type(exc).__name__}: {exc}"[:5000]
+        we.save(update_fields=["status", "error"])
+        return HttpResponse(status=500)
+
+    from django.utils import timezone as tz
+    we.status = (
+        WebhookEvent.STATUS_PROCESSED if handled
+        else WebhookEvent.STATUS_IGNORED
+    )
+    we.processed_at = tz.now()
+    we.save(update_fields=["status", "processed_at"])
+    return HttpResponse(status=200)

@@ -1,0 +1,35 @@
+# Kylo backend — Celery beat (scheduler)
+# Fires the periodic CELERY_BEAT_SCHEDULE tasks:
+#   - apps.core.tasks.process_job_queue           (every 10s)
+#   - apps.knowledgebase.tasks.reap_stuck_jobs    (every 2m)
+#   - apps.analytics.tasks.recompute_daily_stats  (daily 00:30)
+#   - apps.analytics.tasks.prune_old_events       (weekly)
+# Run exactly ONE beat instance cluster-wide (duplicates = duplicate tasks).
+# Install: sudo systemctl enable --now kylo-beat
+
+[Unit]
+Description=Kylo Celery beat scheduler
+After=network.target redis-server.service postgresql.service
+Wants=redis-server.service
+Requires=redis-server.service
+
+[Service]
+Type=simple
+User=kuldeep
+Group=kuldeep
+WorkingDirectory=/home/kuldeep/Desktop/source/dev/k/backend
+EnvironmentFile=/home/kuldeep/Desktop/source/dev/k/backend/.env
+# systemd creates/owns /var/lib/kylo for the schedule shelve file.
+StateDirectory=kylo
+# Keep the schedule DB outside the repo so it survives deploys and isn't
+# accidentally committed (the old celerybeat-schedule file lived in repo root).
+ExecStart=/home/kuldeep/Desktop/source/dev/k/backend/kylovenv/bin/celery \
+    -A kylobackend beat \
+    -l info \
+    --schedule=/var/lib/kylo/celerybeat-schedule \
+    --pidfile=
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

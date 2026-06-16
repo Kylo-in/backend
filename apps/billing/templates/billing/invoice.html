@@ -1,0 +1,289 @@
+{# apps/billing/templates/billing/invoice.html
+   GST Tax Invoice — rendered by WeasyPrint into a Letter-size PDF.
+   Indian tax-invoice schema per GST § 31 / Rule 46:
+     - Supplier name, address, GSTIN
+     - Invoice number (gapless, per FY), date
+     - Customer name, billing address, GSTIN (if any)
+     - Place of supply (state code) — drives CGST/SGST vs IGST
+     - HSN code, description, taxable value
+     - CGST/SGST or IGST as separate line items
+     - Total in figures + words
+   Keep all colors/fonts CSS-driven so designers can iterate without touching
+   Python. WeasyPrint supports the modern CSS3 print module — flexbox, grid,
+   and CSS variables all work. #}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Invoice {{ invoice.invoice_number }}</title>
+  <style>
+    @page {
+      size: A4;
+      margin: 18mm 14mm;
+    }
+    * { box-sizing: border-box; }
+    body {
+      font-family: "Helvetica", "Arial", sans-serif;
+      font-size: 10pt;
+      color: #1f2937;
+      margin: 0;
+      line-height: 1.5;
+    }
+    h1, h2, h3 { margin: 0; font-weight: 700; }
+    .muted   { color: #6b7280; }
+    .small   { font-size: 9pt; }
+    .right   { text-align: right; }
+    .bold    { font-weight: 700; }
+
+    /* ── Header ─────────────────────────────────────────── */
+    .head {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      border-bottom: 2px solid #111827;
+      padding-bottom: 14px;
+      margin-bottom: 22px;
+    }
+    .brand {
+      font-size: 22pt;
+      font-weight: 800;
+      color: #4f46e5;
+      letter-spacing: -0.5px;
+    }
+    .doc-title {
+      text-align: right;
+      font-size: 14pt;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 2px;
+      color: #111827;
+    }
+    .doc-meta {
+      text-align: right;
+      font-size: 9pt;
+      color: #6b7280;
+      margin-top: 4px;
+    }
+
+    /* ── Parties grid ───────────────────────────────────── */
+    .parties {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 24px;
+      margin-bottom: 24px;
+    }
+    .party-block .label {
+      font-size: 8pt;
+      text-transform: uppercase;
+      letter-spacing: 1px;
+      color: #6b7280;
+      margin-bottom: 4px;
+    }
+    .party-block .name { font-size: 11pt; font-weight: 700; }
+    .party-block .line { font-size: 9.5pt; color: #374151; }
+
+    /* ── Line items table ───────────────────────────────── */
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin-bottom: 18px;
+    }
+    th {
+      background: #f3f4f6;
+      text-align: left;
+      font-size: 8.5pt;
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+      color: #374151;
+      padding: 10px 12px;
+      border-bottom: 1px solid #e5e7eb;
+    }
+    td {
+      padding: 12px;
+      border-bottom: 1px solid #f3f4f6;
+      vertical-align: top;
+    }
+    th.num, td.num { text-align: right; }
+
+    /* ── Totals block ───────────────────────────────────── */
+    .totals-wrap {
+      display: flex;
+      justify-content: flex-end;
+      margin-bottom: 24px;
+    }
+    .totals {
+      width: 280px;
+      font-size: 10pt;
+    }
+    .totals .row {
+      display: flex;
+      justify-content: space-between;
+      padding: 6px 0;
+      border-bottom: 1px solid #f3f4f6;
+    }
+    .totals .row.grand {
+      border-top: 2px solid #111827;
+      border-bottom: 0;
+      margin-top: 4px;
+      padding-top: 10px;
+      font-size: 12pt;
+      font-weight: 700;
+    }
+
+    .amount-words {
+      background: #f9fafb;
+      border-left: 3px solid #4f46e5;
+      padding: 10px 14px;
+      font-size: 9pt;
+      color: #374151;
+      margin-bottom: 24px;
+    }
+    .amount-words .label {
+      font-size: 8pt;
+      text-transform: uppercase;
+      letter-spacing: 1px;
+      color: #6b7280;
+      margin-bottom: 2px;
+    }
+
+    /* ── Footer ─────────────────────────────────────────── */
+    .footer {
+      margin-top: 32px;
+      padding-top: 14px;
+      border-top: 1px solid #e5e7eb;
+      font-size: 8.5pt;
+      color: #6b7280;
+      line-height: 1.6;
+    }
+    .footer .signature {
+      float: right;
+      text-align: right;
+      width: 200px;
+    }
+    .footer .signature .line {
+      border-top: 1px solid #111827;
+      margin-top: 36px;
+      padding-top: 4px;
+      color: #111827;
+      font-weight: 700;
+    }
+  </style>
+</head>
+<body>
+
+  <!-- ── Header ─────────────────────────────────────────── -->
+  <div class="head">
+    <div>
+      <div class="brand">Kylo</div>
+      <div class="small muted">{{ supplier.legal_name }}</div>
+      <div class="small muted">{{ supplier.address }}</div>
+      {% if supplier.gstin %}
+        <div class="small muted">GSTIN: {{ supplier.gstin }}</div>
+      {% endif %}
+    </div>
+    <div>
+      <div class="doc-title">Tax Invoice</div>
+      <div class="doc-meta">No.&nbsp;{{ invoice.invoice_number }}</div>
+      <div class="doc-meta">Date:&nbsp;{{ invoice.issued_at|date:"d M Y" }}</div>
+      <div class="doc-meta">Period:&nbsp;{{ invoice.period_start|date:"d M Y" }} – {{ invoice.period_end|date:"d M Y" }}</div>
+    </div>
+  </div>
+
+  <!-- ── Parties ────────────────────────────────────────── -->
+  <div class="parties">
+    <div class="party-block">
+      <div class="label">Billed To</div>
+      <div class="name">{{ customer.name }}</div>
+      <div class="line">{{ customer.email }}</div>
+      {% if customer.gstin %}
+        <div class="line">GSTIN: {{ customer.gstin }}</div>
+      {% endif %}
+      <div class="line">Place of supply: {{ invoice.place_of_supply }}</div>
+    </div>
+    <div class="party-block right">
+      <div class="label">Plan</div>
+      <div class="name">{{ plan.display_name }}</div>
+      <div class="line">{{ plan.billing_period|title }} billing</div>
+      <div class="line muted small">Subscription #{{ invoice.subscription_id }}</div>
+    </div>
+  </div>
+
+  <!-- ── Line items table ───────────────────────────────── -->
+  <table>
+    <thead>
+      <tr>
+        <th>Description</th>
+        <th>HSN</th>
+        <th class="num">Qty</th>
+        <th class="num">Amount (₹)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>
+          <div class="bold">{{ plan.display_name }} plan — {{ invoice.period_start|date:"d M Y" }} to {{ invoice.period_end|date:"d M Y" }}</div>
+          <div class="small muted">Conversational AI SaaS service</div>
+        </td>
+        <td>{{ invoice.hsn_code }}</td>
+        <td class="num">1</td>
+        <td class="num">{{ invoice.subtotal_inr|floatformat:2 }}</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <!-- ── Totals (right-aligned summary block) ───────────── -->
+  <div class="totals-wrap">
+    <div class="totals">
+      <div class="row">
+        <span>Subtotal (ex-GST)</span>
+        <span>₹{{ invoice.subtotal_inr|floatformat:2 }}</span>
+      </div>
+      {% if invoice.igst_inr > 0 %}
+        <div class="row">
+          <span>IGST&nbsp;@ {{ plan.gst_rate|floatformat:0 }}%</span>
+          <span>₹{{ invoice.igst_inr|floatformat:2 }}</span>
+        </div>
+      {% else %}
+        <div class="row">
+          <span>CGST&nbsp;@ {{ half_rate|floatformat:1 }}%</span>
+          <span>₹{{ invoice.cgst_inr|floatformat:2 }}</span>
+        </div>
+        <div class="row">
+          <span>SGST&nbsp;@ {{ half_rate|floatformat:1 }}%</span>
+          <span>₹{{ invoice.sgst_inr|floatformat:2 }}</span>
+        </div>
+      {% endif %}
+      <div class="row grand">
+        <span>Total Due</span>
+        <span>₹{{ invoice.total_inr|floatformat:2 }}</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- ── Amount in words (Indian invoicing convention) ──── -->
+  <div class="amount-words">
+    <div class="label">Amount in words</div>
+    {{ amount_words }}
+  </div>
+
+  <!-- ── Footer ─────────────────────────────────────────── -->
+  <div class="footer">
+    <div class="signature">
+      For {{ supplier.legal_name }}
+      <div class="line">Authorised Signatory</div>
+    </div>
+    <p>
+      Status: <span class="bold">{{ invoice.status|title }}</span>
+      {% if invoice.payment %} · Payment ref: {{ invoice.payment.razorpay_payment_id }}{% endif %}
+    </p>
+    <p>
+      Questions? Email <a href="mailto:{{ supplier.email }}">{{ supplier.email }}</a>.
+      This is a system-generated invoice; no signature is required.
+    </p>
+    <p class="small muted">
+      Whether tax is payable on reverse-charge basis: No. · Original for recipient.
+    </p>
+  </div>
+
+</body>
+</html>

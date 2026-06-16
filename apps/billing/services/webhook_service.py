@@ -1,0 +1,430 @@
+# apps/billing/services/webhook_service.py
+#
+# Razorpay webhook event handlers.
+#
+# Each handler is idempotent on its OWN by design — additionally, the caller
+# (views.razorpay_webhook) guarantees one-shot delivery via WebhookEvent.
+# Handlers return True if they took action, False if they intentionally
+# ignored the event. Returning False marks the WebhookEvent as 'ignored'
+# instead of 'processed', which is useful for support when triaging.
+
+from __future__ import annotations
+
+import logging
+from datetime import datetime, timedelta, timezone as dt_timezone
+
+from django.db import transaction
+from django.utils import timezone
+
+logger = logging.getLogger(__name__)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Lifecycle handlers — flip Subscription.status based on Razorpay events
+# ─────────────────────────────────────────────────────────────────────────────
+
+def handle_charged(event: dict) -> bool:
+    """
+    subscription.charged — payment captured for a billing period.
+
+    Actions:
+      - Status → active (clears past_due / halted)
+      - Advance current_period_start / _end
+      - Reset usage counter for the new period
+      - Apply any pending plan swap (deferred downgrade)
+      - Reset dunning retry counter
+      - Write Payment row for accounting
+    """
+    from apps.billing.models import Payment, Subscription, UsageTracker
+
+    payload    = event["payload"]
+    sub_entity = payload["subscription"]["entity"]
+    pay_entity = payload["payment"]["entity"]
+
+    with transaction.atomic():
+        subscription = Subscription.objects.select_for_update().get(
+            razorpay_subscription_id=sub_entity["id"]
+        )
+
+        # Deferred downgrade: if the user requested a plan change, apply it
+        # now (the new period starts with the new plan).
+        if subscription.pending_plan_id:
+            logger.info(
+                "Applying pending plan change for %s: %s → %s",
+                subscription.user_id,
+                subscription.plan_id,
+                subscription.pending_plan_id,
+            )
+            subscription.plan_id = subscription.pending_plan_id
+            subscription.pending_plan_id = None
+
+        subscription.status = Subscription.STATUS_ACTIVE
+        # Razorpay sends Unix timestamps. Django 5 removed timezone.utc — use
+        # stdlib datetime.timezone.utc (aliased as dt_timezone) directly.
+        subscription.current_period_start = datetime.fromtimestamp(
+            sub_entity["current_start"], tz=dt_timezone.utc
+        )
+        subscription.current_period_end = datetime.fromtimestamp(
+            sub_entity["current_end"], tz=dt_timezone.utc
+        )
+        subscription.halted_at = None
+        # Successful charge clears dunning state regardless of how we got here.
+        subscription.retry_count = 0
+        subscription.last_payment_attempt_at = timezone.now()
+        subscription.next_payment_attempt_at = None
+        subscription.save(update_fields=[
+            "plan", "pending_plan",
+            "status", "current_period_start", "current_period_end",
+            "halted_at", "retry_count",
+            "last_payment_attempt_at", "next_payment_attempt_at",
+            "updated_at",
+        ])
+
+        payment = Payment.objects.create(
+            subscription=subscription,
+            razorpay_payment_id=pay_entity["id"],
+            amount_inr=pay_entity["amount"] / 100,
+            status=pay_entity["status"],
+            event_type=event["event"],
+            raw_payload=event,
+        )
+
+        # Reset monthly usage counter on each new billing period
+        UsageTracker.objects.update_or_create(
+            user=subscription.user,
+            defaults={
+                "messages_used": 0,
+                "period_start":  subscription.current_period_start.date(),
+            },
+        )
+
+        # Issue GST tax invoice for the period that just got paid. Wrapped
+        # in the same transaction so a numbering glitch rolls the whole
+        # event back — Razorpay will retry, WebhookEvent.status flips to
+        # failed for support visibility.
+        from apps.billing.services.invoice_service import issue_invoice
+        issue_invoice(
+            subscription,
+            period_start=subscription.current_period_start.date(),
+            period_end=subscription.current_period_end.date(),
+            payment=payment,
+        )
+    return True
+
+
+def handle_pending(event: dict) -> bool:
+    """
+    subscription.pending — first renewal attempt failed; Razorpay will retry.
+
+    Move to past_due so dunning UI engages. Existing chat access stays open
+    during this window (see gates_service grace logic).
+    """
+    from apps.billing.models import Subscription
+
+    sub_entity = event["payload"]["subscription"]["entity"]
+    now = timezone.now()
+    # Razorpay typically retries on day 2 and day 4 after the initial failure.
+    next_retry = now + timedelta(days=2)
+
+    updated = Subscription.objects.filter(
+        razorpay_subscription_id=sub_entity["id"],
+    ).update(
+        status=Subscription.STATUS_PAST_DUE,
+        last_payment_attempt_at=now,
+        next_payment_attempt_at=next_retry,
+        retry_count=1,
+        updated_at=now,
+    )
+    return updated > 0
+
+
+def handle_halted(event: dict) -> bool:
+    """
+    subscription.halted — Razorpay gave up after retries.
+
+    All chatbot creation is blocked here, and existing chatbot usage gets a
+    short grace window (see gates_service._require_chatbot_usage_allowed).
+    """
+    from apps.billing.models import Subscription
+
+    sub_entity = event["payload"]["subscription"]["entity"]
+    now = timezone.now()
+    updated = Subscription.objects.filter(
+        razorpay_subscription_id=sub_entity["id"]
+    ).update(
+        status=Subscription.STATUS_HALTED,
+        halted_at=now,
+        last_payment_attempt_at=now,
+        next_payment_attempt_at=None,
+        updated_at=now,
+    )
+    return updated > 0
+
+
+def handle_cancelled(event: dict) -> bool:
+    """User or Razorpay dashboard cancelled the subscription."""
+    from apps.billing.models import Subscription
+
+    sub_entity = event["payload"]["subscription"]["entity"]
+    updated = Subscription.objects.filter(
+        razorpay_subscription_id=sub_entity["id"]
+    ).update(
+        status=Subscription.STATUS_CANCELLED,
+        cancelled_at=timezone.now(),
+        updated_at=timezone.now(),
+    )
+    return updated > 0
+
+
+def handle_completed(event: dict) -> bool:
+    """
+    subscription.completed — fixed total_count exhausted.
+
+    Currently we provision subs with total_count=120 (10 years monthly), so
+    this is effectively a "never" event for normal SaaS lifecycles. Still
+    record it as expired so we don't keep charging.
+    """
+    from apps.billing.models import Subscription
+
+    sub_entity = event["payload"]["subscription"]["entity"]
+    updated = Subscription.objects.filter(
+        razorpay_subscription_id=sub_entity["id"]
+    ).update(
+        status=Subscription.STATUS_EXPIRED,
+        updated_at=timezone.now(),
+    )
+    return updated > 0
+
+
+def handle_activated(event: dict) -> bool:
+    """
+    subscription.activated — fires when a subscription first becomes active
+    (before any payment). Transitions pending → active.
+    """
+    from apps.billing.models import Subscription
+
+    sub_entity = event["payload"]["subscription"]["entity"]
+    updated = Subscription.objects.filter(
+        razorpay_subscription_id=sub_entity["id"],
+        status=Subscription.STATUS_PENDING,
+    ).update(
+        status=Subscription.STATUS_ACTIVE,
+        updated_at=timezone.now(),
+    )
+    return updated > 0
+
+
+def handle_paused(event: dict) -> bool:
+    """Razorpay paused the subscription."""
+    from apps.billing.models import Subscription
+
+    sub_entity = event["payload"]["subscription"]["entity"]
+    updated = Subscription.objects.filter(
+        razorpay_subscription_id=sub_entity["id"]
+    ).update(
+        status=Subscription.STATUS_PAUSED,
+        updated_at=timezone.now(),
+    )
+    return updated > 0
+
+
+def handle_resumed(event: dict) -> bool:
+    """Subscription resumed from paused state."""
+    from apps.billing.models import Subscription
+
+    sub_entity = event["payload"]["subscription"]["entity"]
+    updated = Subscription.objects.filter(
+        razorpay_subscription_id=sub_entity["id"]
+    ).update(
+        status=Subscription.STATUS_ACTIVE,
+        updated_at=timezone.now(),
+    )
+    return updated > 0
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Payment-level handlers — accounting + audit
+# ─────────────────────────────────────────────────────────────────────────────
+
+def handle_payment_failed(event: dict) -> bool:
+    """
+    payment.failed — single payment attempt failed.
+
+    We don't change subscription status here (that's subscription.pending /
+    subscription.halted's job). We DO record the failure in the Payment
+    table so support can see why a renewal was retried.
+    """
+    from apps.billing.models import Payment, Subscription
+
+    pay_entity = event["payload"]["payment"]["entity"]
+    sub_id     = (
+        event.get("payload", {})
+            .get("subscription", {})
+            .get("entity", {})
+            .get("id", "")
+    )
+
+    # Find the subscription by Razorpay id if present; some payment events
+    # arrive without subscription context (e.g. one-shot orders).
+    subscription = None
+    if sub_id:
+        subscription = Subscription.objects.filter(
+            razorpay_subscription_id=sub_id
+        ).first()
+    if not subscription:
+        # Can't tie this failure to a sub — log + ignore.
+        logger.warning(
+            "payment.failed without resolvable subscription: payment=%s",
+            pay_entity.get("id"),
+        )
+        return False
+
+    Payment.objects.create(
+        subscription=subscription,
+        razorpay_payment_id=pay_entity["id"],
+        amount_inr=pay_entity["amount"] / 100,
+        status=pay_entity.get("status", "failed"),
+        event_type=event["event"],
+        raw_payload=event,
+    )
+    return True
+
+
+def handle_order_paid(event: dict) -> bool:
+    """
+    order.paid — a one-shot Razorpay Order was captured.
+
+    For SaaS renewals we use Razorpay Subscriptions (covered by
+    `subscription.charged`). The only Orders we issue are upgrade
+    prorations — `notes.type == "upgrade_proration"` from
+    `upgrade_service.create_upgrade_order`.
+
+    This handler is a SAFETY NET. The happy path is:
+        Razorpay checkout success
+        → frontend calls /api/v1/billing/verify-upgrade/
+        → finalize_upgrade runs synchronously
+        → webhook arrives later, finds Payment exists, returns False (ignored)
+
+    But if the browser dies between checkout success and the verify call,
+    the webhook is the only thing that can complete the upgrade.
+    """
+    from apps.billing.models import Plan, Subscription as Sub
+    from apps.billing.services.upgrade_service import (
+        UpgradeError,
+        finalize_upgrade,
+    )
+
+    order_entity   = event["payload"]["order"]["entity"]
+    payment_entity = event["payload"]["payment"]["entity"]
+
+    notes = order_entity.get("notes") or {}
+    if notes.get("type") != "upgrade_proration":
+        # Some other order type we don't know about — ignore.
+        logger.info(
+            "order.paid received without upgrade_proration tag: order=%s",
+            order_entity.get("id"),
+        )
+        return False
+
+    try:
+        subscription = Sub.objects.get(id=notes["subscription_id"])
+        target_plan  = Plan.objects.get(id=notes["new_plan_id"])
+    except (Sub.DoesNotExist, Plan.DoesNotExist, KeyError) as exc:
+        logger.warning(
+            "order.paid fallback: cannot resolve sub/plan from notes %s: %s",
+            notes, exc,
+        )
+        return False
+
+    try:
+        finalize_upgrade(
+            subscription, target_plan,
+            razorpay_payment_id=payment_entity["id"],
+            razorpay_order_id=order_entity["id"],
+        )
+    except UpgradeError as exc:
+        # Don't raise — finalize_upgrade may have partially succeeded.
+        # Log and mark the WebhookEvent as failed so support can replay.
+        logger.exception(
+            "order.paid fallback finalize failed for sub %s: %s",
+            subscription.id, exc,
+        )
+        raise
+
+    return True
+
+
+def handle_refund(event: dict) -> bool:
+    """
+    refund.processed — money returned to the customer.
+
+    If the refund matches a known Payment, mark it refunded. We do NOT
+    automatically cancel the subscription here — that's a separate business
+    decision (was it a goodwill refund or a real exit?). Support flips
+    status via the admin if needed.
+    """
+    from apps.billing.models import Payment
+
+    refund_entity = event["payload"]["refund"]["entity"]
+    pay_id = refund_entity.get("payment_id", "")
+
+    payment = Payment.objects.filter(razorpay_payment_id=pay_id).first()
+    if not payment:
+        logger.warning("refund.processed for unknown payment %s", pay_id)
+        return False
+
+    payment.status = "refunded"
+    payment.save(update_fields=["status"])
+    return True
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Event router
+# ─────────────────────────────────────────────────────────────────────────────
+
+# Events we deliberately ignore. Listing them keeps the WebhookEvent.status
+# clean (ignored vs failed) and prevents the logs filling with noise.
+IGNORED_EVENTS = {
+    "payment.authorized",       # intermediate; wait for .captured / .failed
+    "payment.captured",         # subscription.charged covers SaaS renewals
+    "invoice.partially_paid",   # not applicable to recurring SaaS
+}
+
+
+HANDLERS: dict[str, callable] = {
+    "subscription.charged":   handle_charged,
+    "subscription.pending":   handle_pending,
+    "subscription.halted":    handle_halted,
+    "subscription.cancelled": handle_cancelled,
+    "subscription.completed": handle_completed,
+    "subscription.activated": handle_activated,
+    "subscription.paused":    handle_paused,
+    "subscription.resumed":   handle_resumed,
+    "payment.failed":         handle_payment_failed,
+    "refund.processed":       handle_refund,
+    "order.paid":             handle_order_paid,
+}
+
+
+def dispatch(event: dict) -> bool:
+    """
+    Route an incoming webhook event to the correct handler.
+
+    Returns:
+        True  — handler ran and took action (WebhookEvent.status=processed)
+        False — event was intentionally ignored (status=ignored)
+    Raises on handler errors so the view can mark status=failed and retry.
+    """
+    event_type = event.get("event", "")
+
+    if event_type in IGNORED_EVENTS:
+        logger.debug("Webhook ignored (known no-op): %s", event_type)
+        return False
+
+    handler = HANDLERS.get(event_type)
+    if handler is None:
+        logger.info("Webhook unknown event type: %s", event_type)
+        return False
+
+    logger.info("Dispatching webhook event: %s", event_type)
+    return bool(handler(event))

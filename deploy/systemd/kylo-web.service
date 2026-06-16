@@ -1,0 +1,32 @@
+# Kylo backend — Gunicorn web (Django WSGI)
+# Install: sudo cp deploy/systemd/kylo-*.service /etc/systemd/system/
+#          sudo systemctl daemon-reload && sudo systemctl enable --now kylo-web
+# Requires: pip install gunicorn  (into kylovenv)
+
+[Unit]
+Description=Kylo backend (gunicorn)
+After=network.target postgresql.service redis-server.service
+Wants=redis-server.service
+
+[Service]
+Type=simple
+User=kuldeep
+Group=kuldeep
+WorkingDirectory=/home/kuldeep/Desktop/source/dev/k/backend
+# Loads SECRET_KEY, DB_*, REDIS_URL, DJANGO_SETTINGS_MODULE, etc.
+EnvironmentFile=/home/kuldeep/Desktop/source/dev/k/backend/.env
+# NOTE: ensure .env sets DJANGO_SETTINGS_MODULE=settings.prod (not kylobackend.settings.prod)
+ExecStart=/home/kuldeep/Desktop/source/dev/k/backend/kylovenv/bin/gunicorn \
+    kylobackend.wsgi:application \
+    --bind 0.0.0.0:8000 \
+    --workers 3 \
+    --timeout 120 \
+    --access-logfile - \
+    --error-logfile -
+Restart=always
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

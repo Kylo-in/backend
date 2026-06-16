@@ -1,0 +1,23 @@
+<!-- apps/chatbots/templates/widget/includes/styles.html (FIXED) -->
+<style>
+  /* Dynamic styles from Django config */
+  :root {
+    --primary: {{ config.primary_color|default:"#6366f1" }};
+    --primary-soft: {{ config.primary_color|default:"#818cf8" }};
+    --accent: {{ config.secondary_color|default:"#4f46e5" }};  /* ✅ CHANGED */
+    --header-text: {{ config.header_text_color|default:"#ffffff" }};
+  }
+
+  {% if config.theme == "dark" %}
+  :root {
+    --bg: #020617;
+    --bg-elevated: #020617;
+    --surface: #020617;
+    --surface-alt: #0f172a;
+    --border: #1f2937;
+    --text: #e5e7eb;
+    --muted: #9ca3af;
+    --bot-bubble: #111827;
+  }
+  {% endif %}
+</style>

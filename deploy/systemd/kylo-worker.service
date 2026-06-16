@@ -1,0 +1,33 @@
+# Kylo backend — Celery worker
+# Runs the knowledgebase pipeline (process_build_job), core queue processor,
+# analytics tasks, etc. Beat is intentionally a SEPARATE service (kylo-beat)
+# so the schedule keeps firing independently and you can run multiple workers.
+# Install: sudo systemctl enable --now kylo-worker
+
+[Unit]
+Description=Kylo Celery worker
+After=network.target redis-server.service postgresql.service
+Wants=redis-server.service
+# If the broker dies, restart the worker once Redis is back.
+Requires=redis-server.service
+
+[Service]
+Type=simple
+User=kuldeep
+Group=kuldeep
+WorkingDirectory=/home/kuldeep/Desktop/source/dev/k/backend
+EnvironmentFile=/home/kuldeep/Desktop/source/dev/k/backend/.env
+ExecStart=/home/kuldeep/Desktop/source/dev/k/backend/kylovenv/bin/celery \
+    -A kylobackend worker \
+    -l info \
+    -Q celery \
+    --concurrency=2 \
+    -n worker1@%%h
+Restart=always
+RestartSec=5
+# Give in-flight crawl/embed jobs time to finish or checkpoint on shutdown.
+KillSignal=SIGTERM
+TimeoutStopSec=300
+
+[Install]
+WantedBy=multi-user.target
