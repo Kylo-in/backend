@@ -18,7 +18,7 @@ from rest_framework.views import APIView
 from apps.analytics.models import DailyStats
 from apps.analytics.serializers import DailyStatsSerializer
 from apps.analytics.scoping import scope_queryset
-from apps.chatbots.models import Message
+from apps.chatbots.models import Conversation, Message
 from apps.users.services.team import account_owner
 
 logger = logging.getLogger(__name__)
@@ -35,16 +35,18 @@ class AnalyticsSummaryView(APIView):
     GET /api/v1/analytics/summary/?days=30&chatbot_id=<uuid>
 
     Returns top-level KPIs for the requested period:
-      total_conversations, resolved, escalated, resolution_rate, avg_response_time_s
+      total_conversations, resolved, escalated, resolution_rate, avg_response_time_s,
+      positive_ratings, negative_ratings, rated_messages, satisfaction_rate
     """
     permission_classes = [permissions.IsAuthenticated]
 
     def get(self, request):
         days       = min(int(request.query_params.get("days", DEFAULT_DAYS)), MAX_DAYS)
         chatbot_id = request.query_params.get("chatbot_id")
+        owner      = account_owner(request.user)
         since      = timezone.now().date() - timedelta(days=days)
 
-        qs = scope_queryset(account_owner(request.user), DailyStats.objects.filter(date__gte=since))
+        qs = scope_queryset(owner, DailyStats.objects.filter(date__gte=since))
         if chatbot_id:
             qs = qs.filter(chatbot_id=chatbot_id)
 
@@ -56,6 +58,27 @@ class AnalyticsSummaryView(APIView):
             avg_rt=Avg("avg_response_time_s"),
         )
 
+        # Visitor ratings are computed live from Message rows rather than from
+        # DailyStats: a 👍/👎 can be left long after the message was sent, so
+        # the nightly pre-aggregation would miss late-arriving ratings. They're
+        # sparse and the `rating` column is indexed, so this stays cheap.
+        since_dt   = timezone.now() - timedelta(days=days)
+        rating_qs  = (
+            Message.objects
+            .filter(created_at__gte=since_dt, conversation__chatbot__user=owner)
+            .exclude(conversation__source=Conversation.SOURCE_DASHBOARD)
+        )
+        if chatbot_id:
+            rating_qs = rating_qs.filter(conversation__chatbot_id=chatbot_id)
+
+        rating_agg = rating_qs.aggregate(
+            positive=Count("id", filter=Q(rating=Message.RATING_UP)),
+            negative=Count("id", filter=Q(rating=Message.RATING_DOWN)),
+        )
+        positive = rating_agg["positive"] or 0
+        negative = rating_agg["negative"] or 0
+        rated    = positive + negative
+
         total    = agg["total"] or 0
         resolved = agg["resolved"] or 0
         return Response({
@@ -66,6 +89,11 @@ class AnalyticsSummaryView(APIView):
             "total_messages":     agg["messages"] or 0,
             "resolution_rate":    round(resolved / total * 100, 1) if total else 0.0,
             "avg_response_time_s": round(agg["avg_rt"], 2) if agg["avg_rt"] else None,
+            # Visitor satisfaction (👍/👎)
+            "positive_ratings":   positive,
+            "negative_ratings":   negative,
+            "rated_messages":     rated,
+            "satisfaction_rate":  round(positive / rated * 100, 1) if rated else None,
         })
 
 

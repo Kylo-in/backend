@@ -334,19 +334,27 @@ def widget_send_message(request, token):
         # from the public endpoint, so anonymous visitors can't reach it.
         is_preview = is_valid_preview_token(data.get('preview_token'), chatbot)
 
-        # ✔️ Zero-leakage gate: public (non-preview) traffic must pass the embed
-        # gate AND the owner's subscription before ANY AI call.
+        # ✔️ Zero-leakage gate: owner's subscription is checked on BOTH paths
+        # (preview AND public). Preview was previously bypassing this — a
+        # trial-expired owner could mint a token, then curl-loop this endpoint
+        # for unlimited free LLM until the token's 1h TTL expired. Even though
+        # preview doesn't increment the counter, the LLM call still costs us,
+        # so the gate applies to it too.
+        try:
+            check_chatbot_usage_allowed_for_owner(chatbot.user)
+            check_message_limit(chatbot.user)
+        except PermissionDenied as e:
+            return JsonResponse({
+                'error': 'subscription_required',
+                'message': str(e),
+            }, status=402)
+
+        # Embed-enabled check is the ONE thing that stays preview-conditional.
+        # An owner previewing their own un-deployed bot should be able to test
+        # it; an anonymous visitor reaching a non-embedded bot is invalid.
         if not is_preview:
             if not chatbot.is_embed_enabled:
                 return JsonResponse({'success': False, 'error': 'Invalid token'}, status=404)
-            try:
-                check_chatbot_usage_allowed_for_owner(chatbot.user)
-                check_message_limit(chatbot.user)
-            except PermissionDenied as e:
-                return JsonResponse({
-                    'error': 'subscription_required',
-                    'message': str(e),
-                }, status=402)
 
         # ── Abuse + cost guards ─────────────────────────────────────
         # Public unauth endpoint → without these a malicious visitor or

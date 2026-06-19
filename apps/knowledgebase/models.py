@@ -86,6 +86,22 @@ class KnowledgeSource(models.Model):
             return self.text_snippet.word_count or 0
         return 0
 
+    @property
+    def total_characters(self):
+        """Characters this source counts against the plan's KB character cap.
+
+        Sums the length of every embedded chunk for this source — the exact
+        same quantity gates_service._kb_characters_used totals account-wide,
+        so the per-source number the UI shows always reconciles with the
+        usage bar and the limit. A source that hasn't finished indexing yet
+        (no embeddings) contributes 0, which is correct: it isn't consuming
+        the character quota until its chunks are stored.
+        """
+        from django.db.models.functions import Length
+        return int(
+            self.embeddings.aggregate(t=models.Sum(Length("content")))["t"] or 0
+        )
+
 
 class WebsiteCrawl(models.Model):
     """

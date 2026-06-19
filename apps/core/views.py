@@ -202,6 +202,22 @@ class ChatbotProgressView(generics.RetrieveAPIView):
         return Response(data, status=status.HTTP_200_OK)
     
 
+def _classify_job_error(job):
+    """Map a failed Job to a machine-readable code, or None.
+
+    Recognises the over-the-KB-character-limit build stop so the frontend can
+    return the user to page selection instead of a terminal 'failed' state.
+    The signal phrase is imported from the pipeline (single source of truth)
+    so the two can't drift; a test asserts the message actually carries it.
+    """
+    if job.status != Job.STATUS_FAILED:
+        return None
+    from apps.knowledgebase.services.pipeline_service import KB_LIMIT_STOP_SIGNAL
+    if KB_LIMIT_STOP_SIGNAL in (job.error_message or ""):
+        return "kb_character_limit"
+    return None
+
+
 class JobStatusView(APIView):
     """
     Lightweight polling endpoint for job progress. Hammered by the frontend
@@ -222,6 +238,12 @@ class JobStatusView(APIView):
                 "progress_total": job.progress_total,
                 "progress_message": job.progress_message,
                 "error_message": job.error_message,
+                # Machine-readable classification of a failure so the frontend
+                # can branch (e.g. an over-the-character-limit build should drop
+                # the user back to page selection to deselect, not a dead-end
+                # "failed" screen). Derived from the message rather than a new
+                # column — see _classify_job_error.
+                "error_code": _classify_job_error(job),
                 "started_at": job.started_at,
                 "completed_at": job.completed_at,
             }

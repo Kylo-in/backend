@@ -36,6 +36,7 @@ from apps.chatbots.views.conversation_views import (  # noqa: F401
 from apps.chatbots.views.template_views import (      # noqa: F401
     ChatbotSetupChecklistView,
     ImproveInstructionsView,
+    ModelCatalogView,
     TemplateDetailView,
     TemplateListView,
     ToolCatalogView,

@@ -40,6 +40,26 @@ def verify_payment_signature(razorpay_order_id: str, razorpay_payment_id: str,
     return hmac.compare_digest(expected, razorpay_signature)
 
 
+def verify_subscription_signature(razorpay_payment_id: str, razorpay_subscription_id: str,
+                                  razorpay_signature: str) -> bool:
+    """
+    Verify HMAC SHA256 signature for a SUBSCRIPTION checkout.
+
+    Razorpay signs subscriptions with the fields in the OPPOSITE order from
+    one-time orders: the message is `payment_id|subscription_id` (orders use
+    `order_id|payment_id`). Using the order-style helper for a subscription
+    concatenates the fields backwards, so the signature never matches and
+    verify-payment 400s on every successful checkout.
+    """
+    message = f"{razorpay_payment_id}|{razorpay_subscription_id}".encode()
+    expected = hmac.new(
+        settings.RAZORPAY_KEY_SECRET.encode(),
+        message,
+        hashlib.sha256,
+    ).hexdigest()
+    return hmac.compare_digest(expected, razorpay_signature)
+
+
 def verify_webhook_signature(payload: bytes, signature: str) -> bool:
     """
     Verify HMAC SHA256 webhook signature from Razorpay dashboard secret.

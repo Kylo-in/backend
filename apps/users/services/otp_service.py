@@ -1,12 +1,18 @@
 # apps/users/services/otp_service.py
-import random
+import secrets
 from django.utils import timezone
 from apps.users.models import TwoFAOTPToken
 
 
 def generate_otp() -> str:
-    """Generate a 6-digit OTP."""
-    return str(random.randint(100000, 999999))
+    """Generate a cryptographically-secure 6-digit OTP.
+
+    Uses secrets (CSPRNG) rather than random (Mersenne Twister): the latter's
+    output is predictable once enough values are observed, which would let an
+    attacker forecast future 2FA codes. Zero-padded so values < 100000 keep
+    six digits.
+    """
+    return f"{secrets.randbelow(1_000_000):06d}"
 
 
 def create_otp_for_user(user) -> str:

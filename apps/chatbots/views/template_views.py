@@ -35,6 +35,70 @@ class ToolCatalogView(APIView):
         return Response({"tools": catalog()}, status=status.HTTP_200_OK)
 
 
+class ModelCatalogView(APIView):
+    """
+    GET /api/v1/chatbot/models/catalog/
+
+    Active AI models for the Behaviour-tab picker, ordered for display. Each
+    entry: { value, label, sub, badge, min_tier, is_reasoning, provider,
+    available_from, requiresPaidPlan }.
+
+    `requiresPaidPlan` is computed per-caller from their effective plan tier
+    (gates_service): the picker greys out and disables those rows so a user can
+    never click a model their plan can't save. It mirrors the hard gate
+    (check_model_allowed → 402) the save path already enforces — this just moves
+    the feedback up-front. `provider` + `available_from` feed the hover card.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    # Human-readable plan each model min_tier first unlocks on — drives the
+    # hover card's availability line. Mirrors AIModel.badge / the plan ladder.
+    _AVAILABLE_FROM = {
+        "trial": "every plan",
+        "mini":  "the Launch plan",
+        "mixed": "the Growth plan",
+        "all":   "the Scale plan",
+    }
+
+    def get(self, request):
+        from apps.chatbots.models import AIModel
+        from apps.billing.services import gates_service
+
+        # `is_model_allowed` routes through the new quality-tier predicate when
+        # the user's plan has been migrated, and falls back to the legacy
+        # model_tier path otherwise. The catalog stays consistent with what
+        # check_model_allowed enforces on save.
+        user_quality_tiers = gates_service.effective_quality_tiers(request.user)
+        quality_labels = dict(AIModel.QUALITY_TIER_CHOICES)
+
+        models = []
+        for m in AIModel.objects.filter(is_active=True):
+            locked = not gates_service.is_model_allowed(request.user, m.api_id)
+            models.append({
+                "value":              m.api_id,
+                "label":              m.label,
+                "sub":                m.description,
+                "badge":              m.badge,
+                "min_tier":           m.min_tier,
+                # New quality-tier surface — the rewritten picker reads these.
+                "quality_tier":       m.quality_tier,
+                "quality_tier_label": quality_labels.get(m.quality_tier, ""),
+                "is_reasoning":       m.is_reasoning,
+                "provider":           m.get_provider_display(),
+                "available_from":     self._AVAILABLE_FROM.get(m.min_tier, ""),
+                "requiresPaidPlan":   locked,
+            })
+        return Response(
+            {
+                "models": models,
+                # The user's allowed quality tiers — lets the picker group/filter
+                # without re-deriving from min_tier.
+                "user_quality_tiers": list(user_quality_tiers),
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
 class ImproveInstructionsView(APIView):
     """
     POST /api/v1/chatbots/chatbot/<id>/improve-instructions/

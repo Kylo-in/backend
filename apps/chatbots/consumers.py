@@ -186,6 +186,11 @@ class WidgetChatConsumer(AsyncWebsocketConsumer):
         citations     = []
         quick_replies = []
         flow_reply    = None
+        # Retrieval signal — only populated when RAG runs (flow replies skip it).
+        retrieval     = None
+        # Perf payload for the async routing-decision logger. None for flow
+        # replies (no LLM call).
+        perf          = None
 
         # ── 1. Try Flow Engine first ───────────────────────────────────────
         try:
@@ -211,6 +216,8 @@ class WidgetChatConsumer(AsyncWebsocketConsumer):
 
                 response_text = response_data["answer"]
                 citations     = response_data["sources"]
+                retrieval     = response_data.get("retrieval")
+                perf          = response_data.get("perf")
                 if response_data.get("handoff"):
                     from asgiref.sync import sync_to_async
                     await sync_to_async(conversation.flag_for_human)()
@@ -225,8 +232,15 @@ class WidgetChatConsumer(AsyncWebsocketConsumer):
             conversation,
             Message.ROLE_ASSISTANT,
             response_text,
-            citations
+            citations,
+            retrieval=retrieval,
         )
+
+        # Async observability log — only when an LLM call actually ran.
+        if perf:
+            from asgiref.sync import sync_to_async
+            from apps.chatbots.tasks import _enqueue_routing_log
+            await sync_to_async(_enqueue_routing_log)(assistant_msg.id, perf)
 
         # Bump usage AFTER the assistant message is persisted. Owner of
         # the chatbot (not the anonymous visitor) carries the cost. Only
@@ -380,16 +394,21 @@ class WidgetChatConsumer(AsyncWebsocketConsumer):
         return conversation, True
     
     @database_sync_to_async
-    def save_message(self, conversation, role, content, citations=None):
-        """Save message to database (async-safe)."""
+    def save_message(self, conversation, role, content, citations=None, retrieval=None):
+        """Save message to database (async-safe).
+
+        `retrieval` is the dict returned by ChatbotService.summarize_retrieval —
+        persisted on Message.metadata so the router and observability layer
+        (see "Routing Observability" §2.2) can read the upstream signal."""
         message = Message.objects.create(
             conversation=conversation,
             role=role,
             content=content,
-            cited_sources=citations or []
+            cited_sources=citations or [],
+            metadata={"retrieval": retrieval} if retrieval else {},
         )
-        
+
         conversation.last_message_at = timezone.now()
         conversation.save(update_fields=['last_message_at', 'updated_at'])
-        
+
         return message

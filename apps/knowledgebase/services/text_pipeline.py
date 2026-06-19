@@ -65,6 +65,27 @@ class TextPipeline:
             raise RuntimeError("Text produced zero chunks after splitting.")
         await self._progress(30, f"Split into {len(chunks)} chunk(s).")
 
+        # KB-character cap (Plan.max_kb_characters). Refuse BEFORE we pay
+        # OpenAI for embeddings. The task wrapper catches PermissionDenied
+        # and surfaces the customer-facing message.
+        #
+        # NOTE: wrap the WHOLE call (incl. `self.ks.user` FK lookup) — passing
+        # `self.ks.user` as a positional arg evaluates it eagerly in the
+        # async context and trips SynchronousOnlyOperation on the FK descriptor.
+        chars_in_text = sum(len(c) for c in chunks)
+        from apps.billing.services.gates_service import check_kb_characters_limit
+        from asgiref.sync import sync_to_async
+
+        @sync_to_async
+        def _enforce_kb_cap():
+            # exclude_source: a re-index replaces this source's embeddings,
+            # so don't count its current rows on top of chars_in_text.
+            check_kb_characters_limit(
+                self.ks.user, chars_to_add=chars_in_text, exclude_source=self.ks.id,
+            )
+
+        await _enforce_kb_cap()
+
         # PHASE 2 — Embed (30 → 85%)
         await self._progress(40, f"Generating embeddings for {len(chunks)} chunk(s)…")
         vectors = await EmbeddingService.generate_embeddings_batch(chunks)
@@ -96,7 +117,10 @@ class TextPipeline:
 
     @sync_to_async
     def _save_embeddings(self, pairs: List[tuple]):
+        from apps.billing.services.gates_service import check_kb_characters_limit
+
         title = self.ks.title or "Text"
+        chars = sum(len(chunk) for chunk, _ in pairs)
         rows = [
             Embedding(
                 knowledge_source = self.ks,
@@ -114,6 +138,15 @@ class TextPipeline:
             for idx, (chunk, vector) in enumerate(pairs)
         ]
         with transaction.atomic():
+            # Final, authoritative cap check under a per-user Subscription lock,
+            # in the same transaction as the insert + stale-swap — closes the
+            # race where two ingestions both passed the pre-embed check (H4).
+            # exclude_source so this source's prior rows (deleted just below)
+            # don't count against the incoming batch.
+            check_kb_characters_limit(
+                self.ks.user, chars_to_add=chars,
+                exclude_source=self.ks.id, lock=True,
+            )
             Embedding.objects.bulk_create(rows, batch_size=200)
 
             # Swap out embeddings from any prior ingest run for this source.

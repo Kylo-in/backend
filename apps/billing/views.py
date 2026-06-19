@@ -29,6 +29,7 @@ from apps.billing.services.gates_service import get_subscription, get_subscripti
 from apps.billing.services.razorpay_service import (
     get_client as get_razorpay_client,
     verify_payment_signature,
+    verify_subscription_signature,
     verify_webhook_signature,
 )
 from apps.billing.services.upgrade_service import (
@@ -68,12 +69,50 @@ class PlansListView(APIView):
             .filter(
                 Q(is_active=True, is_trial=False)
                 | Q(pk=user_plan_id)
+                # Always return the active trial plan too. It's the de-facto
+                # free tier, and the frontend builds the "Free" pricing card
+                # from its REAL limits (max_kb_characters etc.) instead of
+                # hardcoding them — keeps the card in sync with the DB. The
+                # `is_trial` flag lets the grid keep it out of the purchasable
+                # list (it's only used to source the Free card's numbers).
+                | Q(is_active=True, is_trial=True)
             )
             .order_by("sort_order")
             .distinct()
         )
+
+        # Which models / tiers each plan unlocks. Both the legacy "N AI models"
+        # numbers AND the new quality-tier list are exposed during the cutover
+        # so the frontend can switch over without a coordinated deploy. The
+        # tier-name list (`quality_tiers` + `quality_tier_labels`) is what the
+        # rewritten pricing card reads; the legacy fields stay until the
+        # frontend rollout settles.
+        from apps.billing.services.gates_service import allowed_models_for_tier
+        from apps.chatbots.models import AIModel
+        active = list(
+            AIModel.objects.filter(is_active=True)
+            .order_by("sort_order", "label")
+            .values_list("api_id", "label")
+        )
+        ordered_ids = [api_id for api_id, _ in active]
+        label_of    = dict(active)
+
+        def _tier_models(tier):
+            allowed = allowed_models_for_tier(tier)   # None ⇒ every model
+            ids = ordered_ids if allowed is None else [i for i in ordered_ids if i in allowed]
+            return len(ids), allowed is None, [label_of[i] for i in ids]
+
+        tier_models = {p.model_tier: _tier_models(p.model_tier) for p in plans}
+
+        # Customer-visible quality-tier labels (architecture doc §2 §3).
+        _QUALITY_LABELS = dict(AIModel.QUALITY_TIER_CHOICES)
+
+        def _quality_tier_data(plan):
+            tiers = list(plan.allowed_quality_tiers or [])
+            return tiers, [_QUALITY_LABELS.get(t, t) for t in tiers]
+
         return Response([
-            {
+            (lambda tiers_qt_labels: {
                 "id":                          p.id,
                 "name":                        p.name,
                 "display_name":                p.display_name,
@@ -82,9 +121,21 @@ class PlansListView(APIView):
                 "requires_sales_call":         p.requires_sales_call,
                 "max_chatbots":                p.max_chatbots,
                 "max_conversations_per_month": p.max_conversations_per_month,
+                # New customer-visible KB cap. Legacy page/document caps stay
+                # in the payload during the cutover so any older client that
+                # still reads them keeps working.
+                "max_kb_characters":           p.max_kb_characters,
                 "max_pages_scraped":           p.max_pages_scraped,
                 "max_documents":               p.max_documents,
+                # New quality-tier surface — primary for the rewritten UI.
+                "quality_tiers":               tiers_qt_labels[0],
+                "quality_tier_labels":         tiers_qt_labels[1],
+                # Legacy — retained during the cutover so older client code
+                # doesn't break. Remove after the frontend rollout settles.
                 "model_tier":                  p.model_tier,
+                "model_count":                 tier_models[p.model_tier][0],
+                "model_all":                   tier_models[p.model_tier][1],
+                "model_names":                 tier_models[p.model_tier][2],
                 "billing_period":              p.billing_period,
                 "sort_order":                  p.sort_order,
                 "is_active":                   p.is_active,
@@ -92,7 +143,7 @@ class PlansListView(APIView):
                 # (it's still returned because we include the user's own plan
                 # for "current plan" lookups, but it's not purchasable).
                 "is_trial":                    p.is_trial,
-            }
+            })(_quality_tier_data(p))
             for p in plans
         ])
 
@@ -251,7 +302,7 @@ class VerifyPaymentView(APIView):
         if not all([payment_id, subscription_id, signature]):
             raise ValidationError({"detail": "Missing payment verification fields."})
 
-        if not verify_payment_signature(subscription_id, payment_id, signature):
+        if not verify_subscription_signature(payment_id, subscription_id, signature):
             logger.warning("Payment signature mismatch for user %s", request.user.email)
             return Response(
                 {"detail": "Payment verification failed."},
@@ -426,7 +477,13 @@ class VerifyUpgradeView(APIView):
                 razorpay_order_id=order_id,
             )
         except UpgradeError as exc:
-            return Response({"detail": str(exc)}, status=502)
+            # finalize_upgrade raises UpgradeError for both client-side
+            # mismatches (bait-and-switch attempts, wrong subscription, unpaid
+            # order) and genuine Razorpay-side outages. We can't distinguish
+            # without leaking which fail to the client — return 400 so an
+            # attacker iterating doesn't get useful signal. Real outages will
+            # surface in logs.
+            return Response({"detail": str(exc)}, status=400)
 
         return Response({
             "detail": f"Upgraded to {target.display_name}.",

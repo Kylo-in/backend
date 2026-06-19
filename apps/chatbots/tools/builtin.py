@@ -64,6 +64,14 @@ class KnowledgeSearchTool(Tool):
             return {"found": False, "reason": "embedding_failed", "chunks": []}
 
         chunks = await ChatbotService.retrieve_similar_chunks(emb, chatbot, limit=5)
+        # Record the retrieval signal (tagged as tool_search so the merge can
+        # promote to "hybrid" if preload also contributed).
+        ctx.retrieval_signals.append(
+            ChatbotService.summarize_retrieval(
+                chunks, source=ChatbotService.RETRIEVAL_SOURCE_TOOL_SEARCH
+            )
+        )
+
         if not chunks:
             return {"found": False, "reason": "no_match", "chunks": []}
 

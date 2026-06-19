@@ -3,7 +3,8 @@
 Feature gates for billing enforcement.
 
 Trial state:
-  - trial         → can create/edit chatbots; 700 total messages (tracked on subscription)
+  - trial         → can create/edit chatbots; 50 total messages on Nano AI
+                    (7-day preview of Free; tracked on Subscription.trial_messages_used)
   - trial_expired → ALL chatbot usage BLOCKED (create, edit, AND chat) until purchase
 
 Paid state:
@@ -12,10 +13,13 @@ Paid state:
                     until period_end, then fully blocked
   - cancelled     → access until current_period_end, then trial_expired-like lockout
 """
+import logging
 from datetime import timedelta
 from django.core.exceptions import PermissionDenied
 from django.db import models as db_models, transaction, IntegrityError
 from django.utils import timezone
+
+logger = logging.getLogger(__name__)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -43,7 +47,10 @@ def get_subscription(user):
         if not trial_plan:
             raise RuntimeError("No active trial plan found. Run: python manage.py seed_plans")
         trial_days    = getattr(settings, "TRIAL_DAYS", 7)
-        trial_balance = getattr(settings, "TRIAL_MESSAGE_BALANCE", 700)
+        # Trial = 7-day preview of Free (Nano AI, 50 messages). Override via
+        # settings.TRIAL_MESSAGE_BALANCE if you want a temporarily larger
+        # promotional budget for a launch event etc.
+        trial_balance = getattr(settings, "TRIAL_MESSAGE_BALANCE", 50)
         try:
             with transaction.atomic():
                 sub = Subscription.objects.create(
@@ -59,6 +66,26 @@ def get_subscription(user):
         return sub
 
     # Auto-expire trial on every access
+    sub.check_trial_expiry()
+    return sub
+
+
+def lock_subscription(user):
+    """Acquire a row-level write lock on the user's Subscription.
+
+    MUST be called inside a `transaction.atomic()` block — the lock is held
+    until that transaction commits. This is the serialisation point for every
+    quota-gated write (chatbot create, KB ingestion): a second concurrent
+    request for the SAME user blocks here until the first commits, then reads
+    the post-commit totals, so two requests can never both pass a check at the
+    cap boundary (closes the H2 / H4 TOCTOU races).
+
+    Returns the locked, trial-expiry-refreshed Subscription. We `get_subscription`
+    first so a brand-new user's trial row exists before we try to lock it.
+    """
+    from apps.billing.models import Subscription
+    get_subscription(user)  # ensure the row exists (auto-creates trial)
+    sub = Subscription.objects.select_for_update().get(user=user)
     sub.check_trial_expiry()
     return sub
 
@@ -160,12 +187,17 @@ def check_chatbot_usage_allowed_for_owner(chatbot_owner_user):
     _require_chatbot_usage_allowed(sub)
 
 
-def check_chatbot_limit(user):
+def check_chatbot_limit(user, lock=False):
     """
     Checks both the lock state AND the plan's chatbot count limit.
     Call this only on chatbot CREATION (not editing).
+
+    Pass `lock=True` from inside a `transaction.atomic()` block to serialise
+    concurrent creates for this user on the Subscription row — the count read
+    below then reflects any create that committed first, so N concurrent POSTs
+    at N-1 of N can no longer all succeed (H2).
     """
-    sub = get_subscription(user)
+    sub = lock_subscription(user) if lock else get_subscription(user)
     _require_not_locked(sub)
 
     plan = sub.get_effective_plan()
@@ -354,19 +386,121 @@ def check_documents_limit(user, documents_to_add: int = 1):
         )
 
 
-def check_pages_limit(user, pages_to_add: int = 0, chatbot=None):
+def _kb_characters_used(user, exclude_source=None) -> int:
+    """Total characters currently stored across the user's active embeddings.
+
+    Defines "ingested" as "what's in the retrieval index right now": chunks
+    inside soft-deleted chatbots don't count, same as the page/document caps.
+    Computed on demand — fine at V1 volumes; if this gets hot we denormalise
+    onto UsageTracker later.
+
+    `exclude_source` (a KnowledgeSource id) drops that source's existing
+    embeddings from the total. The build pipelines pass their own source id
+    when re-ingesting: a rebuild replaces that source's embeddings (the old
+    rows are purged in _finalize AFTER this gate runs), so counting both the
+    old rows AND the incoming chars_to_add would double-charge the source
+    against its own cap and falsely block a re-crawl.
+    """
+    from apps.knowledgebase.models import Embedding
+    from django.db.models import Sum
+    from django.db.models.functions import Length
+    qs = (
+        Embedding.objects
+        .filter(knowledge_source__user=user)
+        .exclude(knowledge_source__chatbot__is_deleted=True)
+    )
+    if exclude_source is not None:
+        qs = qs.exclude(knowledge_source_id=exclude_source)
+    total = qs.aggregate(t=Sum(Length("content")))["t"]
+    return int(total or 0)
+
+
+def check_kb_characters_limit(user, chars_to_add: int = 0, exclude_source=None, lock=False):
+    """Refuse ingestion that would push the user past their KB character cap.
+
+    Called from the three knowledge pipelines (website / document / text)
+    BEFORE they commit a batch of Embedding rows. The pipeline catches the
+    PermissionDenied, marks the Job as FAILED with the message, and surfaces
+    it to the user — so a customer who tries to ingest 3M characters on a 2M
+    plan sees a clear "upgrade or trim" message instead of partial-save chaos.
+
+    The character cap is account-wide, so it already spans every knowledge
+    source the user has (multiple websites, documents, text snippets). Pass
+    `exclude_source` = the source being (re)built so its soon-to-be-replaced
+    embeddings aren't counted on top of `chars_to_add`.
+
+    Pass `lock=True` from inside a `transaction.atomic()` block AND keep the
+    embedding `bulk_create` in that same transaction: the Subscription row
+    lock serialises concurrent ingestions for this user, so the
+    aggregate-and-check below sees every batch that committed first and two
+    near-boundary ingestions can no longer both pass (H4). `chars_to_add=0`
+    + `lock=False` is a cheap "is the KB already full?" pre-flight gate for
+    API entry points.
+
+    -1 on the plan = unlimited (Enterprise). Locked-out states inherit the
+    standard "no active plan" error from _require_not_locked.
+    """
+    sub = lock_subscription(user) if lock else get_subscription(user)
+    _require_not_locked(sub)
+
+    plan = sub.get_effective_plan()
+    if plan is None:
+        raise PermissionDenied("No active plan. Please subscribe to ingest content.")
+
+    cap = getattr(plan, "max_kb_characters", None)
+    if cap is None or cap == -1:
+        return
+
+    current = _kb_characters_used(user, exclude_source=exclude_source)
+    if current + chars_to_add > cap:
+        remaining = max(0, cap - current)
+        raise PermissionDenied(
+            f"Knowledge base full — this would exceed the "
+            f"{cap:,}-character limit on the {plan.display_name} plan. "
+            f"You have ~{remaining:,} characters of headroom. "
+            "Trim a source or upgrade to make room."
+        )
+
+
+def kb_characters_headroom(user, exclude_source=None):
+    """How many more characters the user may ingest right now.
+
+    Returns None when the plan is unlimited (Enterprise / cap == -1). Raises
+    PermissionDenied for locked / no-plan states — the same gate as
+    check_kb_characters_limit — so callers that trim-to-fit still respect
+    subscription locks. `exclude_source` mirrors check_kb_characters_limit:
+    pass the source being rebuilt so its soon-to-be-replaced rows don't count.
+    """
+    sub = get_subscription(user)
+    _require_not_locked(sub)
+    plan = sub.get_effective_plan()
+    if plan is None:
+        raise PermissionDenied("No active plan. Please subscribe to ingest content.")
+    cap = getattr(plan, "max_kb_characters", None)
+    if cap is None or cap == -1:
+        return None
+    return max(0, cap - _kb_characters_used(user, exclude_source=exclude_source))
+
+
+def check_pages_limit(user, pages_to_add: int = 0, chatbot=None, exclude_source=None):
     """
     Checks crawled page limit against the active plan.
 
     Scoping notes:
       • When `chatbot` is supplied, the count is restricted to that bot's
-        sources. The Knowledge tab is bot-scoped (sources from other bots
-        and orphans with chatbot=NULL are hidden from the list), so
-        gating account-wide produced confusing "Page limit reached" errors
-        for users who had zero sources visible in the current bot but
-        leftover crawled pages elsewhere.
+        sources — and a bot can own MANY website sources, so this correctly
+        sums success pages across every website attached to the bot. The
+        Knowledge tab is bot-scoped (sources from other bots and orphans
+        with chatbot=NULL are hidden from the list), so gating account-wide
+        produced confusing "Page limit reached" errors for users who had
+        zero sources visible in the current bot but leftover crawled pages
+        elsewhere.
       • When `chatbot` is None we still count account-wide — useful for
         admin / cross-bot gates if those ever ship.
+      • `exclude_source` drops one KnowledgeSource's pages from the count.
+        A rebuild deletes the source's CrawledPage rows and re-creates them,
+        so without this the source's existing success pages would be counted
+        on top of the same URLs in `pages_to_add` and falsely trip the cap.
     """
     sub = get_subscription(user)
     plan = sub.get_effective_plan()
@@ -383,13 +517,337 @@ def check_pages_limit(user, pages_to_add: int = 0, chatbot=None):
     ).exclude(crawl__knowledge_source__chatbot__is_deleted=True)
     if chatbot is not None:
         qs = qs.filter(crawl__knowledge_source__chatbot=chatbot)
+    if exclude_source is not None:
+        qs = qs.exclude(crawl__knowledge_source_id=exclude_source)
 
     current = qs.count()
     if current + pages_to_add > plan.max_pages_scraped:
-        scope = "this chatbot" if chatbot is not None else "your current plan"
+        scope = "this chatbot" if chatbot is not None else "your plan"
+        cap = plan.max_pages_scraped
+        remaining = max(0, cap - current)
+        if current >= cap:
+            # Genuinely at/over the cap.
+            raise PermissionDenied(
+                f"You've used all {cap} pages on {scope}. "
+                "Delete some pages or upgrade to add more."
+            )
+        # Has headroom, but this request would overflow it. State the real
+        # numbers (used / cap / how many can still be added) so the message
+        # matches what the user sees in their source list — "Page limit
+        # reached" at 7/10 read as a bug.
+        attempt = f"{pages_to_add} page{'s' if pages_to_add != 1 else ''}"
         raise PermissionDenied(
-            f"Page limit of {plan.max_pages_scraped} reached on {scope}."
+            f"Adding {attempt} would exceed your {cap}-page limit on {scope}. "
+            f"You've used {current} of {cap}; you can add up to {remaining} more, "
+            "or upgrade for a higher limit."
         )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Model-tier enforcement
+#
+# Plan.model_tier decides which LLMs a plan may invoke. Nothing used to enforce
+# it: chatbot_service called model=chatbot.model directly, so a cheap-tier user
+# could point their bot at gpt-4o and bill us at GPT-4o rates — a pure cost
+# leak. These helpers are the single source of truth for "what may this user
+# run", used both as a hard gate on save and a soft downgrade at call time.
+#
+# The catalogue lives in the AIModel registry (apps.chatbots.models.AIModel):
+# each row carries a `min_tier` — the cheapest plan tier allowed to use it.
+# Availability is registry-driven so admins can add/move models without a
+# deploy. The hardcoded fallback below is a SAFETY net only — used when the
+# registry is empty or unreachable (fresh deploy before the seed migration, or
+# a DB hiccup) so the app always has a known-cheap baseline and never errors
+# open onto an expensive model.
+# ─────────────────────────────────────────────────────────────────────────────
+
+# Which model `min_tier` values qualify for a given PLAN tier. A plan may use
+# any model whose min_tier is at or below its own (trial < mini < mixed < all),
+# so each tier is a superset of the cheaper one — trial(1) ⊂ Launch(3) ⊂
+# Growth(7) ⊂ Scale(all).
+_QUALIFYING_MIN_TIERS = {
+    "trial": ("trial",),
+    "mini":  ("trial", "mini"),
+    "mixed": ("trial", "mini", "mixed"),
+    "all":   ("trial", "mini", "mixed", "all"),
+}
+
+# Minimal safe sets used ONLY when the registry has no active rows / is down.
+# gpt-5-nano is the cheapest model and the trial-tier floor, so it's always safe.
+_FALLBACK_TIER_MODELS = {
+    "trial": {"gpt-5-nano"},
+    "mini":  {"gpt-5-nano", "gpt-4o-mini", "gpt-5.4-nano"},
+    "mixed": {"gpt-5-nano", "gpt-4o-mini", "gpt-5.4-nano",
+              "gpt-5-mini", "o4-mini", "gpt-5.4-mini", "gpt-5.1"},
+}
+
+# Cheapest capable model — the floor every tier (incl. free trial) falls back to.
+_TIER_FALLBACK_MODEL = "gpt-5-nano"
+
+
+def _effective_tier(user) -> str:
+    """
+    The legacy model_tier to enforce for this user right now. Locked-out states
+    (trial-expired / halted / cancelled-past-period → no effective plan)
+    collapse to the most restrictive tier so they can never reach an
+    expensive model.
+
+    LEGACY — kept as a fallback for the new quality-tier predicate (see
+    `_effective_quality_tiers`).
+    """
+    from apps.billing.models import Plan
+    sub = get_subscription(user)
+    plan = sub.get_effective_plan()
+    return plan.model_tier if plan else Plan.MODEL_TIER_TRIAL
+
+
+def effective_model_tier(user) -> str:
+    """Public accessor for the legacy model_tier — see `_effective_tier`."""
+    return _effective_tier(user)
+
+
+# ── New: quality-tier predicate (architecture doc §4.3) ──────────────────────
+#
+# `model.is_active AND model.quality_tier IN plan.allowed_quality_tiers`
+#
+# This is the single predicate that supersedes the (model_tier, min_tier) pair.
+# We keep the legacy path live as a fallback during the cutover — if a plan
+# row hasn't been backfilled, gating routes through the old logic so existing
+# customers never get locked out by an incomplete migration.
+
+
+def _effective_quality_tiers(user):
+    """The quality tiers the user's plan permits, or None to signal the caller
+    should fall back to the legacy model_tier predicate.
+
+    Returns:
+        list[str] — the explicit tiers from Plan.allowed_quality_tiers
+        []        — locked-out / no effective plan (no AI access)
+        None      — plan exists but hasn't been backfilled with the new field
+                    (use legacy path)
+    """
+    sub = get_subscription(user)
+    plan = sub.get_effective_plan()
+    if plan is None:
+        return []  # locked-out → no access
+    tiers = getattr(plan, "allowed_quality_tiers", None)
+    if tiers is None:
+        return None  # plan not migrated yet; fall back to legacy path
+    return list(tiers)
+
+
+def _models_for_quality_tiers(tiers):
+    """Set of api_ids whose quality_tier is in `tiers`. Empty set if tiers is
+    empty (locked-out). Registry-driven, with a static fallback on registry
+    outage so we never error open onto an expensive model.
+    """
+    if not tiers:
+        return set()
+    from apps.chatbots.models import AIModel
+    try:
+        rows = AIModel.objects.filter(
+            is_active=True, quality_tier__in=list(tiers)
+        ).values_list("api_id", flat=True)
+        result = set(rows)
+    except Exception:
+        logger.exception("AIModel registry unavailable — falling back on safe set")
+        result = set()
+    if not result:
+        # Registry empty or down. Map the requested tier list onto the legacy
+        # safe sets so the floor model is always reachable.
+        if "flagship" in tiers or "premium" in tiers or "advanced" in tiers:
+            result = set(_FALLBACK_TIER_MODELS.get("mixed", ()))
+        elif "standard" in tiers:
+            result = set(_FALLBACK_TIER_MODELS.get("mini", ()))
+        else:
+            result = {_TIER_FALLBACK_MODEL}
+    return result
+
+
+def _models_for_tier_from_rows(rows, tier) -> set:
+    """Pure mapping: given (api_id, min_tier) rows, the set allowed for `tier`."""
+    qualifying = _QUALIFYING_MIN_TIERS.get(tier, ("trial",))
+    return {api_id for api_id, min_tier in rows if min_tier in qualifying}
+
+
+def _active_model_rows():
+    """(api_id, min_tier) for every active registry model. Isolated for tests."""
+    from apps.chatbots.models import AIModel
+    return list(
+        AIModel.objects.filter(is_active=True).values_list("api_id", "min_tier")
+    )
+
+
+def allowed_models_for_tier(tier):
+    """
+    LEGACY accessor — set of model ids the legacy plan tier may use, or None
+    meaning "any model" (the 'all' tier). Kept for callers that still operate
+    on the old tier vocabulary (model-catalog view, admin tooling).
+
+    New code should resolve allowed models via `_models_for_quality_tiers` off
+    Plan.allowed_quality_tiers instead.
+    """
+    from apps.billing.models import Plan
+    if tier == Plan.MODEL_TIER_ALL:
+        return None
+    try:
+        rows = _active_model_rows()
+    except Exception:
+        logger.exception("AIModel registry unavailable — using safe fallback set")
+        rows = None
+    if not rows:
+        return set(_FALLBACK_TIER_MODELS.get(tier, {_TIER_FALLBACK_MODEL}))
+    return _models_for_tier_from_rows(rows, tier)
+
+
+def _allowed_models_for_user(user):
+    """The model id set this user may use right now. Routes through the new
+    quality-tier predicate when the plan has been migrated; falls back to the
+    legacy min_tier path otherwise."""
+    qt = _effective_quality_tiers(user)
+    if qt is not None:
+        # Plan has been migrated — new single-predicate path.
+        return _models_for_quality_tiers(qt)
+    # Plan not migrated yet — legacy path.
+    legacy = allowed_models_for_tier(_effective_tier(user))
+    return legacy  # may be None meaning "any model" on the legacy 'all' tier
+
+
+def is_model_allowed(user, model) -> bool:
+    """True if `model` is permitted for this user."""
+    allowed = _allowed_models_for_user(user)
+    return allowed is None or model in allowed
+
+
+def check_model_allowed(user, model):
+    """
+    Hard gate: raise PermissionDenied if `model` exceeds the user's plan.
+
+    Call on chatbot create/update so a cheap-plan user can never PERSIST an
+    expensive model. The chatbot views translate PermissionDenied into a 402
+    so the frontend routes the user into the upgrade flow, same as the other
+    billing gates.
+    """
+    if model and not is_model_allowed(user, model):
+        allowed = _allowed_models_for_user(user)
+        pretty = ", ".join(sorted(allowed)) if allowed else "any model"
+        raise PermissionDenied(
+            f"The '{model}' model isn't included in your current plan "
+            f"(available: {pretty}). Upgrade to use more capable models."
+        )
+
+
+def cheapest_allowed_model(user) -> str:
+    """The cheapest model the user's plan can actually run, as an api_id.
+
+    Customers buy quality TIERS, not model names (architecture §1–3). The
+    global default model (gpt-5-nano) lives in the `nano` tier, which ONLY the
+    Free plan permits — so a paid plan's floor is NOT nano. It's the cheapest
+    model inside that plan's lowest allowed tier (e.g. Launch → Standard →
+    GPT-4o Mini). Selection order: lowest quality-tier rank, then
+    routing_priority, then input cost — i.e. the same "cheapest capable" rule
+    the router uses (§5).
+
+    Falls back to the hardcoded nano floor only when the user has no allowed
+    models at all (locked out / registry down), so callers always get a usable
+    string and never error open onto an expensive model.
+    """
+    from apps.chatbots.models import AIModel
+
+    allowed = _allowed_models_for_user(user)  # None ⇒ "any model" (legacy 'all')
+    qs = AIModel.objects.filter(is_active=True)
+    if allowed is not None:
+        if not allowed:
+            return _TIER_FALLBACK_MODEL  # locked out — no AI access
+        qs = qs.filter(api_id__in=list(allowed))
+    rows = list(
+        qs.values_list("api_id", "quality_tier", "routing_priority", "input_cost_per_mtok")
+    )
+    if not rows:
+        return _TIER_FALLBACK_MODEL
+    rows.sort(key=lambda r: (AIModel.quality_rank(r[1]), r[2], r[3]))
+    return rows[0][0]
+
+
+def resolve_allowed_model(user, requested_model) -> str:
+    """
+    Soft runtime safeguard for the generation path. Returns `requested_model`
+    when the tier allows it, else the cheapest capable model THIS PLAN allows.
+
+    Never raises: a plan downgrade (or a legacy model grandfathered onto a bot)
+    must not hard-break an existing bot's chat — but it must also never keep
+    billing us at the richer model's rate, NOR fall back to a model the plan
+    can't run (nano is Free-only). So we silently clamp to the plan's cheapest
+    in-plan model instead.
+    """
+    if requested_model and is_model_allowed(user, requested_model):
+        return requested_model
+    return cheapest_allowed_model(user)
+
+
+# Canonical low→high ladder for routing/clamping (architecture §2).
+_QUALITY_ORDER = ["nano", "standard", "advanced", "premium", "flagship"]
+
+
+def _plan_max_tier(user):
+    """Highest quality tier the user's plan permits, or None when locked out."""
+    ranked = [t for t in effective_quality_tiers(user) if t in _QUALITY_ORDER]
+    if not ranked:
+        return None
+    return max(ranked, key=_QUALITY_ORDER.index)
+
+
+def cheapest_model_in_tier(user, desired_tier) -> str:
+    """Cheapest in-plan model for `desired_tier`, CLAMPED to the plan's ceiling.
+
+    Implements the routing step from architecture §5: the router asks for a
+    tier based on retrieval confidence (strong→standard, weak→advanced,
+    very-weak→premium) and we return the cheapest active model in that tier —
+    but never above what the plan allows. A Launch (Standard-only) plan
+    therefore stays on Standard no matter what tier the router requests; a
+    Growth plan can escalate Standard→Advanced but not to Premium. Falls back
+    to the plan's overall cheapest model, and never raises — routing must not
+    break a live chat.
+    """
+    from apps.chatbots.models import AIModel
+
+    if desired_tier not in _QUALITY_ORDER:
+        return cheapest_allowed_model(user)
+
+    max_tier = _plan_max_tier(user)
+    target = desired_tier
+    if max_tier is not None and _QUALITY_ORDER.index(desired_tier) > _QUALITY_ORDER.index(max_tier):
+        target = max_tier  # clamp down to the plan ceiling
+
+    allowed = _allowed_models_for_user(user)  # None ⇒ any model (legacy 'all')
+    qs = AIModel.objects.filter(is_active=True, quality_tier=target)
+    if allowed is not None:
+        if not allowed:
+            return cheapest_allowed_model(user)
+        qs = qs.filter(api_id__in=list(allowed))
+    rows = list(qs.values_list("api_id", "routing_priority", "input_cost_per_mtok"))
+    if not rows:
+        return cheapest_allowed_model(user)
+    rows.sort(key=lambda r: (r[1], r[2]))  # routing_priority, then input cost
+    return rows[0][0]
+
+
+def effective_quality_tiers(user):
+    """Public accessor: the quality tiers the user's plan currently permits.
+    Returns [] when locked out; the legacy model_tier list when the plan
+    hasn't been migrated yet (so callers can still render something useful)."""
+    tiers = _effective_quality_tiers(user)
+    if tiers is not None:
+        return tiers
+    # Plan not migrated — synthesise from the legacy mapping so the UI still
+    # has a clean answer to "which tiers does this user get?"
+    legacy = _effective_tier(user)
+    return {
+        "trial": ["nano"],
+        "mini":  ["standard"],
+        "mixed": ["standard", "advanced"],
+        "all":   ["standard", "advanced", "premium", "flagship"],
+    }.get(legacy, ["nano"])
 
 
 def get_subscription_status(user):
@@ -434,12 +892,15 @@ def get_subscription_status(user):
             "max_conversations_per_month": plan.max_conversations_per_month,
             "max_pages_scraped":           plan.max_pages_scraped,
             "max_documents":               plan.max_documents,
+            # Characters is the real KB cap the UI gauges against.
+            "max_kb_characters":           plan.max_kb_characters,
         }
 
-        # On a trial, the conversation allowance is the fixed trial message
-        # balance (trial_messages_total), NOT the trial plan's monthly cap —
-        # that column is 0 for the trial plan, which made the dashboard show
-        # "used / 0". Surface the real trial balance so it reads "used / 700".
+        # On a trial, the conversation allowance is the fixed trial-message
+        # balance (Subscription.trial_messages_total — defaults to 50), NOT
+        # the trial plan's monthly cap. Surface the real trial balance so the
+        # dashboard reads "used / <trial budget>" instead of the unset plan
+        # column. Trial = 7-day preview of Free (Nano AI, 50 messages).
         if sub.is_on_trial and sub.trial_messages_total:
             data["limits"]["max_conversations_per_month"] = sub.trial_messages_total
 
@@ -451,6 +912,7 @@ def get_subscription_status(user):
         chatbots_used = user.chatbots.filter(is_deleted=False).count()
         documents_used = _document_count(user)
         pages_used     = _page_count(user)
+        characters_used = _kb_characters_used(user)
 
         if sub.is_on_trial:
             conversations_used = sub.trial_messages_used
@@ -463,6 +925,7 @@ def get_subscription_status(user):
             "conversations_used": conversations_used,
             "documents_used":     documents_used,
             "pages_used":         pages_used,
+            "characters_used":    characters_used,
             # Back-compat alias for any caller still reading messages_used.
             "messages_used":      conversations_used,
         }

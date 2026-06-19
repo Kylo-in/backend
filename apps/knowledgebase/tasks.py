@@ -52,11 +52,21 @@ def _handle_failure(job_id: str, error: Exception):
         ks = job.knowledge_source
         if ks:
             try:
-                ks.is_processing = False
-                ks.error_message = str(error)[:1000]
-                ks.save(update_fields=["is_processing", "error_message"])
+                # Route through _settle_failed_source instead of only clearing
+                # is_processing/error_message. A build can fail *fast* — e.g. at
+                # the KB-character gate, which runs AFTER _save_pages has already
+                # written CrawledPage rows as status=success/is_embedded=False,
+                # but BEFORE any embeddings exist. Those orphaned "success" rows
+                # keep counting against check_pages_limit, so a failed build
+                # silently eats page quota and can make the next create fail with
+                # a bogus "page limit reached". _settle_failed_source demotes
+                # those partial rows to FAILED, marks the crawl FAILED, and
+                # clears is_processing + records the error. It's a no-op for
+                # document/text jobs (no CrawledPage rows), so it's safe for all
+                # three pipelines that funnel through _handle_failure.
+                _settle_failed_source(ks, str(error))
             except Exception:
-                logger.exception("KS error save failed for %s", ks.id)
+                logger.exception("KS settle failed for %s", ks.id)
     except Exception:
         logger.exception("Critical failure handling job %s", job_id)
 
@@ -263,9 +273,16 @@ async def _run_document_async(job_id: str, task_self=None):
             k.error_message = ""
             k.save(update_fields=["is_indexed", "is_processing", "error_message"])
 
-            # Drop embeddings from previous ingest runs for this document
+            # Drop embeddings from previous ingest runs for this document.
+            # Document's PK IS its knowledge_source OneToOneField (primary_key=
+            # True), so the model has no `.id` attribute — `doc.id` raised
+            # "'Document' object has no attribute 'id'" and failed the whole job
+            # *after* the embeddings were already written (job showed "failed"
+            # despite is_embedded=True). Use `doc.pk`, which equals the
+            # Document PK == knowledge_source_id and is what Embedding.document_id
+            # stores.
             stale = Embedding.objects.filter(
-                document_id=doc.knowledge_source_id,
+                document_id=doc.pk,
             ).exclude(metadata__job_id=str(job_id))
             count = stale.count()
             if count:
@@ -445,12 +462,24 @@ def reap_stuck_jobs(stuck_after_minutes: int = 6):
 
 def _settle_failed_source(ks, err_message: str):
     """
-    Mark a KS as failed and demote its in-flight CrawledPage rows so they
-    don't keep counting against the user's page-quota gate. Partial pages
-    from an interrupted build are flipped from `success` → `failed`;
-    pages that were already embedded (full lifecycle) stay marked as
-    success because they represent real, usable content that survived
-    the restart.
+    Settle a KS whose build failed: keep the URL shell, throw away the failed
+    attempt's leftovers.
+
+    A failed build (e.g. it tripped the KB-character gate, or a worker crashed
+    mid-embed) leaves scraped CrawledPage rows — and sometimes partial
+    Embedding rows — that the user never asked to keep. We DELETE those so a
+    failure leaves only the source + its WebsiteCrawl base_url behind; the user
+    can hit Re-crawl to start the whole scan→build process over cleanly.
+
+    What survives, deliberately:
+      • the KnowledgeSource and its WebsiteCrawl (so the URL stays listed);
+      • any pages that DID make it all the way through embedding
+        (is_embedded=True) plus their Embedding rows — these belong to a
+        PREVIOUSLY successful index and must not be wiped just because a later
+        re-crawl failed.
+
+    So: a brand-new source that never indexed is reduced to a clean URL shell,
+    while an already-working source keeps its live index intact.
     """
     ks.is_processing = False
     ks.error_message = err_message[:1000]
@@ -460,23 +489,33 @@ def _settle_failed_source(ks, err_message: str):
         crawl = WebsiteCrawl.objects.filter(knowledge_source=ks).first()
         if not crawl:
             return
-        # Demote pages that were marked success but never made it through
-        # embedding. These are the rows that inflate `check_pages_limit`
-        # after a crashed build.
-        partial = CrawledPage.objects.filter(
-            crawl=crawl, status=CrawledPage.STATUS_SUCCESS, is_embedded=False,
-        )
-        demoted = partial.update(status=CrawledPage.STATUS_FAILED)
-        if demoted:
+
+        # The failed attempt's pages = everything not embedded (scraped-but-
+        # unindexed, plus skipped discovery placeholders). Delete them and any
+        # embeddings that happened to be tied to them.
+        partial = CrawledPage.objects.filter(crawl=crawl, is_embedded=False)
+        Embedding.objects.filter(page__in=partial).delete()
+        deleted, _ = partial.delete()
+        if deleted:
             logger.info(
-                "[Watchdog] Demoted %d partial CrawledPage rows for KS %s",
-                demoted, ks.id,
+                "[Watchdog] Deleted %d partial page(s) for KS %s (kept the URL)",
+                deleted, ks.id,
             )
-        # Mark the crawl itself as failed so the row badge in the UI
-        # reflects the real state.
-        if crawl.status != WebsiteCrawl.STATUS_FAILED:
-            crawl.status = WebsiteCrawl.STATUS_FAILED
-            crawl.save(update_fields=["status"])
+
+        # Recompute counters from what actually survives (the embedded pages,
+        # if any). A source with surviving embedded pages stays "completed";
+        # one reduced to a bare URL shell is "failed".
+        survivors = CrawledPage.objects.filter(crawl=crawl)
+        crawl.pages_found   = survivors.count()
+        crawl.pages_crawled = survivors.filter(status=CrawledPage.STATUS_SUCCESS).count()
+        crawl.pages_failed  = 0
+        crawl.status = (
+            WebsiteCrawl.STATUS_COMPLETED if crawl.pages_crawled
+            else WebsiteCrawl.STATUS_FAILED
+        )
+        crawl.save(update_fields=[
+            "pages_found", "pages_crawled", "pages_failed", "status",
+        ])
     except Exception:
         logger.exception("Failed to settle CrawledPage rows for KS %s", ks.id)
 

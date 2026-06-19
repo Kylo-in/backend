@@ -29,16 +29,51 @@ from apps.knowledgebase.models import CrawledPage, Embedding, KnowledgeSource, W
 logger = logging.getLogger(__name__)
 
 
-def _bot_website_source(chatbot):
-    """
-    Helper for the legacy training_views: return THE website-typed
-    KnowledgeSource attached to this bot, if any. After the M2O refactor a
-    bot can own many sources, but this discovery + build wizard only ever
-    cared about the website one.
+def _bot_website_sources(chatbot):
+    """All website-typed KnowledgeSources attached to this bot (newest first).
+
+    A bot can own MANY website sources after the M2O refactor — one per
+    distinct site the user adds. The wizard endpoints below operate on a
+    single one resolved via `_resolve_website_source`.
     """
     return chatbot.knowledge_sources.filter(
         source_type=KnowledgeSource.SOURCE_TYPE_WEBSITE,
-    ).first()
+    ).order_by("-created_at")
+
+
+def _bot_website_source(chatbot):
+    """
+    Backward-compat single-source accessor: THE (most-recent) website source
+    for this bot, if any. Retained so legacy call sites keep working; new
+    code should use `_resolve_website_source` to target a specific site.
+    """
+    return _bot_website_sources(chatbot).first()
+
+
+def _request_ks_id(request):
+    """Pull an optional knowledge_source_id from body or query string."""
+    val = None
+    data = getattr(request, "data", None)
+    if isinstance(data, dict):
+        val = data.get("knowledge_source_id")
+    if not val:
+        val = request.query_params.get("knowledge_source_id")
+    return (val or "").strip() or None
+
+
+def _resolve_website_source(chatbot, request):
+    """
+    Resolve which website source a wizard action targets:
+      1. explicit `knowledge_source_id` (body or query) → that source, scoped
+         to this bot so users can't reach another bot's source;
+      2. otherwise the bot's most-recent website source (back-compat).
+    Returns None when nothing matches.
+    """
+    ks_id = _request_ks_id(request)
+    qs = _bot_website_sources(chatbot)
+    if ks_id:
+        return qs.filter(id=ks_id).first()
+    return qs.first()
 
 
 # ── Discovery ─────────────────────────────────────────────────────────────────
@@ -91,8 +126,31 @@ class ChatbotDiscoverWebsiteView(APIView):
             )
 
         with transaction.atomic():
-            knowledge_source = _bot_website_source(chatbot)
-            if not knowledge_source:
+            # ADDITIVE multi-site resolution. Previously this reused the bot's
+            # single website source and overwrote it — so scanning a SECOND
+            # site silently destroyed the first one's crawl + pages. Now:
+            #   1. explicit knowledge_source_id → re-scan THAT site (replace
+            #      its crawl);
+            #   2. else a source already pointing at the SAME base_url →
+            #      re-scan it (idempotent re-discovery of the same site);
+            #   3. else CREATE a new source so the existing site(s) are kept.
+            ks_id = _request_ks_id(request)
+            knowledge_source = None
+            if ks_id:
+                knowledge_source = _bot_website_sources(chatbot).filter(id=ks_id).first()
+                if not knowledge_source:
+                    return Response(
+                        {"detail": "knowledge_source_id not found for this chatbot."},
+                        status=status.HTTP_404_NOT_FOUND,
+                    )
+            if knowledge_source is None:
+                knowledge_source = (
+                    _bot_website_sources(chatbot)
+                    .filter(website_crawl__base_url=url)
+                    .first()
+                )
+
+            if knowledge_source is None:
                 knowledge_source = KnowledgeSource.objects.create(
                     user=request.user,
                     chatbot=chatbot,
@@ -160,11 +218,28 @@ class ChatbotDiscoverWebsiteView(APIView):
         from apps.knowledgebase.services.discovery_service import classify
 
         chatbot = get_object_or_404(Chatbot, id=chatbot_id, user=request.user, is_deleted=False)
-        knowledge_source = _bot_website_source(chatbot)
+
+        # Multi-site summary: every website source on the bot, so the UI can
+        # list all sites and let the user pick which one to view/edit. The
+        # detailed `discovered` payload below is for the resolved (selected
+        # or most-recent) source — back-compat with single-site clients.
+        all_sources = list(_bot_website_sources(chatbot))
+        sources_summary = []
+        for src in all_sources:
+            c = WebsiteCrawl.objects.filter(knowledge_source=src).first()
+            sources_summary.append({
+                "knowledge_source_id": str(src.id),
+                "base_url":            c.base_url if c else "",
+                "is_indexed":          src.is_indexed,
+                "is_processing":       src.is_processing,
+                "pages_found":         c.pages_found if c else 0,
+            })
+
+        knowledge_source = _resolve_website_source(chatbot, request)
         if not knowledge_source:
             return Response(
                 {"discovered": [], "total": 0, "junk_count": 0,
-                 "base_url": "", "is_indexed": False},
+                 "base_url": "", "is_indexed": False, "sources": sources_summary},
                 status=status.HTTP_200_OK,
             )
 
@@ -172,7 +247,9 @@ class ChatbotDiscoverWebsiteView(APIView):
         if not crawl:
             return Response(
                 {"discovered": [], "total": 0, "junk_count": 0,
-                 "base_url": "", "is_indexed": knowledge_source.is_indexed},
+                 "base_url": "", "is_indexed": knowledge_source.is_indexed,
+                 "knowledge_source_id": str(knowledge_source.id),
+                 "sources": sources_summary},
                 status=status.HTTP_200_OK,
             )
 
@@ -199,6 +276,7 @@ class ChatbotDiscoverWebsiteView(APIView):
                 "active_job_id":        str(active_job.id) if active_job else None,
                 "active_job_status":    active_job.status if active_job else None,
                 "active_job_progress":  active_job.progress_percentage if active_job else 0,
+                "sources":              sources_summary,
             },
             status=status.HTTP_200_OK,
         )
@@ -223,7 +301,11 @@ class ChatbotBuildView(APIView):
     @transaction.atomic
     def post(self, request, chatbot_id):
         chatbot = get_object_or_404(Chatbot, id=chatbot_id, user=request.user, is_deleted=False)
-        knowledge_source = _bot_website_source(chatbot)
+        # Target the site the client asked for (knowledge_source_id), falling
+        # back to the bot's most-recent website source for old single-site
+        # clients. With multiple sites this is what keeps a build scoped to
+        # ONE site instead of clobbering whichever happened to be .first().
+        knowledge_source = _resolve_website_source(chatbot, request)
         if not knowledge_source:
             return Response(
                 {"detail": "No knowledge source. Run /discover first."},
@@ -252,8 +334,14 @@ class ChatbotBuildView(APIView):
             # Bot-scoped page gate — matches the Knowledge tab's view of
             # the world. See `gates_service.check_pages_limit` for the
             # reasoning. The chatbot is already resolved by the
-            # get_object_or_404 above.
-            check_pages_limit(request.user, pages_to_add=len(urls), chatbot=chatbot)
+            # get_object_or_404 above. It sums success pages across ALL of
+            # the bot's website sources; exclude_source drops THIS source's
+            # current pages since the build below deletes and re-creates them
+            # (otherwise a re-crawl double-counts itself against the cap).
+            check_pages_limit(
+                request.user, pages_to_add=len(urls), chatbot=chatbot,
+                exclude_source=knowledge_source.id,
+            )
         except DjangoPermissionDenied as exc:
             return Response(
                 {"detail": str(exc), "code": "limit_reached"},
@@ -366,37 +454,37 @@ class ChatbotWebsiteView(APIView):
 
     def get(self, request, chatbot_id):
         chatbot = get_object_or_404(Chatbot, id=chatbot_id, user=request.user, is_deleted=False)
-        knowledge_source = _bot_website_source(chatbot)
-        if not knowledge_source:
+        # One row per website source on the bot (a bot can have many sites).
+        # Optionally scope to a single site via ?knowledge_source_id=.
+        sources = _bot_website_sources(chatbot)
+        ks_id = _request_ks_id(request)
+        if ks_id:
+            sources = sources.filter(id=ks_id)
+        sources = list(sources)
+        if not sources:
             return Response([], status=status.HTTP_200_OK)
-
-        crawls_qs = (
-            WebsiteCrawl.objects
-            .filter(knowledge_source=knowledge_source)
-            .select_related("job")
-        )
-        available_fields = {f.name for f in WebsiteCrawl._meta.get_fields()}
-        if "created_at" in available_fields:
-            crawls_qs = crawls_qs.order_by("-created_at")
-        elif "started_at" in available_fields:
-            crawls_qs = crawls_qs.order_by("-started_at")
-
-        crawls = list(crawls_qs)
-        if not crawls:
-            return Response([], status=status.HTTP_200_OK)
-
-        has_embeddings = Embedding.objects.filter(
-            knowledge_source=knowledge_source
-        ).exists()
-        embedded_pages_count = (
-            CrawledPage.objects.filter(
-                crawl__knowledge_source=knowledge_source, is_embedded=True
-            ).count()
-            if has_embeddings else 0
-        )
 
         results = []
-        for crawl in crawls:
+        for knowledge_source in sources:
+            crawl = (
+                WebsiteCrawl.objects
+                .filter(knowledge_source=knowledge_source)
+                .select_related("job")
+                .first()
+            )
+            if not crawl:
+                continue
+
+            has_embeddings = Embedding.objects.filter(
+                knowledge_source=knowledge_source
+            ).exists()
+            embedded_pages_count = (
+                CrawledPage.objects.filter(
+                    crawl__knowledge_source=knowledge_source, is_embedded=True
+                ).count()
+                if has_embeddings else 0
+            )
+
             job = getattr(crawl, "job", None)
             progress_current = getattr(job, "progress_current", 0)
             progress_total   = getattr(job, "progress_total",   0)
@@ -426,37 +514,61 @@ class ChatbotCrawledPagesView(APIView):
 
     def get(self, request, chatbot_id):
         chatbot = get_object_or_404(Chatbot, id=chatbot_id, user=request.user, is_deleted=False)
-        knowledge_source = _bot_website_source(chatbot)
-        if not knowledge_source:
+        # By default aggregate pages across ALL of the bot's website sources
+        # so the user sees every site's pages in one list; scope to a single
+        # site with ?knowledge_source_id=. Each page carries its source id +
+        # base_url so the frontend can group/label by site.
+        sources = _bot_website_sources(chatbot)
+        ks_id = _request_ks_id(request)
+        if ks_id:
+            sources = sources.filter(id=ks_id)
+        sources = list(sources)
+        if not sources:
             return Response(
                 {"detail": "No knowledge source found for this chatbot."},
                 status=status.HTTP_404_NOT_FOUND,
             )
 
-        try:
-            crawl = WebsiteCrawl.objects.get(knowledge_source=knowledge_source)
-        except WebsiteCrawl.DoesNotExist:
+        crawls = list(
+            WebsiteCrawl.objects.filter(knowledge_source__in=sources)
+        )
+        if not crawls:
             return Response(
                 {"detail": "No website crawl found for this chatbot."},
                 status=status.HTTP_404_NOT_FOUND,
             )
 
-        pages = CrawledPage.objects.filter(crawl=crawl).order_by("-crawled_at")
+        pages_found = sum(c.pages_found for c in crawls)
+        pages_crawled = sum(c.pages_crawled for c in crawls)
+        pages_failed = sum(c.pages_failed for c in crawls)
+        # Top-level crawl_status reflects the most-recent site (back-compat
+        # single-status field); per-site status is available via the website
+        # endpoint and each page's source id.
+        crawl_status = crawls[0].status
+
+        pages = (
+            CrawledPage.objects
+            .filter(crawl__in=crawls)
+            .select_related("crawl")
+            .order_by("-crawled_at")
+        )
         return Response({
-            "crawl_status":  crawl.status,
-            "pages_found":   crawl.pages_found,
-            "pages_crawled": crawl.pages_crawled,
-            "pages_failed":  crawl.pages_failed,
+            "crawl_status":  crawl_status,
+            "pages_found":   pages_found,
+            "pages_crawled": pages_crawled,
+            "pages_failed":  pages_failed,
             "pages": [
                 {
-                    "id":          str(p.id),
-                    "url":         p.url,
-                    "title":       p.title,
-                    "status":      p.status,
-                    "word_count":  p.word_count,
-                    "depth":       p.depth,
-                    "is_embedded": p.is_embedded,
-                    "crawled_at":  p.crawled_at.isoformat(),
+                    "id":                  str(p.id),
+                    "knowledge_source_id": str(p.crawl.knowledge_source_id),
+                    "base_url":            p.crawl.base_url,
+                    "url":                 p.url,
+                    "title":               p.title,
+                    "status":              p.status,
+                    "word_count":          p.word_count,
+                    "depth":               p.depth,
+                    "is_embedded":         p.is_embedded,
+                    "crawled_at":          p.crawled_at.isoformat(),
                 }
                 for p in pages
             ],

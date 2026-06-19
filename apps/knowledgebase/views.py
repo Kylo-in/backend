@@ -120,25 +120,24 @@ class DocumentUploadView(generics.CreateAPIView):
         # through embedding budget without ever hitting a limit.
         from apps.billing.services.gates_service import (
             check_documents_limit,
+            check_kb_characters_limit,
             get_subscription_status,
         )
         from django.core.exceptions import PermissionDenied as DjangoPermissionDenied
         try:
             check_documents_limit(request.user, documents_to_add=1)
+            # Character cap is the real KB constraint. chars_to_add=1 rejects
+            # when there's no headroom for even one character (used >= cap) —
+            # so we fail fast with a clear 402 here instead of accepting the
+            # file, queueing a job, and letting the pipeline reject it as a
+            # confusing failed ingest. Matches the frontend's used>=max gate.
+            check_kb_characters_limit(request.user, chars_to_add=1)
         except DjangoPermissionDenied as exc:
             # Return a structured payload so the frontend can render an
-            # inline "delete a document to free room OR upgrade" CTA
+            # inline "delete a source to free room OR upgrade" CTA
             # instead of a generic toast.
-            status_payload = get_subscription_status(request.user)
             return Response(
-                {
-                    "detail": str(exc),
-                    "code":   "limit_reached",
-                    "limit":  "documents",
-                    "current": status_payload.get("usage", {}).get("documents_used", 0),
-                    "max":     status_payload.get("limits", {}).get("max_documents", 0),
-                    "plan_name": status_payload.get("plan_name"),
-                },
+                self._limit_payload(request.user, str(exc)),
                 status=status.HTTP_402_PAYMENT_REQUIRED,
             )
 
@@ -153,6 +152,30 @@ class DocumentUploadView(generics.CreateAPIView):
             },
             status=status.HTTP_201_CREATED,
         )
+
+    @staticmethod
+    def _limit_payload(user, detail):
+        """Shared 402 body for document/character caps — whichever tripped."""
+        from apps.billing.services.gates_service import get_subscription_status
+        s = get_subscription_status(user)
+        usage, limits = s.get("usage", {}), s.get("limits", {})
+        # "characters" vs "documents" — pick the cap actually at its limit so
+        # the UI highlights the right gauge.
+        chars_full = (
+            limits.get("max_kb_characters", -1) not in (-1, None)
+            and usage.get("characters_used", 0) >= limits.get("max_kb_characters", 0)
+        )
+        limit_key = "characters" if chars_full else "documents"
+        return {
+            "detail":    detail,
+            "code":      "limit_reached",
+            "limit":     limit_key,
+            "current":   usage.get(f"{limit_key}_used", 0),
+            "max":       limits.get(
+                "max_kb_characters" if chars_full else "max_documents", 0
+            ),
+            "plan_name": s.get("plan_name"),
+        }
 
 
 # ----------------------------------------------------------
@@ -174,22 +197,16 @@ class TextSourceCreateView(generics.CreateAPIView):
     def create(self, request, *args, **kwargs):
         from apps.billing.services.gates_service import (
             check_documents_limit,
-            get_subscription_status,
+            check_kb_characters_limit,
         )
         from django.core.exceptions import PermissionDenied as DjangoPermissionDenied
         try:
             check_documents_limit(request.user, documents_to_add=1)
+            # Fail fast when the KB has no headroom left (see DocumentUploadView).
+            check_kb_characters_limit(request.user, chars_to_add=1)
         except DjangoPermissionDenied as exc:
-            status_payload = get_subscription_status(request.user)
             return Response(
-                {
-                    "detail": str(exc),
-                    "code":   "limit_reached",
-                    "limit":  "documents",
-                    "current": status_payload.get("usage", {}).get("documents_used", 0),
-                    "max":     status_payload.get("limits", {}).get("max_documents", 0),
-                    "plan_name": status_payload.get("plan_name"),
-                },
+                DocumentUploadView._limit_payload(request.user, str(exc)),
                 status=status.HTTP_402_PAYMENT_REQUIRED,
             )
 
@@ -279,7 +296,9 @@ class WebsiteCrawlCreateView(generics.CreateAPIView):
 
     @transaction.atomic
     def create(self, request, *args, **kwargs):
-        from apps.billing.services.gates_service import check_pages_limit
+        from apps.billing.services.gates_service import (
+            check_pages_limit, check_kb_characters_limit,
+        )
         from rest_framework.exceptions import PermissionDenied as DRFPermissionDenied
         from django.core.exceptions import PermissionDenied as DjangoPermissionDenied
 
@@ -296,6 +315,10 @@ class WebsiteCrawlCreateView(generics.CreateAPIView):
             # +1 here is a coarse pre-check; the crawler enforces the real
             # per-job page cap mid-flight via WebsiteCrawl.max_pages.
             check_pages_limit(request.user, pages_to_add=1, chatbot=chatbot)
+            # Fail fast if the KB has no headroom left — otherwise the crawl
+            # would run, scrape, and the pipeline's keep-what-fits trim would
+            # index zero pages and raise. chars_to_add=1 trips at used >= cap.
+            check_kb_characters_limit(request.user, chars_to_add=1)
         except DjangoPermissionDenied as exc:
             raise DRFPermissionDenied(str(exc))
 
@@ -370,10 +393,40 @@ class KnowledgeSourceRecrawlView(APIView):
             CrawledPage.objects.filter(crawl=crawl).values_list("url", flat=True)
         )
         if not urls:
-            return Response(
-                {"detail": "No pages to re-crawl. Add pages via discovery first."},
-                status=status.HTTP_400_BAD_REQUEST,
+            # No stored pages — this is the clean URL shell left behind after a
+            # failed build was settled (pages/embeddings deleted, base_url
+            # kept). Re-run discovery on the base_url so the Re-crawl icon
+            # transparently restarts the full scan→build process instead of
+            # erroring with "nothing to re-crawl".
+            from apps.knowledgebase.services.discovery_service import DiscoveryService
+            from asgiref.sync import async_to_sync
+
+            if not crawl.base_url:
+                return Response(
+                    {"detail": "This source has no URL to re-scan."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            try:
+                discovered = async_to_sync(
+                    DiscoveryService(crawl.base_url, max_urls=200).discover
+                )()
+            except Exception as exc:
+                logger.exception("Re-scan failed for %s: %s", crawl.base_url, exc)
+                return Response(
+                    {"detail": f"Couldn't re-scan {crawl.base_url}: {exc}"},
+                    status=status.HTTP_502_BAD_GATEWAY,
+                )
+            # Prefer the non-junk pages (same default as first-time discovery);
+            # fall back to everything if the heuristic flagged them all.
+            urls = (
+                [d["url"] for d in discovered if not d.get("is_junk")]
+                or [d["url"] for d in discovered]
             )
+            if not urls:
+                return Response(
+                    {"detail": f"Re-scan of {crawl.base_url} found no pages to crawl."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
 
         # Mirror ChatbotBuildView: reset crawl counters, clear is_indexed,
         # delete old page rows so we don't carry stale content_text.

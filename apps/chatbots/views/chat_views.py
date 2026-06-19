@@ -21,6 +21,10 @@ from rest_framework.views import APIView
 from apps.chatbots.models import Chatbot, Conversation, Message
 from apps.chatbots.serializers import ChatMessageSerializer, MessageSerializer
 from apps.chatbots.services.chatbot_service import ChatbotService
+from apps.chatbots.throttles import (
+    PreviewChatHourlyThrottle,
+    PreviewChatDailyThrottle,
+)
 
 # ── Local — other apps ────────────────────────────────────────────────────────
 from apps.billing.services.gates_service import (
@@ -35,9 +39,16 @@ logger = logging.getLogger(__name__)
 class ChatbotChatView(APIView):
     """
     POST — Send a message to a chatbot and receive a RAG-generated response.
+
     Subscription-gated: expired / halted / cancelled accounts receive 402.
+
+    This is the dashboard "Test your bot" endpoint — owner-only. We DON'T
+    meter it (testing your own bot must not eat your conversation budget),
+    which means without protection it would be a free LLM faucet. The
+    PreviewChat* throttles cap it at 50/hour + 200/day per user.
     """
     permission_classes = [permissions.IsAuthenticated]
+    throttle_classes   = [PreviewChatHourlyThrottle, PreviewChatDailyThrottle]
 
     def post(self, request, chatbot_id):
         # ── Subscription gate ────────────────────────────────────────────────
@@ -146,12 +157,20 @@ class ChatbotChatView(APIView):
             if response_data.get("handoff"):
                 conversation.flag_for_human()
 
+            retrieval = response_data.get("retrieval")
+            perf = response_data.get("perf")
             assistant_msg = Message.objects.create(
                 conversation=conversation,
                 role=Message.ROLE_ASSISTANT,
                 content=response_data["answer"],
                 cited_sources=response_data["sources"],
+                metadata={"retrieval": retrieval} if retrieval else {},
             )
+
+            # Async observability log — never blocking, never fatal.
+            if perf:
+                from apps.chatbots.tasks import _enqueue_routing_log
+                _enqueue_routing_log(assistant_msg.id, perf)
 
             # ── Usage metering ───────────────────────────────────────────────
             # Bump only AFTER the LLM call succeeded — don't charge users for

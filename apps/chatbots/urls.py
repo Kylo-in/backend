@@ -28,6 +28,13 @@ urlpatterns = [
         name="tool-catalog",
     ),
 
+    # AI model catalog (feeds the Behaviour-tab model picker)
+    path(
+        "chatbot/models/catalog/",
+        views.ModelCatalogView.as_view(),
+        name="model-catalog",
+    ),
+
     # "Improve with AI" — LLM rewrite of a bot's system instructions
     path(
         "chatbot/<uuid:chatbot_id>/improve-instructions/",

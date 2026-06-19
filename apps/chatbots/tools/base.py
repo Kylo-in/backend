@@ -39,6 +39,11 @@ class ToolContext:
     lead: Any = None                                     # LeadCapture instance
     handoff: bool = False                                # transfer_to_human fired
     events: List[Dict] = field(default_factory=list)     # misc audit events
+    # Retrieval summaries collected from every knowledge-base call in this turn
+    # (preload + any explicit tool searches). The service takes the strongest
+    # signal across these to populate Message.metadata.retrieval — see
+    # "Routing Observability" §2.2.
+    retrieval_signals: List[Dict] = field(default_factory=list)
 
 
 class Tool:

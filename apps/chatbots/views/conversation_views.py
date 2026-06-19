@@ -8,7 +8,7 @@ from __future__ import annotations
 import logging
 
 # ── Django ────────────────────────────────────────────────────────────────────
-from django.db.models import F, OuterRef, Q, Subquery
+from django.db.models import Count, F, OuterRef, Prefetch, Q, Subquery
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 
@@ -36,11 +36,45 @@ class ConversationListView(generics.ListAPIView):
         )
         # Exclude dashboard "Test your bot" chats — they're not real visitor
         # conversations and must not appear in the inbox.
-        return (
+        # Annotate visitor-rating tallies so the inbox can show per-chat
+        # 👍/👎 badges and filter counts without an extra query per row.
+        qs = (
             chatbot.conversations
             .exclude(source=Conversation.SOURCE_DASHBOARD)
+            # Embedded MessageSerializer reads each message's routing_decision
+            # (OneToOne) for the model/tier label — prefetch it so the nested
+            # serialization doesn't fan out into an N+1.
+            .prefetch_related(
+                Prefetch(
+                    "messages",
+                    queryset=Message.objects.select_related("routing_decision").order_by("created_at"),
+                )
+            )
+            .annotate(
+                positive_count=Count(
+                    "messages",
+                    filter=Q(messages__rating=Message.RATING_UP),
+                    distinct=True,
+                ),
+                negative_count=Count(
+                    "messages",
+                    filter=Q(messages__rating=Message.RATING_DOWN),
+                    distinct=True,
+                ),
+            )
             .order_by("-updated_at")
         )
+
+        # Optional server-side filter: ?rating=positive|negative
+        # (also accepts up|down). Keeps only conversations that received at
+        # least one rating of that kind. The frontend filters client-side too,
+        # but this lets the endpoint scale if the list ever paginates.
+        rating = (self.request.query_params.get("rating") or "").strip().lower()
+        if rating in ("positive", "up"):
+            qs = qs.filter(positive_count__gt=0)
+        elif rating in ("negative", "down"):
+            qs = qs.filter(negative_count__gt=0)
+        return qs
 
 
 class ConversationDetailView(generics.RetrieveDestroyAPIView):
@@ -74,7 +108,13 @@ class ConversationMessagesView(generics.ListAPIView):
             chatbot__user=account_owner(self.request.user),
             chatbot__is_deleted=False,
         )
-        return conversation.messages.all().order_by("created_at")
+        # select_related the OneToOne RoutingDecision so MessageSerializer can
+        # surface the model/tier per turn without an N+1 query.
+        return (
+            conversation.messages
+            .select_related("routing_decision")
+            .order_by("created_at")
+        )
 
 
 class ConversationCountView(APIView):

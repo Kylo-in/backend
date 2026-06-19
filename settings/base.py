@@ -64,9 +64,11 @@ RAZORPAY_KEY_ID         = env("RAZORPAY_KEY_ID", required=True)
 RAZORPAY_KEY_SECRET     = env("RAZORPAY_KEY_SECRET", required=True)
 RAZORPAY_WEBHOOK_SECRET = env("RAZORPAY_WEBHOOK_SECRET", required=True)
 
-# Trial config
+# Trial config — 7-day preview of Free (Nano AI, 50 messages). Override the
+# balance via env for temporary promo campaigns (e.g. launch events); the
+# normal product behaviour is "Trial = preview of Free, no cliff."
 TRIAL_DAYS             = int(env("TRIAL_DAYS", "7"))
-TRIAL_MESSAGE_BALANCE  = int(env("TRIAL_MESSAGE_BALANCE", "700"))
+TRIAL_MESSAGE_BALANCE  = int(env("TRIAL_MESSAGE_BALANCE", "50"))
 
 # ── Soft-delete & cleanup retention ───────────────────────────────
 # How long a soft-deleted chatbot stays restorable in the trash before the
@@ -301,6 +303,14 @@ REST_FRAMEWORK = {
         "pwd_reset_account":   "3/hour",   # reset emails per target address
         "pwd_reset_confirm":   "10/hour",  # reset-token submissions per IP
         "signup":              "10/hour",  # new accounts per IP
+
+        # ── Dashboard "Test your bot" preview chat (apps/chatbots/throttles.py) ──
+        # The preview path is intentionally unmetered so owners can iterate on
+        # their bot without burning their conversation budget. Rate caps stop
+        # the endpoint becoming a free LLM faucet. Two windows applied together
+        # so neither bursts nor pacing escape.
+        "preview_chat_hour":   "50/hour",  # burst window
+        "preview_chat_day":    "200/day",  # defense-in-depth pacing window
     },
 }
 

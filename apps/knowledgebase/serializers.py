@@ -126,6 +126,7 @@ class KnowledgeSourceSerializer(serializers.ModelSerializer):
     document            = DocumentSerializer(read_only=True)
     text_snippet        = TextSnippetSerializer(read_only=True)
     total_content_size  = serializers.IntegerField(read_only=True)
+    total_characters    = serializers.IntegerField(read_only=True)
     latest_job          = serializers.SerializerMethodField()
 
     class Meta:
@@ -135,7 +136,7 @@ class KnowledgeSourceSerializer(serializers.ModelSerializer):
             "is_processing", "is_indexed", "is_active",
             "error_message", "created_at", "updated_at",
             "website_crawl", "document", "text_snippet", "total_content_size",
-            "latest_job",
+            "total_characters", "latest_job",
         ]
         # `is_active` is writable so the frontend can pause/resume a source.
         # Everything else stays server-managed.

@@ -71,6 +71,27 @@ class DocumentPipeline:
             raise RuntimeError("Document produced zero chunks after splitting.")
         await self._progress(35, f"Split into {len(chunks)} chunks.")
 
+        # KB-character cap (Plan.max_kb_characters). Check BEFORE we pay
+        # OpenAI for embeddings. Raises PermissionDenied; the task wrapper
+        # catches and surfaces the customer-facing message.
+        #
+        # NOTE: wrap the WHOLE call (incl. `self.ks.user` FK lookup) — passing
+        # `self.ks.user` as a positional arg evaluates it eagerly in the
+        # async context and trips SynchronousOnlyOperation on the FK descriptor.
+        chars_in_doc = sum(len(c) for c in chunks)
+        from apps.billing.services.gates_service import check_kb_characters_limit
+        from asgiref.sync import sync_to_async
+
+        @sync_to_async
+        def _enforce_kb_cap():
+            # exclude_source: a re-ingest replaces this source's embeddings,
+            # so don't count its current rows on top of chars_in_doc.
+            check_kb_characters_limit(
+                self.ks.user, chars_to_add=chars_in_doc, exclude_source=self.ks.id,
+            )
+
+        await _enforce_kb_cap()
+
         # PHASE 3 — Embed (35 → 90%)
         await self._progress(45, f"Generating embeddings for {len(chunks)} chunks…")
         vectors = await EmbeddingService.generate_embeddings_batch(chunks)
@@ -123,6 +144,9 @@ class DocumentPipeline:
         """
         pairs: list of (chunk_text, embedding_vector)
         """
+        from apps.billing.services.gates_service import check_kb_characters_limit
+
+        chars = sum(len(chunk) for chunk, _ in pairs)
         rows = [
             Embedding(
                 knowledge_source = self.ks,
@@ -141,6 +165,16 @@ class DocumentPipeline:
             for idx, (chunk, vector) in enumerate(pairs)
         ]
         with transaction.atomic():
+            # Final, authoritative cap check UNDER a per-user Subscription lock,
+            # in the SAME transaction as the insert. The pre-embed check above
+            # avoids paying OpenAI when obviously over budget; this one closes
+            # the race where two ingestions both passed that check and would
+            # otherwise both commit past the cap (H4). exclude_source so this
+            # source's soon-to-be-replaced rows don't count against themselves.
+            check_kb_characters_limit(
+                self.ks.user, chars_to_add=chars,
+                exclude_source=self.ks.id, lock=True,
+            )
             Embedding.objects.bulk_create(rows, batch_size=200)
             self.doc.is_embedded = True
             self.doc.save(update_fields=["is_embedded"])

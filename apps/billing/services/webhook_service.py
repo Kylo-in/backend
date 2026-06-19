@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime, timedelta, timezone as dt_timezone
+from decimal import Decimal
 
 from django.db import transaction
 from django.utils import timezone
@@ -83,7 +84,7 @@ def handle_charged(event: dict) -> bool:
         payment = Payment.objects.create(
             subscription=subscription,
             razorpay_payment_id=pay_entity["id"],
-            amount_inr=pay_entity["amount"] / 100,
+            amount_inr=Decimal(pay_entity["amount"]) / Decimal(100),
             status=pay_entity["status"],
             event_type=event["event"],
             raw_payload=event,
@@ -282,7 +283,7 @@ def handle_payment_failed(event: dict) -> bool:
     Payment.objects.create(
         subscription=subscription,
         razorpay_payment_id=pay_entity["id"],
-        amount_inr=pay_entity["amount"] / 100,
+        amount_inr=Decimal(pay_entity["amount"]) / Decimal(100),
         status=pay_entity.get("status", "failed"),
         event_type=event["event"],
         raw_payload=event,

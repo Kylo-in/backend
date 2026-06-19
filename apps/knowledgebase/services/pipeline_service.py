@@ -89,6 +89,24 @@ MAX_URLS_PER_BUILD     = int(os.getenv("KYLO_MAX_URLS_PER_BUILD",     "300"))
 MAX_CHARS_PER_PAGE     = int(os.getenv("KYLO_MAX_CHARS_PER_PAGE",     "200000"))
 MAX_CHUNKS_PER_BUILD   = int(os.getenv("KYLO_MAX_CHUNKS_PER_BUILD",   "2000"))
 
+# Canonical signal embedded in every over-the-KB-character-limit build-stop
+# message. `core.views.JobStatusView` imports this to classify the failure as
+# error_code="kb_character_limit" so the frontend can return the user to page
+# selection. Defining it once (and building the message via the helper below)
+# is what keeps the classifier from drifting — there's a test asserting it.
+KB_LIMIT_STOP_SIGNAL = "Deselect some pages"
+
+
+def kb_limit_stop_message(page_count: int, incoming_chars: int, headroom: int) -> str:
+    """User-facing message for an over-the-character-limit build stop."""
+    over = incoming_chars - headroom
+    return (
+        f"These {page_count} page(s) need ~{incoming_chars:,} characters, "
+        f"but only ~{headroom:,} characters are left in your knowledge base "
+        f"— about {over:,} over. {KB_LIMIT_STOP_SIGNAL} or upgrade, then "
+        "build again."
+    )
+
 
 @dataclass
 class PageResult:
@@ -437,8 +455,10 @@ class BuildPipeline:
                 )
                 p.content = p.content[:MAX_CHARS_PER_PAGE]
 
-        # Persist scraped content rows
-        await self._save_pages(pages)
+        # NOTE: scraped pages are deliberately NOT persisted yet. We chunk and
+        # run the character-budget gate first (below), and only write rows once
+        # the build is known to fit. "Weigh before packing" — a rejected build
+        # leaves nothing in the DB to clean up.
 
         # PHASE 2 — Chunk (50 → 55%)
         all_chunks: List[dict] = []
@@ -466,6 +486,52 @@ class BuildPipeline:
             all_chunks = all_chunks[:MAX_CHUNKS_PER_BUILD]
 
         logger.info("[Build:%s] Produced %d chunks", self.job_id, len(all_chunks))
+
+        # KB-character cap — HARD, all-or-nothing gate. No "index what fits":
+        # if the selection doesn't fit, we stop and tell the user.
+        #
+        # We now know the EXACT character cost of the selection — the real
+        # chunk content we're about to embed, measured AFTER scraping, not a
+        # per-page estimate. We check BEFORE persisting any page or paying for
+        # a single embedding, so a rejected build leaves nothing in the DB to
+        # clean up, and a re-crawl that overflows never touches the source's
+        # previously-indexed (still-live) content.
+        from apps.billing.services.gates_service import kb_characters_headroom
+        from asgiref.sync import sync_to_async
+
+        # exclude_source=self.ks.id: a rebuild replaces THIS source's own
+        # embeddings, so they mustn't count against it.
+        #
+        # NOTE: access `self.ks.user` INSIDE the sync_to_async body. Passing it
+        # as a positional arg evaluates the lazy FK in this async context and
+        # trips "You cannot call this from an async context" (SynchronousOnly-
+        # Operation). Same guard the document/text pipelines use.
+        @sync_to_async
+        def _compute_headroom():
+            return kb_characters_headroom(self.ks.user, exclude_source=self.ks.id)
+
+        headroom = await _compute_headroom()
+        incoming_chars = sum(len(c.get("content") or "") for c in all_chunks)
+        if headroom is not None and incoming_chars > headroom:
+            from django.core.exceptions import PermissionDenied
+            over = incoming_chars - headroom
+            page_count = len({c["page_url"] for c in all_chunks})
+            logger.info(
+                "[Build:%s] KB cap stop: selection needs %d chars, headroom %d "
+                "(%d over) — refusing build, no pages/embeddings written",
+                self.job_id, incoming_chars, headroom, over,
+            )
+            # Message carries KB_LIMIT_STOP_SIGNAL → core.views classifies it as
+            # error_code="kb_character_limit" → frontend returns to selection.
+            raise PermissionDenied(
+                kb_limit_stop_message(page_count, incoming_chars, headroom)
+            )
+        skipped_budget = 0  # retained for the return contract; no silent trim now.
+
+        # The whole selection fits — persist the pages, then embed. _save_pages
+        # is authoritative (drops any stale rows for this crawl).
+        await self._save_pages(successful)
+
         await self._progress(55, f"Embedding {len(all_chunks)} chunks...")
 
         # PHASE 3 — Embed (55 → 90%)
@@ -474,11 +540,18 @@ class BuildPipeline:
         # PHASE 4 — Save (90 → 100%)
         await self._save_embeddings(embedded)
 
-        await self._progress(100, f"Built {len(successful)} pages, {len(embedded)} chunks.")
+        done_msg = f"Built {len(successful)} pages, {len(embedded)} chunks."
+        if skipped_budget:
+            done_msg += (
+                f" {skipped_budget} page(s) skipped — knowledge-base "
+                "character limit reached."
+            )
+        await self._progress(100, done_msg)
         return {
             "pages_total": len(self.urls),
             "pages_successful": len(successful),
             "pages_failed": len(failed),
+            "pages_skipped_budget": skipped_budget,
             "chunks": len(embedded),
         }
 
@@ -552,6 +625,15 @@ class BuildPipeline:
                             "is_embedded": False,
                         },
                     )
+
+                # Authoritative write: these `pages` ARE the source's pages now.
+                # Drop any leftover rows (un-built discovery placeholders, or
+                # pages dropped by the "keep what fits" character trim) so the
+                # source only ever lists what's actually indexed — no orphans.
+                keep_urls = {p.url[:2000] for p in pages}
+                CrawledPage.objects.filter(crawl=crawl).exclude(
+                    url__in=keep_urls
+                ).delete()
         await _save()
 
     # --------------------------------------------------------------
@@ -609,6 +691,46 @@ class BuildPipeline:
                 )
 
         await _purge_prior_attempts()
+
+        # Authoritative KB-cap re-check UNDER a per-user Subscription lock,
+        # against post-commit totals. The build's hard gate (see run()) already
+        # confirmed the selection fits, but that was before this point; this
+        # second pass catches the race where ANOTHER of the user's ingestions
+        # committed in the meantime and ate the headroom (H4). All-or-nothing,
+        # to match the build gate: if it no longer fits we RAISE (the failure
+        # handler rolls back the pages saved this run) rather than silently
+        # indexing a subset.
+        #
+        # Limitation, stated plainly: the website save is async + batched with
+        # a retry/backoff loop, so the row lock can't be held across the whole
+        # insert (it would span `await`s). We take the DECISION under the lock
+        # against committed totals here, then write. The document/text
+        # pipelines — single-batch — hold the lock across the insert for an
+        # exact-boundary guarantee.
+        @sync_to_async
+        def _enforce_cap(items):
+            from apps.billing.services.gates_service import (
+                lock_subscription, kb_characters_headroom,
+            )
+            from django.core.exceptions import PermissionDenied
+            with transaction.atomic():
+                lock_subscription(self.ks.user)  # serialise this user's ingests
+                headroom = kb_characters_headroom(
+                    self.ks.user, exclude_source=self.ks.id,
+                )
+            if headroom is None:
+                return  # unlimited plan
+            incoming = sum(len(c.get("content") or "") for c in items)
+            if incoming > headroom:
+                over = incoming - headroom
+                raise PermissionDenied(
+                    f"Your knowledge base filled up while this crawl was "
+                    f"running — this build needs ~{incoming:,} characters but "
+                    f"only ~{headroom:,} are left (about {over:,} over). "
+                    "Deselect some pages or upgrade, then build again."
+                )
+
+        await _enforce_cap(embedded)
 
         # Resolve page lookup map (url → page id) once
         @sync_to_async

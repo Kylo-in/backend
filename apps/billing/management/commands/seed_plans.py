@@ -25,6 +25,8 @@ Usage:
     python manage.py seed_plans --skip-razorpay   # local DB only, no Razorpay calls
 """
 
+from decimal import Decimal
+
 import razorpay
 from django.conf import settings
 from django.core.management.base import BaseCommand
@@ -49,15 +51,21 @@ PLANS = [
         "is_trial":          True,
         "requires_sales_call": False,
         "max_chatbots":                1,
-        "max_conversations_per_month": 0,
-        "max_pages_scraped":           10,
-        "max_documents":               0,
+        "max_conversations_per_month": 50,
+        "max_kb_characters":           100_000,   # ~50 pages — the single KB cap (spec: Free)
+        # Character-governed like every paid plan: -1 (no separate page cap) so
+        # the 50K-character limit (~25 pages) is what actually binds. A hard
+        # page cap of 10 here contradicted the "~25 pages" the UI derives from
+        # max_kb_characters and blocked users with character headroom to spare.
+        "max_pages_scraped":           -1,
+        "max_documents":               1,
         "razorpay_plan_id":            "",
-        "model_tier":                  "mini",
+        "model_tier":                  "trial",
+        "allowed_quality_tiers":       ["nano"],
         "billing_period":              "monthly",
     },
 
-    # ── Launch — solo SMB, mini only ────────────────────────────────────
+    # ── Launch — solo SMB, Standard AI ──────────────────────────────────
     {
         "name":              "launch_v1",
         "display_name":      "Launch",
@@ -66,12 +74,14 @@ PLANS = [
         "sort_order":        1,
         "is_trial":          False,
         "requires_sales_call": False,
-        "max_chatbots":                1,
+        "max_chatbots":                2,
         "max_conversations_per_month": 1000,
-        "max_pages_scraped":           30,
-        "max_documents":               5,
+        "max_kb_characters":           25_000_000,  # spec: Launch
+        "max_pages_scraped":           -1,
+        "max_documents":               -1,
         "razorpay_plan_id":            "",
         "model_tier":                  "mini",
+        "allowed_quality_tiers":       ["standard"],
         "billing_period":              "monthly",
         "_rp_period":        "monthly",
         "_rp_interval":      1,
@@ -85,18 +95,20 @@ PLANS = [
         "sort_order":        1,
         "is_trial":          False,
         "requires_sales_call": False,
-        "max_chatbots":                1,
+        "max_chatbots":                2,
         "max_conversations_per_month": 1000,
-        "max_pages_scraped":           30,
-        "max_documents":               5,
+        "max_kb_characters":           25_000_000,  # spec: Launch
+        "max_pages_scraped":           -1,
+        "max_documents":               -1,
         "razorpay_plan_id":            "",
         "model_tier":                  "mini",
+        "allowed_quality_tiers":       ["standard"],
         "billing_period":              "yearly",
         "_rp_period":        "yearly",
         "_rp_interval":      1,
     },
 
-    # ── Growth — 3 chatbots, mini + gpt-4o ──────────────────────────────
+    # ── Growth — Standard + Advanced AI ─────────────────────────────────
     {
         "name":              "growth_v1",
         "display_name":      "Growth",
@@ -105,12 +117,14 @@ PLANS = [
         "sort_order":        2,
         "is_trial":          False,
         "requires_sales_call": False,
-        "max_chatbots":                3,
+        "max_chatbots":                5,
         "max_conversations_per_month": 3000,
-        "max_pages_scraped":           150,
-        "max_documents":               25,
+        "max_kb_characters":           50_000_000,  # spec: Growth
+        "max_pages_scraped":           -1,
+        "max_documents":               -1,
         "razorpay_plan_id":            "",
         "model_tier":                  "mixed",
+        "allowed_quality_tiers":       ["standard", "advanced"],
         "billing_period":              "monthly",
         "_rp_period":        "monthly",
         "_rp_interval":      1,
@@ -124,18 +138,20 @@ PLANS = [
         "sort_order":        2,
         "is_trial":          False,
         "requires_sales_call": False,
-        "max_chatbots":                3,
+        "max_chatbots":                5,
         "max_conversations_per_month": 3000,
-        "max_pages_scraped":           150,
-        "max_documents":               25,
+        "max_kb_characters":           50_000_000,  # spec: Growth
+        "max_pages_scraped":           -1,
+        "max_documents":               -1,
         "razorpay_plan_id":            "",
         "model_tier":                  "mixed",
+        "allowed_quality_tiers":       ["standard", "advanced"],
         "billing_period":              "yearly",
         "_rp_period":        "yearly",
         "_rp_interval":      1,
     },
 
-    # ── Scale — 10 chatbots, all models ─────────────────────────────────
+    # ── Scale — Standard + Advanced + Premium AI ───────────────────────
     {
         "name":              "scale_v1",
         "display_name":      "Scale",
@@ -144,12 +160,14 @@ PLANS = [
         "sort_order":        3,
         "is_trial":          False,
         "requires_sales_call": False,
-        "max_chatbots":                10,
+        "max_chatbots":                15,
         "max_conversations_per_month": 8000,
-        "max_pages_scraped":           1000,
-        "max_documents":               200,
+        "max_kb_characters":           100_000_000,  # spec: Scale
+        "max_pages_scraped":           -1,
+        "max_documents":               -1,
         "razorpay_plan_id":            "",
         "model_tier":                  "all",
+        "allowed_quality_tiers":       ["standard", "advanced", "premium"],
         "billing_period":              "monthly",
         "_rp_period":        "monthly",
         "_rp_interval":      1,
@@ -163,18 +181,20 @@ PLANS = [
         "sort_order":        3,
         "is_trial":          False,
         "requires_sales_call": False,
-        "max_chatbots":                10,
+        "max_chatbots":                15,
         "max_conversations_per_month": 8000,
-        "max_pages_scraped":           1000,
-        "max_documents":               200,
+        "max_kb_characters":           100_000_000,  # spec: Scale
+        "max_pages_scraped":           -1,
+        "max_documents":               -1,
         "razorpay_plan_id":            "",
         "model_tier":                  "all",
+        "allowed_quality_tiers":       ["standard", "advanced", "premium"],
         "billing_period":              "yearly",
         "_rp_period":        "yearly",
         "_rp_interval":      1,
     },
 
-    # ── Enterprise — custom ─────────────────────────────────────────────
+    # ── Enterprise — Standard + Advanced + Premium + Flagship ──────────
     {
         "name":              "enterprise",
         "display_name":      "Enterprise",
@@ -185,10 +205,12 @@ PLANS = [
         "requires_sales_call": True,
         "max_chatbots":                -1,
         "max_conversations_per_month": -1,
+        "max_kb_characters":           -1,
         "max_pages_scraped":           -1,
         "max_documents":               -1,
         "razorpay_plan_id":            "",
         "model_tier":                  "all",
+        "allowed_quality_tiers":       ["standard", "advanced", "premium", "flagship"],
         "billing_period":              "monthly",
     },
 ]
@@ -251,7 +273,7 @@ class Command(BaseCommand):
                             "interval": rp_interval,
                             "item": {
                                 "name":     plan_data["display_name"],
-                                "amount":   int(float(plan_data["price_inr"]) * 100),
+                                "amount":   int(Decimal(plan_data["price_inr"]) * 100),
                                 "currency": "INR",
                                 "description": (
                                     f"Kylo {plan_data['display_name']} "

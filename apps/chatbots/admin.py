@@ -1,7 +1,7 @@
 # apps/chatbots/admin.py
 from django.contrib import admin
 from django.utils.html import format_html
-from .models import Chatbot, Conversation, Message, Avatar
+from .models import AIModel, Chatbot, Conversation, Message, Avatar
 from django import forms
 import json
 
@@ -144,6 +144,7 @@ class ChatbotAdmin(admin.ModelAdmin):
         "last_used_at",
     ]
     list_filter = ["model", "is_active", "created_at"]
+    list_select_related = ["model", "avatar", "user"]
     search_fields = ["user__email", "description", "embed_token"]
     raw_id_fields = ["user", "avatar"]
     list_per_page = 50
@@ -311,3 +312,24 @@ class MessageAdmin(admin.ModelAdmin):
     def content_preview(self, obj):
         return obj.content[:100] + "..." if len(obj.content) > 100 else obj.content
     content_preview.short_description = "Content"
+
+
+# ==========================================================
+# AI Model registry Admin
+# ==========================================================
+@admin.register(AIModel)
+class AIModelAdmin(admin.ModelAdmin):
+    """Catalogue of selectable LLMs. Edit `min_tier` to change which plans may
+    use a model; uncheck `is_active` to retire one from the picker — no deploy
+    needed (billing.gates_service and the model-catalog endpoint read this)."""
+
+    list_display = [
+        "label", "api_id", "provider", "min_tier", "is_reasoning",
+        "input_cost_per_mtok", "output_cost_per_mtok", "is_active", "sort_order",
+    ]
+    list_editable = ["min_tier", "is_reasoning", "is_active", "sort_order"]
+    list_filter = ["min_tier", "provider", "is_active", "is_reasoning"]
+    search_fields = ["api_id", "label", "description"]
+    ordering = ["sort_order", "label"]
+    list_per_page = 50
+    readonly_fields = ["created_at", "updated_at"]

@@ -157,25 +157,163 @@ class ChatbotTemplate(models.Model):
         return data
 
 
+class AIModel(models.Model):
+    """
+    Registry of the LLMs a chatbot may use — the single source of truth for the
+    model catalogue: which models exist, what they cost, whether they're
+    reasoning models, and the minimum plan tier each requires.
+
+    Availability gating: a model is offered to a plan when
+        AIModel.tier_rank(model.min_tier) <= AIModel.tier_rank(plan.model_tier)
+    i.e. `min_tier` is the CHEAPEST plan tier allowed to pick the model
+    (trial < mini < mixed < all). Enforcement lives in billing.gates_service,
+    which reads this table. New rows default to min_tier="all", so adding a model
+    can never silently leak an expensive model onto a cheap plan.
+
+    The four tiers select the cheapest N models, so each plan is a superset of
+    the one below it:
+        trial → GPT-5 Nano only (1)     mini → 3 cheapest (Launch)
+        mixed → 7 cheapest (Growth)     all  → every model (Scale)
+
+    Admins manage rows in Django admin (no deploy). chatbot_service reads cost +
+    is_reasoning from here (with static fallbacks); the frontend picker is fed
+    by the model-catalog endpoint.
+    """
+    # Plan tiers — mirror billing.Plan.MODEL_TIER_* and order cheap → rich.
+    TIER_TRIAL = "trial"
+    TIER_MINI  = "mini"
+    TIER_MIXED = "mixed"
+    TIER_ALL   = "all"
+    TIER_CHOICES = [
+        (TIER_TRIAL, "Trial (every plan incl. free trial)"),
+        (TIER_MINI,  "Launch (and up)"),
+        (TIER_MIXED, "Growth (and up)"),
+        (TIER_ALL,   "Scale only"),
+    ]
+    _TIER_RANK = {TIER_TRIAL: 0, TIER_MINI: 1, TIER_MIXED: 2, TIER_ALL: 3}
+
+    # Quality tiers — what customers actually see and buy ("Nano AI", "Standard
+    # AI", etc.). The architecture doc §2 calls these the canonical ladder; the
+    # legacy `min_tier` (trial/mini/mixed/all) is retained for backwards-
+    # compatible gating but will be retired after the cutover.
+    QUALITY_NANO     = "nano"
+    QUALITY_STANDARD = "standard"
+    QUALITY_ADVANCED = "advanced"
+    QUALITY_PREMIUM  = "premium"
+    QUALITY_FLAGSHIP = "flagship"
+    QUALITY_TIER_CHOICES = [
+        (QUALITY_NANO,     "Nano AI"),
+        (QUALITY_STANDARD, "Standard AI"),
+        (QUALITY_ADVANCED, "Advanced AI"),
+        (QUALITY_PREMIUM,  "Premium AI"),
+        (QUALITY_FLAGSHIP, "Flagship AI"),
+    ]
+    _QUALITY_RANK = {
+        QUALITY_NANO: 0, QUALITY_STANDARD: 1, QUALITY_ADVANCED: 2,
+        QUALITY_PREMIUM: 3, QUALITY_FLAGSHIP: 4,
+    }
+
+    PROVIDER_OPENAI  = "openai"
+    PROVIDER_CHOICES = [(PROVIDER_OPENAI, "OpenAI")]
+
+    api_id      = models.CharField(
+        max_length=64, unique=True,
+        help_text="Exact model ID sent to the provider, e.g. 'gpt-5.4-mini'.",
+    )
+    label       = models.CharField(max_length=64, help_text="Display name shown in the picker.")
+    description = models.CharField(max_length=120, blank=True, help_text="Short descriptor under the label.")
+    provider    = models.CharField(max_length=20, choices=PROVIDER_CHOICES, default=PROVIDER_OPENAI)
+
+    min_tier     = models.CharField(
+        max_length=10, choices=TIER_CHOICES, default=TIER_ALL,
+        help_text="Cheapest plan tier allowed to use this model. LEGACY — kept "
+                  "for backward-compat during cutover; new code reads "
+                  "`quality_tier` + Plan.allowed_quality_tiers instead.",
+    )
+    # The customer-visible tier this model belongs to. Single source of truth
+    # once the cutover lands; `min_tier` is retired after the legacy gates
+    # rewrite settles in production.
+    quality_tier = models.CharField(
+        max_length=16, choices=QUALITY_TIER_CHOICES, default=QUALITY_STANDARD,
+        help_text="Quality tier the customer sees — Plan.allowed_quality_tiers "
+                  "filters models by this. See architecture doc §2.",
+    )
+    # Lower wins within a tier. Lets us hot-swap the workhorse for a tier (e.g.
+    # GPT-6 Mini at priority 1, GPT-4o Mini at priority 2) without a deploy —
+    # see architecture doc §5.1.
+    routing_priority = models.PositiveSmallIntegerField(
+        default=1,
+        help_text="Lower wins within a tier. The router picks the lowest-priority "
+                  "active model for each quality tier.",
+    )
+    is_reasoning = models.BooleanField(
+        default=False,
+        help_text="Reasoning model — uses max_completion_tokens + reasoning_effort, no custom temperature.",
+    )
+
+    input_cost_per_mtok  = models.DecimalField(
+        max_digits=8, decimal_places=4, default=0,
+        help_text="USD per 1M input tokens (used for cost logging).",
+    )
+    output_cost_per_mtok = models.DecimalField(
+        max_digits=8, decimal_places=4, default=0,
+        help_text="USD per 1M output tokens (used for cost logging).",
+    )
+
+    is_active  = models.BooleanField(default=True, help_text="Uncheck to hide from the picker.")
+    sort_order = models.PositiveIntegerField(default=0, help_text="Lower sorts first in the picker.")
+
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "ai_models"
+        ordering = ["sort_order", "label"]
+        verbose_name = "AI model"
+
+    def __str__(self):
+        return f"{self.label} ({self.api_id})"
+
+    @classmethod
+    def tier_rank(cls, tier) -> int:
+        return cls._TIER_RANK.get(tier, 0)
+
+    @classmethod
+    def quality_rank(cls, tier) -> int:
+        """Order on the new ladder — nano < standard < advanced < premium < flagship."""
+        return cls._QUALITY_RANK.get(tier, 0)
+
+    @property
+    def badge(self) -> str:
+        """Plan-tier hint surfaced in the picker. Empty for the trial tier
+        (available to everyone); otherwise the cheapest plan that unlocks it."""
+        return {
+            self.TIER_TRIAL: "",
+            self.TIER_MINI:  "Launch+",
+            self.TIER_MIXED: "Growth+",
+            self.TIER_ALL:   "Scale",
+        }.get(self.min_tier, "")
+
+    @property
+    def quality_label(self) -> str:
+        """Customer-visible tier name, e.g. 'Standard AI'."""
+        return dict(self.QUALITY_TIER_CHOICES).get(self.quality_tier, "")
+
+
 class Chatbot(models.Model):
     """
     AI chatbot that answers questions using RAG from its own KnowledgeSource.
     Each chatbot belongs to one user and owns exactly one knowledge source.
     """
 
-    MODEL_GPT4 = "gpt-4"
-    MODEL_GPT35_TURBO = "gpt-3.5-turbo"
-    MODEL_GPT4_TURBO = "gpt-4-turbo-preview"
-    MODEL_GPT4O_MINI = "gpt-4o-mini"    
-    MODEL_GPT4O = "gpt-4o"
-
-    MODEL_CHOICES = [
-        (MODEL_GPT4O_MINI, "GPT-4o Mini"),       # ✅ cheapest, best instruction following
-        (MODEL_GPT4O, "GPT-4o"),                  # ✅ most capable
-        (MODEL_GPT4_TURBO, "GPT-4 Turbo"),
-        (MODEL_GPT4, "GPT-4"),
-        (MODEL_GPT35_TURBO, "GPT-3.5 Turbo"),
-    ]
+    # ── Model catalogue ───────────────────────────────────────────────────
+    # The list of usable models, their costs, reasoning flag and plan-tier
+    # gating all live in the AIModel table (the single source of truth). A
+    # chatbot's `model` below is a ForeignKey into that table, so adding or
+    # retiring a model is a data change in the admin — no code edit needed.
+    # The call layer adapts reasoning-model params (no custom temperature,
+    # max_completion_tokens, reasoning_effort) — see _is_reasoning_model.
+    DEFAULT_MODEL_API_ID = "gpt-5-nano"  # cheapest model; trial-tier floor
 
     PERSONALITY_PROFESSIONAL = "professional"
     PERSONALITY_FRIENDLY = "friendly"
@@ -279,7 +417,20 @@ class Chatbot(models.Model):
         )
     )
     temperature = models.FloatField(default=0.7)
-    model = models.CharField(max_length=50, choices=MODEL_CHOICES, default=MODEL_GPT35_TURBO)
+    # FK into the AIModel catalogue (source of truth). to_field="api_id" keeps the
+    # stored value the provider model id (e.g. "gpt-5-nano"), so chatbot.model_id is
+    # the api_id string directly — no join needed on the hot generation path.
+    # PROTECT: retire a model via AIModel.is_active=False, never by deleting a row
+    # that bots still reference. Default is the cheapest model so a new bot is always
+    # runnable on the entry tier and within check_model_allowed for Launch/trial users.
+    model = models.ForeignKey(
+        AIModel,
+        to_field="api_id",
+        on_delete=models.PROTECT,
+        related_name="chatbots",
+        default=DEFAULT_MODEL_API_ID,
+        help_text="The AI model this bot runs on. Catalogue lives in the AIModel table.",
+    )
     personality = models.CharField(
         max_length=20,
         choices=PERSONALITY_CHOICES,
@@ -815,4 +966,92 @@ class Avatar(models.Model):
 
     def __str__(self):
         scope = "Global" if self.owner is None else f"User: {self.owner_id}"
-        return f"Avatar ({scope})" 
+        return f"Avatar ({scope})"
+
+
+# ============================================================================
+# RoutingDecision — one row per assistant message, written async
+# ============================================================================
+#
+# The observability table the dashboard and threshold-tuning loop both read.
+# Lean V1 per "Kylo — Routing Observability & Optimization" §2.2: just enough
+# to plot tier distribution, cost per conversation, latency by tier, and to
+# join retrieval similarity back to thumbs-up/down on the Message.
+#
+# Deliberately out of scope for V1:
+#   - shadow_advanced / shadow_premium / shadow_flagship — wait for real data
+#     before adding the shadow router
+#   - escalation_reason — requires the router to actually exist
+#   - experiment_id / A-B cohort — Sprint 4
+#
+# Writes happen from a Celery task fired after the assistant Message commits
+# (see apps/chatbots/tasks.py::log_routing_decision). Never raise into the
+# request path — observability must not break chat.
+class RoutingDecision(models.Model):
+    """One row per assistant message: what the router decided + the upstream
+    retrieval signal that drove the decision."""
+
+    RETRIEVAL_SOURCE_CHOICES = [
+        ("rag",         "Plain RAG"),
+        ("tool_search", "Tool search"),
+        ("hybrid",      "RAG preload + tool search"),
+        ("none",        "No retrieval"),
+    ]
+
+    chatbot = models.ForeignKey(
+        Chatbot, on_delete=models.CASCADE, related_name="routing_decisions",
+    )
+    conversation = models.ForeignKey(
+        Conversation, on_delete=models.CASCADE, related_name="routing_decisions",
+    )
+    # OneToOne — exactly one decision per assistant message. The Message FK
+    # cascades so trimming old conversations drops these too.
+    message = models.OneToOneField(
+        Message, on_delete=models.CASCADE, related_name="routing_decision",
+    )
+
+    # ── Upstream signal (from Message.metadata.retrieval) ─────────────────
+    similarity_score = models.FloatField(
+        null=True, blank=True,
+        help_text="Top cosine-similarity match from the knowledge base "
+                  "(1.0 = perfect, 0 = orthogonal). Null when no retrieval ran.",
+    )
+    chunk_ids = models.JSONField(
+        default=list, blank=True,
+        help_text="IDs of every KB chunk seen this turn — used to debug routing "
+                  "when an answer rates poorly.",
+    )
+    retrieval_source = models.CharField(
+        max_length=16, choices=RETRIEVAL_SOURCE_CHOICES, default="none",
+    )
+
+    # ── Decision outcome ──────────────────────────────────────────────────
+    selected_tier  = models.CharField(
+        max_length=16, blank=True,
+        help_text="Quality tier the router landed on (nano | standard | "
+                  "advanced | premium | flagship). Read from AIModel.quality_tier.",
+    )
+    selected_model = models.CharField(
+        max_length=64, blank=True,
+        help_text="api_id of the model that actually ran (e.g. 'gpt-4o-mini').",
+    )
+
+    # ── Cost + performance (cheap to log; the dashboard needs them) ───────
+    latency_ms    = models.PositiveIntegerField(default=0)
+    input_tokens  = models.PositiveIntegerField(default=0)
+    output_tokens = models.PositiveIntegerField(default=0)
+    cost_usd      = models.DecimalField(max_digits=10, decimal_places=6, default=0)
+
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        db_table = "routing_decisions"
+        ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["chatbot", "-created_at"]),
+            models.Index(fields=["selected_tier", "-created_at"]),
+            models.Index(fields=["retrieval_source", "-created_at"]),
+        ]
+
+    def __str__(self):
+        return f"RoutingDecision({self.selected_tier}/{self.selected_model} for msg {self.message_id})"

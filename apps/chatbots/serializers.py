@@ -11,7 +11,7 @@ from django.utils.timesince import timesince
 from rest_framework import serializers
 
 # ── Local — same app ───────────────────────────────────────────────────────────
-from apps.chatbots.models import Avatar, Chatbot, ChatbotTemplate, Conversation, Message
+from apps.chatbots.models import AIModel, Avatar, Chatbot, ChatbotTemplate, Conversation, Message
 
 # ── Local — other apps ─────────────────────────────────────────────────────────
 from apps.knowledgebase.models import KnowledgeSource
@@ -95,7 +95,8 @@ class ChatbotListSerializer(serializers.ModelSerializer):
     """Used in list responses — omits nested knowledge_source to stay fast."""
     avatar_url         = serializers.CharField(source="avatar.image_url",   read_only=True, allow_null=True)
     avatar_name        = serializers.SerializerMethodField()
-    model_display      = serializers.CharField(source="get_model_display",  read_only=True)
+    model              = serializers.SlugRelatedField(slug_field="api_id", read_only=True)
+    model_display      = serializers.CharField(source="model.label",        read_only=True)
     last_updated_since = serializers.SerializerMethodField()
     source_count       = serializers.SerializerMethodField()
     template           = ChatbotTemplateMinimalSerializer(read_only=True)
@@ -134,7 +135,8 @@ class ChatbotDetailSerializer(serializers.ModelSerializer):
     avatar             = AvatarSerializer(read_only=True)
     avatar_url         = serializers.CharField(source="avatar.image_url",  read_only=True, allow_null=True)
     avatar_name        = serializers.SerializerMethodField()
-    model_display      = serializers.CharField(source="get_model_display", read_only=True)
+    model              = serializers.SlugRelatedField(slug_field="api_id", read_only=True)
+    model_display      = serializers.CharField(source="model.label",       read_only=True)
     last_updated_since = serializers.SerializerMethodField()
     source_count       = serializers.SerializerMethodField()
     template           = ChatbotTemplateMinimalSerializer(read_only=True)
@@ -202,6 +204,15 @@ class ChatbotWriteSerializer(serializers.ModelSerializer):
         required=False,
         allow_empty=True,
         help_text="Clickable starter questions. Pre-filled from template; override here if needed.",
+    )
+    # Accept / return the provider model id ("gpt-5.5") rather than the FK pk, so
+    # the API contract is unchanged. The queryset restricts writes to active
+    # catalogue models (existence + active check). Plan-tier availability is
+    # gated separately in the view via check_model_allowed (→ 402).
+    model = serializers.SlugRelatedField(
+        slug_field="api_id",
+        queryset=AIModel.objects.filter(is_active=True),
+        required=False,
     )
 
     class Meta:
@@ -303,14 +314,36 @@ ChatbotSerializer = ChatbotDetailSerializer
 class MessageSerializer(serializers.ModelSerializer):
     """Serializer for chat messages."""
     role_display = serializers.CharField(source="get_role_display", read_only=True)
+    # Which model/tier produced this assistant turn — for the chat-log view.
+    # Prefer the value persisted on the message itself (written at generation
+    # time); fall back to the async RoutingDecision row. Null for user/flow
+    # turns where no LLM ran.
+    model_used = serializers.SerializerMethodField()
+    model_tier = serializers.SerializerMethodField()
 
     class Meta:
         model = Message
         fields = [
             "id", "role", "role_display", "content",
             "cited_sources", "created_at",
+            "rating", "rating_comment",
+            "model_used", "model_tier",
         ]
         read_only_fields = fields
+
+    def get_model_used(self, obj):
+        meta = obj.metadata or {}
+        if meta.get("model"):
+            return meta["model"]
+        rd = getattr(obj, "routing_decision", None)
+        return rd.selected_model if rd and rd.selected_model else None
+
+    def get_model_tier(self, obj):
+        meta = obj.metadata or {}
+        if meta.get("model_tier"):
+            return meta["model_tier"]
+        rd = getattr(obj, "routing_decision", None)
+        return rd.selected_tier if rd and rd.selected_tier else None
 
     def validate_cited_sources(self, value):
         if value and not isinstance(value, (list, dict, str)):
@@ -326,12 +359,17 @@ class ConversationSerializer(serializers.ModelSerializer):
     messages = MessageSerializer(many=True, read_only=True)
     message_count = serializers.IntegerField(read_only=True)
     last_message_preview = serializers.SerializerMethodField()
+    # Visitor-rating tallies for this conversation. Populated by the list
+    # view's annotation; fall back to a live count for the detail view.
+    positive_count = serializers.SerializerMethodField()
+    negative_count = serializers.SerializerMethodField()
 
     class Meta:
         model = Conversation
         fields = [
             "id", "chatbot", "title", "message_count",
             "last_message_preview",
+            "positive_count", "negative_count",
             "is_active", "needs_human", "human_active", "handoff_reason", "handoff_at",
             "visitor_metadata",
             "created_at", "updated_at", "messages",
@@ -341,6 +379,20 @@ class ConversationSerializer(serializers.ModelSerializer):
     def get_last_message_preview(self, obj):
         last_msg = obj.messages.order_by("-created_at").first()
         return (last_msg.content[:80] + "...") if last_msg else None
+
+    def get_positive_count(self, obj):
+        # Prefer the queryset annotation (cheap, set by ConversationListView);
+        # fall back to a live count for single-object (detail) requests.
+        val = getattr(obj, "positive_count", None)
+        if val is not None:
+            return val
+        return obj.messages.filter(rating=Message.RATING_UP).count()
+
+    def get_negative_count(self, obj):
+        val = getattr(obj, "negative_count", None)
+        if val is not None:
+            return val
+        return obj.messages.filter(rating=Message.RATING_DOWN).count()
 
 
 # ==========================================================

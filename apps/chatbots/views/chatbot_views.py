@@ -24,7 +24,7 @@ from rest_framework.views import APIView
 from django.core.exceptions import PermissionDenied as DjangoPermissionDenied
 
 # ── Local — same app ──────────────────────────────────────────────────────────
-from apps.chatbots.models import Avatar, Chatbot
+from apps.chatbots.models import AIModel, Avatar, Chatbot
 from apps.chatbots.serializers import (
     AvatarSerializer,
     ChatbotListSerializer,
@@ -36,6 +36,11 @@ from apps.chatbots.serializers import (
 from apps.billing.services.gates_service import (
     check_can_create_or_edit_chatbot,
     check_chatbot_limit,
+    check_chatbot_usage_allowed,
+    check_message_limit,
+    check_model_allowed,
+    is_model_allowed,
+    resolve_allowed_model,
 )
 
 # Team / multi-user account scoping. Members operate within their owner's
@@ -71,7 +76,7 @@ class ChatbotListCreateView(generics.ListCreateAPIView):
     def get_queryset(self):
         return (
             Chatbot.objects.filter(user=account_owner(self.request.user), is_deleted=False)
-            .select_related("avatar")
+            .select_related("avatar", "model")
             .prefetch_related("knowledge_sources")
         )
 
@@ -84,12 +89,36 @@ class ChatbotListCreateView(generics.ListCreateAPIView):
         # a 402 Payment Required so the frontend's shared limit-handler can
         # route the user into the upgrade flow uniformly (same shape as the
         # chat/widget endpoints).
+        #
+        # The check + save run in one transaction with `lock=True` so the
+        # Subscription row is locked for the duration: two concurrent POSTs at
+        # max_chatbots-1 serialise here, the second sees the first's committed
+        # row in the count, and only one wins (closes H2 TOCTOU).
         try:
-            check_chatbot_limit(owner)
+            with transaction.atomic():
+                check_chatbot_limit(owner, lock=True)
+                # Customers buy quality TIERS, not model names. The global
+                # default model (gpt-5-nano) lives in the nano tier, which only
+                # Free permits — so a brand-new bot on a paid plan would carry a
+                # model its plan can't run. Don't hard-reject: CLAMP to the
+                # plan's cheapest in-plan model (e.g. Launch → GPT-4o Mini).
+                # This also clamps an explicit over-tier pick DOWN (never up),
+                # so there's no cost leak. The only 402 from create is now the
+                # genuine chatbot-count limit, so its "limit_reached" code is
+                # finally accurate.
+                _m = serializer.validated_data.get("model")
+                requested = _m.api_id if _m else None
+                if requested is None or not is_model_allowed(owner, requested):
+                    resolved_id = resolve_allowed_model(owner, requested)
+                    model_obj = AIModel.objects.filter(
+                        api_id=resolved_id, is_active=True
+                    ).first()
+                    serializer.save(user=owner, model=model_obj)
+                else:
+                    serializer.save(user=owner)
         except DjangoPermissionDenied as e:
             self._limit_error = str(e)
             raise PaymentRequired(str(e))
-        serializer.save(user=owner)
 
     def create(self, request, *args, **kwargs):
         # Override so PaymentRequired surfaces as 402 instead of DRF's default 403.
@@ -113,7 +142,7 @@ class ChatbotDetailView(generics.RetrieveUpdateDestroyAPIView):
     def get_queryset(self):
         return (
             Chatbot.objects.filter(user=account_owner(self.request.user), is_deleted=False)
-            .select_related("avatar")
+            .select_related("avatar", "model")
             .prefetch_related("knowledge_sources")
         )
 
@@ -125,8 +154,13 @@ class ChatbotDetailView(generics.RetrieveUpdateDestroyAPIView):
         Existing usage is gated separately at the chat endpoints.
         """
         _require_team_permission(self.request.user, "edit")
+        owner = account_owner(self.request.user)
         try:
-            check_can_create_or_edit_chatbot(account_owner(self.request.user))
+            check_can_create_or_edit_chatbot(owner)
+            # Only present on a PATCH that actually changes the model; absent
+            # keys are left untouched so we don't gate unrelated edits.
+            if "model" in serializer.validated_data:
+                check_model_allowed(owner, serializer.validated_data["model"].api_id)
         except DjangoPermissionDenied as e:
             raise PaymentRequired(str(e))
         serializer.save()
@@ -174,7 +208,7 @@ class ChatbotTrashListView(generics.ListAPIView):
     def get_queryset(self):
         return (
             Chatbot.objects.filter(user=account_owner(self.request.user), is_deleted=True)
-            .select_related("avatar")
+            .select_related("avatar", "model")
             .prefetch_related("knowledge_sources")
             .order_by("-deleted_at")
         )
@@ -202,18 +236,9 @@ class ChatbotRestoreView(APIView):
             Chatbot, id=pk, user=request.user, is_deleted=True
         )
 
-        # 1) Slot gate. check_chatbot_limit counts only is_deleted=False rows,
-        #    so this still-deleted bot is correctly excluded from the count
-        #    until we actually restore it.
-        try:
-            check_chatbot_limit(request.user)
-        except DjangoPermissionDenied as exc:
-            return Response(
-                {"detail": str(exc), "code": "limit_reached"},
-                status=status.HTTP_402_PAYMENT_REQUIRED,
-            )
-
-        # 2) Name-collision gate (pre-check for a friendly message).
+        # 2) Name-collision gate (pre-check for a friendly message). Run before
+        #    we open the slot-gate transaction so a clash short-circuits without
+        #    holding the Subscription lock.
         clash = (
             Chatbot.objects
             .filter(user=request.user, is_deleted=False, name=bot.name)
@@ -232,16 +257,27 @@ class ChatbotRestoreView(APIView):
                 status=status.HTTP_409_CONFLICT,
             )
 
+        # 1) Slot gate + restore in one locked transaction. check_chatbot_limit
+        #    counts only is_deleted=False rows, so this still-deleted bot is
+        #    excluded from the count until we flip is_deleted below — and
+        #    lock=True serialises a concurrent create/restore that would
+        #    otherwise let both slip past max_chatbots (H3 slot TOCTOU).
         bot.is_deleted       = False
         bot.deleted_at       = None
         bot.is_active        = True
         bot.is_embed_enabled = True
         try:
             with transaction.atomic():
+                check_chatbot_limit(request.user, lock=True)
                 bot.save(update_fields=[
                     "is_deleted", "deleted_at", "is_active",
                     "is_embed_enabled", "updated_at",
                 ])
+        except DjangoPermissionDenied as exc:
+            return Response(
+                {"detail": str(exc), "code": "limit_reached"},
+                status=status.HTTP_402_PAYMENT_REQUIRED,
+            )
         except IntegrityError:
             # Race: a concurrent create grabbed the name between check and save.
             return Response(
@@ -425,6 +461,12 @@ class ChatbotPreviewTokenView(APIView):
 
     Works for any of the owner's live bots, including ones that aren't embed-
     enabled yet, so they can be tested before deployment.
+
+    Subscription-gated: a trial-expired / halted / cancelled owner cannot mint
+    a token. Without this gate, a blocked owner could mint a token once and
+    then curl-loop the widget endpoint indefinitely (the widget's subscription
+    check used to live INSIDE the non-preview branch, so the preview path
+    bypassed it). The gate now lives at both surfaces — defense in depth.
     """
     permission_classes = [permissions.IsAuthenticated]
 
@@ -432,6 +474,19 @@ class ChatbotPreviewTokenView(APIView):
         from apps.chatbots.services.preview_token import (
             make_preview_token, PREVIEW_TOKEN_TTL_SECONDS,
         )
+
+        # Refuse to mint for blocked owners or owners at their conversation
+        # cap. Even though preview itself doesn't increment the counter, we
+        # mirror the gate the dashboard ChatbotChatView applies — both LLM
+        # call paths cost money, both need the same gating.
+        try:
+            check_chatbot_usage_allowed(request.user)
+            check_message_limit(request.user)
+        except DjangoPermissionDenied as exc:
+            return Response(
+                {"detail": str(exc), "code": "subscription_required"},
+                status=status.HTTP_402_PAYMENT_REQUIRED,
+            )
 
         chatbot = get_object_or_404(Chatbot, id=pk, user=request.user, is_deleted=False)
         return Response({

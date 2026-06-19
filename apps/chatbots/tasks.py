@@ -13,6 +13,36 @@ from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 
+
+# ----------------------------------------------------------------------
+# Routing-log enqueue helper
+# ----------------------------------------------------------------------
+#
+# Shared by every assistant-message save site (Celery widget reply, dashboard
+# chat view, WebSocket consumer). Hides three subtleties:
+#   1) Defer enqueue until the assistant Message is committed — otherwise the
+#      task may run before the row is visible and fail to look it up.
+#   2) Swallow broker failures. If RabbitMQ is down, chat must still work; we
+#      lose one observability row, not a customer reply.
+#   3) Coerce the message_id to str so it's JSON-safe (UUIDs aren't).
+def _enqueue_routing_log(message_id, perf):
+    def _fire():
+        try:
+            from apps.chatbots.tasks import log_routing_decision
+            log_routing_decision.delay(str(message_id), perf or {})
+        except Exception:
+            import logging as _logging
+            _logging.getLogger(__name__).warning(
+                "Could not enqueue log_routing_decision for %s — observability skipped.",
+                message_id, exc_info=True,
+            )
+
+    try:
+        transaction.on_commit(_fire)
+    except Exception:
+        # We may be outside a transaction (rare) — fire immediately.
+        _fire()
+
 logger = logging.getLogger(__name__)
 
 
@@ -147,6 +177,14 @@ def _build_widget_reply(conversation_id, user_msg_id, user_message, is_new_conve
     quick_replies = []
     response_text = None
     flow_reply = None
+    # Retrieval signal from the RAG pipeline — persisted on Message.metadata so
+    # the router and observability layer can read it. Empty for flow-engine
+    # replies (no RAG ran). See "Routing Observability" §2.2.
+    retrieval = None
+    # Perf payload — tokens / cost / latency / selected_model. Threaded through
+    # to log_routing_decision so the task doesn't recompute anything. Empty for
+    # flow-engine replies (no LLM call).
+    perf = None
 
     # ── 1. Flow engine ──────────────────────────────────────────────
     try:
@@ -177,6 +215,8 @@ def _build_widget_reply(conversation_id, user_msg_id, user_message, is_new_conve
             )
             response_text = response_data["answer"]
             citations = response_data["sources"]
+            retrieval = response_data.get("retrieval")
+            perf = response_data.get("perf")
             if response_data.get("handoff"):
                 conv.flag_for_human()
 
@@ -197,12 +237,27 @@ def _build_widget_reply(conversation_id, user_msg_id, user_message, is_new_conve
             citations = []
 
     # ── Persist assistant message + meter + timestamps ──────────────
+    # Stamp the model/tier that produced this turn onto the message itself so
+    # the chat-log view can show it reliably, even if the async RoutingDecision
+    # write is delayed or dropped. Flow-only replies have no perf → no model.
+    msg_metadata = {}
+    if retrieval:
+        msg_metadata["retrieval"] = retrieval
+    if perf and perf.get("selected_model"):
+        msg_metadata["model"] = perf["selected_model"]
     assistant_message = Message.objects.create(
         conversation=conv,
         role=Message.ROLE_ASSISTANT,
         content=response_text,
         cited_sources=citations,
+        metadata=msg_metadata,
     )
+
+    # ── Log routing decision (async, after commit) ───────────────────────
+    # Only when an LLM call actually ran (perf populated). Flow-only replies
+    # are not a routing decision and would carry empty fields anyway.
+    if perf:
+        _enqueue_routing_log(assistant_message.id, perf)
 
     try:
         increment_conversation_count(chatbot.user, is_new_conversation=is_new_conversation)
@@ -231,3 +286,77 @@ def _build_widget_reply(conversation_id, user_msg_id, user_message, is_new_conve
 def generate_widget_reply(conversation_id, user_msg_id, user_message, is_new_conversation):
     """Celery entrypoint — thin wrapper around _build_widget_reply."""
     return _build_widget_reply(conversation_id, user_msg_id, user_message, is_new_conversation)
+
+
+# ======================================================================
+# RoutingDecision logger — async, never blocking
+# ======================================================================
+#
+# Fired from every assistant-message save site via transaction.on_commit so
+# the row is only written if the Message itself committed. The task reads
+# Message.metadata.retrieval (already populated upstream) plus a small perf
+# payload threaded through from ChatbotService.generate_response, then writes
+# one RoutingDecision row.
+#
+# IMPORTANT: this task must never raise into a request. Observability is not
+# allowed to break chat — we log + swallow everything.
+@shared_task(name="apps.chatbots.tasks.log_routing_decision", max_retries=0, ignore_result=True)
+def log_routing_decision(message_id, perf):
+    """Write one RoutingDecision for the given assistant Message.
+
+    `perf` is a small dict from ChatbotService.generate_response:
+        {selected_model, input_tokens, output_tokens, cost_usd, latency_ms}
+    The retrieval signal is read off Message.metadata.retrieval directly so
+    the request path doesn't need to forward two payloads.
+    """
+    try:
+        from apps.chatbots.models import Message, AIModel, RoutingDecision
+
+        msg = (
+            Message.objects
+            .select_related("conversation", "conversation__chatbot")
+            .filter(id=message_id)
+            .first()
+        )
+        if msg is None:
+            logger.warning("log_routing_decision: message %s not found", message_id)
+            return
+        if hasattr(msg, "routing_decision") and msg.routing_decision_id is not None:
+            # Idempotent — never write a second decision for the same message
+            # (e.g. if save_message ran twice or a retry fired).
+            return
+
+        retrieval = (msg.metadata or {}).get("retrieval") or {}
+        perf = perf or {}
+
+        selected_model = (perf.get("selected_model") or "")[:64]
+
+        # Resolve tier from AIModel.quality_tier — single source of truth on
+        # the new ladder (architecture doc §2 / §4.1). Falls back to min_tier
+        # only if quality_tier somehow isn't populated (e.g. a model row added
+        # outside the seed); never errors open.
+        selected_tier = ""
+        if selected_model:
+            ai = AIModel.objects.filter(api_id=selected_model).only(
+                "quality_tier", "min_tier",
+            ).first()
+            if ai is not None:
+                selected_tier = (ai.quality_tier or ai.min_tier or "")
+
+        conv = msg.conversation
+        RoutingDecision.objects.create(
+            chatbot=conv.chatbot,
+            conversation=conv,
+            message=msg,
+            similarity_score=retrieval.get("top_similarity"),
+            chunk_ids=retrieval.get("chunk_ids") or [],
+            retrieval_source=retrieval.get("retrieval_source") or "none",
+            selected_tier=selected_tier,
+            selected_model=selected_model,
+            latency_ms=int(perf.get("latency_ms") or 0),
+            input_tokens=int(perf.get("input_tokens") or 0),
+            output_tokens=int(perf.get("output_tokens") or 0),
+            cost_usd=perf.get("cost_usd") or 0,
+        )
+    except Exception:
+        logger.exception("log_routing_decision failed for message %s", message_id)

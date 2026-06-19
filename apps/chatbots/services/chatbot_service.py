@@ -3,6 +3,7 @@ import openai
 import asyncio
 import json
 import logging
+import re
 import tiktoken
 import time
 from django.conf import settings
@@ -14,6 +15,78 @@ from pgvector.django import CosineDistance
 
 logger = logging.getLogger(__name__)
 openai.api_key = settings.OPENAI_API_KEY
+
+
+# ----------------------------------------------------------
+# Reasoning-model call adaptation
+# ----------------------------------------------------------
+# The GPT-5 family (gpt-5, 5.1, 5.2, 5.4, 5.5 + mini/nano) and the o-series
+# (o1/o3/o4…) are reasoning models. On chat.completions they reject a custom
+# `temperature` (only the default is allowed) and use `max_completion_tokens`
+# instead of `max_tokens`. They also spend output tokens on hidden reasoning,
+# so we lift the visible cap and keep reasoning_effort low — fast + cheap for
+# support chat, and it leaves room for the actual answer. GPT-4o and legacy
+# gpt-4/gpt-3.5 are NOT reasoning models and keep temperature + max_tokens.
+_REASONING_MODEL_PREFIXES = ("gpt-5", "o1", "o3", "o4")
+_REASONING_EFFORT = "low"
+_REASONING_MIN_OUTPUT_TOKENS = 2048
+
+# ── Model registry cache (cost + reasoning flag) ────────────────────────────
+# The AIModel table is the source of truth for per-model cost and the reasoning
+# flag. We cache it in-process so the hot async generation path never does DB
+# I/O from a sync helper (which Django forbids): the cache is refreshed from the
+# sync_to_async _safe_model hop once per generation and read by the sync helpers
+# below. Static fallbacks (MODEL_COSTS + the prefix heuristic) cover a cold or
+# empty cache, so behaviour is always correct.
+import time as _time
+
+_REGISTRY_CACHE = {"ts": 0.0, "cost": {}, "reasoning": {}}
+_REGISTRY_TTL = 30.0  # seconds
+
+
+def _warm_model_registry(force: bool = False) -> None:
+    """Sync-only. Refresh the in-process model registry cache from AIModel."""
+    now = _time.time()
+    if not force and _REGISTRY_CACHE["cost"] and (now - _REGISTRY_CACHE["ts"]) < _REGISTRY_TTL:
+        return
+    try:
+        from apps.chatbots.models import AIModel
+        cost, reasoning = {}, {}
+        for api_id, cin, cout, is_r in AIModel.objects.values_list(
+            "api_id", "input_cost_per_mtok", "output_cost_per_mtok", "is_reasoning"
+        ):
+            cost[api_id] = (float(cin), float(cout))
+            reasoning[api_id] = bool(is_r)
+        _REGISTRY_CACHE.update(ts=now, cost=cost, reasoning=reasoning)
+    except Exception:
+        logger.exception("Model registry warm failed; using static fallbacks")
+
+
+def _is_reasoning_model(model: str) -> bool:
+    """Registry-driven, with a prefix heuristic fallback for a cold cache."""
+    m = (model or "").lower()
+    cached = _REGISTRY_CACHE["reasoning"].get(m)
+    if cached is not None:
+        return cached
+    return m.startswith(_REASONING_MODEL_PREFIXES)
+
+
+def _completion_params(model: str, *, temperature, max_tokens):
+    """
+    Build model-appropriate kwargs for openai.chat.completions.create,
+    centralising the reasoning-vs-classic parameter split so every call site
+    stays correct across the whole model lineup. Pass max_tokens=None to leave
+    the output uncapped for classic models (reasoning models still get a floor).
+    """
+    if _is_reasoning_model(model):
+        return {
+            "reasoning_effort": _REASONING_EFFORT,
+            "max_completion_tokens": max(max_tokens or 0, _REASONING_MIN_OUTPUT_TOKENS),
+        }
+    params = {"temperature": temperature}
+    if max_tokens is not None:
+        params["max_tokens"] = max_tokens
+    return params
 
 
 # ----------------------------------------------------------
@@ -107,14 +180,19 @@ def improve_system_instructions(chatbot, draft: str = "") -> str:
         f"{base if base else '(none yet — write a strong starting set for this bot)'}"
     )
 
+    # Plan-tier safety: never invoke a model the owner's plan can't run.
+    from apps.billing.services.gates_service import resolve_allowed_model
+    _warm_model_registry()  # sync context — refresh cost/reasoning cache
+    # model_id is the api_id string (FK to_field="api_id") — no join needed.
+    model = resolve_allowed_model(chatbot.user, getattr(chatbot, "model_id", None) or "gpt-5-nano")
+
     response = openai.chat.completions.create(
-        model=getattr(chatbot, "model", None) or "gpt-4o-mini",
+        model=model,
         messages=[
             {"role": "system", "content": system_msg},
             {"role": "user", "content": user_msg},
         ],
-        temperature=0.4,
-        max_tokens=450,
+        **_completion_params(model, temperature=0.4, max_tokens=450),
     )
     return (response.choices[0].message.content or "").strip()
 
@@ -123,19 +201,41 @@ def improve_system_instructions(chatbot, draft: str = "") -> str:
 # 💰 Cost per 1M tokens (update as OpenAI pricing changes)
 # ----------------------------------------------------------
 MODEL_COSTS = {
-    # input cost, output cost (per 1M tokens)
-    "gpt-4-turbo":          (10.00, 30.00),
-    "gpt-4-turbo-preview":  (10.00, 30.00),
+    # input cost, output cost (per 1M tokens). Source: OpenAI API pricing,
+    # June 2026 standard tier. Used for cost logging only (not billing); an
+    # unlisted model just logs $0 via _estimate_cost's default.
+    # GPT-5 family (reasoning)
+    "gpt-5.5":              (5.00,  30.00),
+    "gpt-5.4":              (2.50,  15.00),
+    "gpt-5.4-mini":         (0.75,  4.50),
+    "gpt-5.4-nano":         (0.20,  1.25),
+    "gpt-5.2":              (1.75,  14.00),
+    "gpt-5.1":              (1.25,  10.00),
+    "gpt-5":                (1.25,  10.00),
+    "gpt-5-mini":           (0.25,  2.00),
+    "gpt-5-nano":           (0.05,  0.40),
+    # o-series (reasoning)
+    "o4-mini":              (0.55,  2.20),
+    # GPT-4o family
     "gpt-4o":               (2.50,  10.00),
     "gpt-4o-mini":          (0.15,  0.60),
+    # Legacy
+    "gpt-4-turbo":          (10.00, 30.00),
+    "gpt-4-turbo-preview":  (10.00, 30.00),
     "gpt-3.5-turbo":        (0.50,  1.50),
     "gpt-4":                (30.00, 60.00),
 }
 
 
 def _estimate_cost(model: str, prompt_tokens: int, completion_tokens: int) -> Dict:
-    """Calculate USD cost based on token usage and model pricing."""
-    input_rate, output_rate = MODEL_COSTS.get(model, (0.0, 0.0))
+    """Calculate USD cost based on token usage and model pricing.
+
+    Rates come from the AIModel registry cache when warm, else the static
+    MODEL_COSTS table. An unknown model logs $0 rather than erroring.
+    """
+    input_rate, output_rate = (
+        _REGISTRY_CACHE["cost"].get(model) or MODEL_COSTS.get(model, (0.0, 0.0))
+    )
     input_cost  = (prompt_tokens     / 1_000_000) * input_rate
     output_cost = (completion_tokens / 1_000_000) * output_rate
     total_cost  = input_cost + output_cost
@@ -158,6 +258,22 @@ class ChatbotService:
     QUERY_EMBED_MODEL = EmbeddingService.EMBEDDING_MODEL
     TOKEN_LIMIT = 6000  # safety margin for GPT-4-Turbo
 
+    # Retrieval-confidence thresholds (cosine similarity in [0,1]). Drive both
+    # the answer behaviour and tier routing (architecture §5). Tunable via
+    # settings once shadow-routing data exists; these are conservative
+    # text-embedding-3-small defaults.
+    #   ≥ SIM_STRONG → strong match  → answer on Standard
+    #   ≥ SIM_WEAK   → weak match     → escalate to Advanced (if plan allows)
+    #   ≥ SIM_FLOOR  → very weak      → escalate to Premium (if plan allows)
+    #   <  SIM_FLOOR → no reliable info → safe, helpful fallback (cheapest model)
+    # Calibrated from observed text-embedding-3-small scores: clearly relevant
+    # chunks land ~0.22–0.35 (NOT 0.45+), so the earlier defaults wrongly
+    # treated good matches as weak/low-confidence. These are intentionally
+    # generous; tighten with shadow-routing data per architecture §9.
+    SIM_STRONG = float(getattr(settings, "KYLO_SIM_STRONG", 0.30))
+    SIM_WEAK   = float(getattr(settings, "KYLO_SIM_WEAK",   0.22))
+    SIM_FLOOR  = float(getattr(settings, "KYLO_SIM_FLOOR",  0.12))
+
     # -----------------------------------------------------
     # Embedding retrieval
     # -----------------------------------------------------
@@ -172,6 +288,84 @@ class ChatbotService:
                 await asyncio.sleep(1 + attempt)
         logger.error("Failed to generate query embedding after retries.")
         return None
+
+    # -----------------------------------------------------
+    # Retrieval signal — what the router will read
+    # -----------------------------------------------------
+    # `summarize_retrieval` produces the small dict that gets attached to every
+    # response from generate_response. It is the single upstream signal the
+    # router (and the RoutingDecision log) reads to decide tier escalation —
+    # see "Kylo — Model Quality Tiers, Routing & Budget Architecture" §5.2 and
+    # "Kylo — Routing Observability & Optimization" §2.2. Keep the shape stable:
+    # callers persist it onto Message.metadata.
+    # Retrieval source enum — kept as constants to avoid typos at call sites.
+    # The value is recorded on Message.metadata and on RoutingDecision so the
+    # dashboard can split metrics by where the signal came from.
+    RETRIEVAL_SOURCE_RAG = "rag"                 # main RAG path or preload-only
+    RETRIEVAL_SOURCE_TOOL_SEARCH = "tool_search" # tool-path with no preload
+    RETRIEVAL_SOURCE_HYBRID = "hybrid"           # preload + at least one tool search
+    RETRIEVAL_SOURCE_NONE = "none"               # no retrieval ran
+
+    @staticmethod
+    def summarize_retrieval(
+        chunks: Optional[List[Dict]],
+        source: str = "rag",
+    ) -> Dict:
+        """Collapse retrieved chunks into the routing/observability signal."""
+        if not chunks:
+            return {
+                "top_similarity": None,
+                "chunk_ids": [],
+                "chunk_count": 0,
+                "retrieval_source": ChatbotService.RETRIEVAL_SOURCE_NONE,
+            }
+        top = max((c.get("similarity") or 0.0) for c in chunks)
+        return {
+            "top_similarity": float(top),
+            "chunk_ids": [str(c.get("id")) for c in chunks if c.get("id")],
+            "chunk_count": len(chunks),
+            "retrieval_source": source,
+        }
+
+    @staticmethod
+    def _merge_retrieval(base: Dict, extras: Optional[List[Dict]]) -> Dict:
+        """Take the strongest signal across the preload and every in-turn tool
+        search. We keep the highest top_similarity and union the chunk IDs —
+        chunk_count reflects the unique chunks the bot actually saw this turn.
+        retrieval_source promotes to "hybrid" when both rag-preload and
+        tool_search contributed, "none" only when no signal carried chunks.
+        """
+        signals = [s for s in ([base] + list(extras or [])) if s]
+        if not signals:
+            return {
+                "top_similarity": None,
+                "chunk_ids": [],
+                "chunk_count": 0,
+                "retrieval_source": ChatbotService.RETRIEVAL_SOURCE_NONE,
+            }
+        sims = [s["top_similarity"] for s in signals if s.get("top_similarity") is not None]
+        seen, ids = set(), []
+        contributing_sources = set()
+        for s in signals:
+            had_chunks = bool(s.get("chunk_ids"))
+            if had_chunks:
+                contributing_sources.add(s.get("retrieval_source") or ChatbotService.RETRIEVAL_SOURCE_RAG)
+            for cid in s.get("chunk_ids") or []:
+                if cid not in seen:
+                    seen.add(cid)
+                    ids.append(cid)
+        if not contributing_sources:
+            merged_source = ChatbotService.RETRIEVAL_SOURCE_NONE
+        elif len(contributing_sources) == 1:
+            merged_source = next(iter(contributing_sources))
+        else:
+            merged_source = ChatbotService.RETRIEVAL_SOURCE_HYBRID
+        return {
+            "top_similarity": max(sims) if sims else None,
+            "chunk_ids": ids,
+            "chunk_count": len(ids),
+            "retrieval_source": merged_source,
+        }
 
     # -----------------------------------------------------
     # Async-safe retrieval
@@ -212,12 +406,21 @@ class ChatbotService:
                 elif emb.document:
                     metadata.update({"filename": emb.document.file_name, "type": "document"})
 
+                # Cosine distance is in [0, 2]; convert to a similarity score in
+                # [0, 1] so downstream routing can read a single intuitive number.
+                # Clamp defensively — pgvector occasionally yields tiny negatives
+                # on near-identical vectors.
+                distance = float(getattr(emb, "distance", 1.0))
+                similarity = max(0.0, min(1.0, 1.0 - distance))
+
                 results.append({
                     "id": str(emb.id),
                     "content": emb.content,
                     "metadata": metadata,
                     "page": emb.page,
                     "document": emb.document,
+                    "similarity": similarity,
+                    "distance": distance,
                 })
 
             return results
@@ -225,6 +428,97 @@ class ChatbotService:
         except Exception as e:
             logger.error(f"Error retrieving similar chunks: {e}")
             return []
+
+    # -----------------------------------------------------
+    # Hybrid retrieval: vector + keyword
+    # -----------------------------------------------------
+    @staticmethod
+    def _emb_to_chunk(emb) -> Dict:
+        """Build the standard chunk dict from an Embedding row annotated with
+        `distance`. Shared by vector and keyword retrieval so both produce the
+        same shape and the SAME cosine-similarity score (clean to merge)."""
+        metadata = emb.metadata.copy() if emb.metadata else {}
+        if emb.page:
+            metadata.update({"url": emb.page.url, "title": emb.page.title, "type": "website"})
+        elif emb.document:
+            metadata.update({"filename": emb.document.file_name, "type": "document"})
+        distance = float(getattr(emb, "distance", 1.0))
+        similarity = max(0.0, min(1.0, 1.0 - distance))
+        return {
+            "id": str(emb.id),
+            "content": emb.content,
+            "metadata": metadata,
+            "page": emb.page,
+            "document": emb.document,
+            "similarity": similarity,
+            "distance": distance,
+        }
+
+    @staticmethod
+    async def _keyword_candidate_chunks(query, chatbot, query_embedding, limit: int = 5) -> List[Dict]:
+        """Keyword / full-text candidates, re-scored by the SAME cosine
+        similarity as vector search so they merge cleanly.
+
+        Pure vector search reliably ranks exact proper nouns and titles (e.g.
+        a specific report name) OUTSIDE the top-K, so a question that quotes a
+        title verbatim can miss the very chunk that defines it. This widens the
+        candidate pool with literal term matches, then scores them by cosine so
+        ranking stays consistent. Uses Postgres full-text when available and
+        falls back to icontains-any-term; never raises.
+        """
+        terms = re.findall(r"[A-Za-z0-9][A-Za-z0-9\-]{2,}", query or "")
+        if not terms:
+            return []
+        try:
+            @sync_to_async
+            def _q():
+                from django.db.models import Q
+                base = Embedding.objects.filter(
+                    knowledge_source__chatbot=chatbot,
+                    knowledge_source__is_active=True,
+                )
+                try:
+                    from django.contrib.postgres.search import SearchQuery, SearchVector
+                    sq = SearchQuery(" ".join(terms), search_type="websearch")
+                    rows = list(
+                        base.annotate(sv=SearchVector("content"))
+                        .filter(sv=sq)
+                        .annotate(distance=CosineDistance("embedding_vector", query_embedding))
+                        .order_by("distance")[:limit]
+                        .select_related("page", "document", "knowledge_source")
+                    )
+                    if rows:
+                        return rows
+                except Exception:
+                    pass  # FTS unavailable / failed — fall back to icontains
+                cond = Q()
+                for t in sorted(set(terms), key=len, reverse=True)[:5]:
+                    cond |= Q(content__icontains=t)
+                return list(
+                    base.filter(cond)
+                    .annotate(distance=CosineDistance("embedding_vector", query_embedding))
+                    .order_by("distance")[:limit]
+                    .select_related("page", "document", "knowledge_source")
+                )
+
+            embeddings = await _q()
+            return [ChatbotService._emb_to_chunk(e) for e in embeddings]
+        except Exception as e:
+            logger.warning("Keyword candidate search failed: %s", e)
+            return []
+
+    @staticmethod
+    async def retrieve_hybrid(query, query_embedding, chatbot, limit: int = 5) -> List[Dict]:
+        """Vector top-K ∪ keyword candidates, deduped and ranked by cosine
+        similarity. Returns the best `limit` chunks. Falls back transparently
+        to vector-only if the keyword leg returns nothing."""
+        vector = await ChatbotService.retrieve_similar_chunks(query_embedding, chatbot, limit=limit)
+        keyword = await ChatbotService._keyword_candidate_chunks(query, chatbot, query_embedding, limit=limit)
+        merged: Dict[str, Dict] = {c["id"]: c for c in vector}
+        for c in keyword:
+            merged.setdefault(c["id"], c)
+        ranked = sorted(merged.values(), key=lambda c: c.get("similarity", 0.0), reverse=True)
+        return ranked[:limit]
 
     # -----------------------------------------------------
     # Context formatting & token management
@@ -270,6 +564,17 @@ class ChatbotService:
     # -----------------------------------------------------
     # Citation extraction
     # -----------------------------------------------------
+    # Strips the internal chunk header ("[Page: …] [Section: …]") that we
+    # prepend during chunking for retrieval quality. It helps the model but is
+    # noise in the user-facing citation excerpt, so we remove it for display
+    # only — the LLM context (format_context) keeps the prefix.
+    _PREFIX_RE = re.compile(r"^\s*(?:\[Page:[^\]]*\]\s*)?(?:\[Section:[^\]]*\]\s*)?", re.I)
+
+    @staticmethod
+    def _clean_excerpt(content: str, length: int = 200) -> str:
+        body = ChatbotService._PREFIX_RE.sub("", content or "").strip()
+        return body[:length] + "..." if len(body) > length else body
+
     @staticmethod
     def extract_citations(chunks: List[Dict]) -> List[Dict]:
         citations = []
@@ -283,7 +588,7 @@ class ChatbotService:
                         "type": "website",
                         "title": meta.get("title", "Untitled"),
                         "url": url,
-                        "excerpt": ch["content"][:200] + "..." if len(ch["content"]) > 200 else ch["content"],
+                        "excerpt": ChatbotService._clean_excerpt(ch["content"]),
                     })
                     seen.add(url)
             elif "filename" in meta:
@@ -293,7 +598,7 @@ class ChatbotService:
                         "type": "document",
                         "filename": filename,
                         "page": meta.get("page_num", 0),
-                        "excerpt": ch["content"][:200] + "..." if len(ch["content"]) > 200 else ch["content"],
+                        "excerpt": ChatbotService._clean_excerpt(ch["content"]),
                     })
                     seen.add(filename)
             elif meta.get("source_type") == "text":
@@ -304,7 +609,7 @@ class ChatbotService:
                     citations.append({
                         "type": "text",
                         "title": title,
-                        "excerpt": ch["content"][:200] + "..." if len(ch["content"]) > 200 else ch["content"],
+                        "excerpt": ChatbotService._clean_excerpt(ch["content"]),
                     })
                     seen.add(key)
         return citations
@@ -323,6 +628,24 @@ class ChatbotService:
         ).exists()
 
     # -----------------------------------------------------
+    # Plan-tier model guard
+    # -----------------------------------------------------
+    @staticmethod
+    @sync_to_async
+    def _safe_model(chatbot) -> str:
+        """
+        Resolve the model this bot may actually run given its owner's plan
+        tier. Downgrades to the tier's cheapest model (never raises) so a bot
+        whose stored model now exceeds its plan — e.g. after a downgrade —
+        keeps answering, but can never bill us above the tier. Defense-in-depth
+        behind the save-time check_model_allowed gate.
+        """
+        _warm_model_registry()  # refresh cost/reasoning cache in this sync hop
+        from apps.billing.services.gates_service import resolve_allowed_model
+        # model_id is the api_id string (FK to_field="api_id") — avoids a join.
+        return resolve_allowed_model(chatbot.user, chatbot.model_id)
+
+    # -----------------------------------------------------
     # LLM-only fallback (no knowledge source / no embeddings)
     # Uses system prompt + conversation history, no RAG context.
     # -----------------------------------------------------
@@ -331,6 +654,7 @@ class ChatbotService:
         chatbot,
         user_message: str,
         conversation_history: Optional[List[Dict]] = None,
+        model: Optional[str] = None,
     ) -> Dict:
         try:
             base_prompt = render_system_prompt(chatbot)
@@ -344,22 +668,31 @@ class ChatbotService:
                 messages.extend(conversation_history[-6:])
             messages.append({"role": "user", "content": user_message})
 
+            safe_model = model or await ChatbotService._safe_model(chatbot)
+
             @sync_to_async
             def _call():
                 return openai.chat.completions.create(
-                    model=chatbot.model,
+                    model=safe_model,
                     messages=messages,
-                    temperature=chatbot.temperature,
-                    max_tokens=600,
+                    **_completion_params(safe_model, temperature=chatbot.temperature, max_tokens=600),
                 )
 
             response = await _call()
             answer = response.choices[0].message.content
             logger.info(f"[{chatbot.id}] LLM-only response generated.")
-            return {"answer": answer, "sources": []}
+            return {
+                "answer": answer,
+                "sources": [],
+                "retrieval": ChatbotService.summarize_retrieval(None),
+            }
         except Exception as e:
             logger.exception(f"[{chatbot.id}] LLM-only fallback failed: {e}")
-            return {"answer": "I'm here to help! Could you rephrase your question?", "sources": []}
+            return {
+                "answer": "I'm here to help! Could you rephrase your question?",
+                "sources": [],
+                "retrieval": ChatbotService.summarize_retrieval(None),
+            }
 
     # -----------------------------------------------------
     # ✅ Core RAG Response Generation — with detailed logging
@@ -395,6 +728,10 @@ class ChatbotService:
                 chatbot, user_message, conversation_history, conversation=conversation
             )
 
+        # Plan-tier-safe model, resolved once and used for every OpenAI call,
+        # token count, and cost estimate below.
+        model = await ChatbotService._safe_model(chatbot)
+
         try:
             # Chatbot ↔ KnowledgeSource is now FK (one bot → many sources).
             # RAG retrieval spans every source attached to this bot.
@@ -404,36 +741,66 @@ class ChatbotService:
             if not has_embeddings:
                 logger.info(f"[{chatbot.id}] No knowledge / no embeddings — using LLM-only mode.")
                 return await ChatbotService._llm_only_response(
-                    chatbot, user_message, conversation_history
+                    chatbot, user_message, conversation_history, model=model
                 )
 
             # ── Embedding for query ──────────────────────────────────────────
             query_embedding = await ChatbotService._generate_query_embedding(user_message)
             if not query_embedding:
-                return {"answer": "Failed to generate query embedding.", "sources": []}
-
-            # ── Retrieve chunks across all of the bot's sources ─────────────
-            chunks = await ChatbotService.retrieve_similar_chunks(
-                query_embedding, chatbot, limit=5
-            )
-            logger.info(f"🔍 RETRIEVAL    | {len(chunks)} chunks retrieved from knowledge base")
-
-            if chunks:
-                for i, ch in enumerate(chunks, 1):
-                    meta   = ch.get("metadata", {})
-                    source = meta.get("url") or meta.get("filename") or meta.get("title", "unknown")
-                    preview = ch["content"][:120].replace("\n", " ")
-                    logger.info(f"   Chunk {i}: [{source}] {preview}...")
-            else:
                 return {
-                    "answer": "I couldn't find relevant information in my knowledge base to answer that question.",
+                    "answer": "Failed to generate query embedding.",
                     "sources": [],
+                    "retrieval": ChatbotService.summarize_retrieval(None),
                 }
+
+            # ── Retrieve chunks (hybrid: vector ∪ keyword) ──────────────────
+            chunks = await ChatbotService.retrieve_hybrid(
+                user_message, query_embedding, chatbot, limit=5
+            )
+            retrieval = ChatbotService.summarize_retrieval(chunks)
+            top_sim = retrieval.get("top_similarity") or 0.0
+            logger.info(
+                "🔍 RETRIEVAL    | %d chunks | top_similarity=%s",
+                retrieval["chunk_count"],
+                f"{top_sim:.3f}" if retrieval["top_similarity"] is not None else "—",
+            )
+
+            for i, ch in enumerate(chunks, 1):
+                meta   = ch.get("metadata", {})
+                source = meta.get("url") or meta.get("filename") or meta.get("title", "unknown")
+                preview = ch["content"][:120].replace("\n", " ")
+                logger.info(
+                    f"   Chunk {i}: [sim={ch.get('similarity', 0):.3f}] [{source}] {preview}..."
+                )
+
+            # ── Retrieval-first tier routing (architecture §5) ──────────────
+            # Map match strength → desired tier, then route to the cheapest
+            # in-plan model for that tier (clamped to the plan ceiling — a
+            # Standard-only plan never escalates). Nothing relevant ⇒ don't pay
+            # up just to say "I don't know"; stay on Standard.
+            low_confidence = (not chunks) or (top_sim < ChatbotService.SIM_FLOOR)
+            if top_sim >= ChatbotService.SIM_STRONG:
+                desired_tier = "standard"
+            elif top_sim >= ChatbotService.SIM_WEAK:
+                desired_tier = "advanced"
+            elif top_sim >= ChatbotService.SIM_FLOOR:
+                desired_tier = "premium"
+            else:
+                desired_tier = "standard"
+            try:
+                from apps.billing.services.gates_service import cheapest_model_in_tier
+                routed = await sync_to_async(cheapest_model_in_tier)(chatbot.user, desired_tier)
+                if routed:
+                    if routed != model:
+                        logger.info("🧭 ROUTING      | tier=%s model %s → %s", desired_tier, model, routed)
+                    model = routed
+            except Exception as route_exc:
+                logger.warning("Tier routing failed (%s) — keeping %s", route_exc, model)
 
             # ── Build context & prompt ───────────────────────────────────────
             context = ChatbotService.format_context(chunks)
             context = ChatbotService.trim_context_to_token_limit(
-                context, chatbot.model, ChatbotService.TOKEN_LIMIT
+                context, model, ChatbotService.TOKEN_LIMIT
             )
 
             # Build final system prompt
@@ -442,33 +809,45 @@ class ChatbotService:
                 formatted_system_prompt = f"{base_prompt}\n\nAdditional Instructions:\n{chatbot.system_instructions}"
             else:
                 formatted_system_prompt = base_prompt
-                
+
             messages = [
                 {"role": "system", "content": formatted_system_prompt},
                 {"role": "system", "content": f"Context from knowledge base:\n{context}"},
             ]
+            if low_confidence:
+                # Graceful, Chatbase-style low-confidence behaviour: don't dump a
+                # dry "the knowledge provided does not contain…" refusal. Admit
+                # the gap briefly, then stay useful — point to what the bot CAN
+                # help with and invite a rephrase. No fabricated specifics.
+                messages.append({"role": "system", "content": (
+                    "The knowledge base doesn't contain a clear answer to this "
+                    "question. Do NOT invent specifics or cite the context if it "
+                    "isn't relevant. Reply briefly and warmly: acknowledge you "
+                    "don't have that specific information, then offer the related "
+                    "topics you CAN help with and invite the user to rephrase or "
+                    "ask about those."
+                )})
             if conversation_history:
                 messages.extend(conversation_history[-6:])
             messages.append({"role": "user", "content": user_message})
 
             # ── Log prompt token estimate before sending ─────────────────────
             full_prompt_text = " ".join(m["content"] for m in messages)
-            estimated_prompt_tokens = ChatbotService._token_count(full_prompt_text, chatbot.model)
-            logger.info(f"📤 SENDING      | Model: {chatbot.model} | ~{estimated_prompt_tokens} estimated prompt tokens")
+            estimated_prompt_tokens = ChatbotService._token_count(full_prompt_text, model)
+            logger.info(f"📤 SENDING      | Model: {model} | ~{estimated_prompt_tokens} estimated prompt tokens")
 
             # ── Call OpenAI ──────────────────────────────────────────────────
             if stream:
-                return ChatbotService._stream_response(chatbot, messages, chunks)
+                return ChatbotService._stream_response(chatbot, messages, chunks, model=model)
 
             llm_start = time.perf_counter()
 
             @sync_to_async
             def _call_openai():
                 return openai.chat.completions.create(
-                    model=chatbot.model,
+                    model=model,
                     messages=messages,
-                    temperature=chatbot.temperature,
-                    max_tokens=800,
+                    **_completion_params(model, temperature=chatbot.temperature, max_tokens=800),
                 )
 
             response = await _call_openai()
@@ -476,14 +855,16 @@ class ChatbotService:
 
             # ── Extract answer ───────────────────────────────────────────────
             answer  = response.choices[0].message.content
-            sources = ChatbotService.extract_citations(chunks)
+            # Don't attach sources to a low-confidence "I don't have that" reply
+            # — the retrieved chunks weren't actually used to answer.
+            sources = [] if low_confidence else ChatbotService.extract_citations(chunks)
 
             # ── Token usage (exact, from OpenAI response) ────────────────────
             usage            = response.usage
             prompt_tokens    = usage.prompt_tokens
             completion_tokens = usage.completion_tokens
             total_tokens     = usage.total_tokens
-            cost             = _estimate_cost(chatbot.model, prompt_tokens, completion_tokens)
+            cost             = _estimate_cost(model, prompt_tokens, completion_tokens)
 
             total_latency = time.perf_counter() - start_time
 
@@ -501,7 +882,21 @@ class ChatbotService:
             logger.info(f"✅ DONE         | Chatbot: {chatbot.id} | Sources: {len(sources)}")
             logger.info("=" * 70)
 
-            return {"answer": answer, "sources": sources}
+            return {
+                "answer": answer,
+                "sources": sources,
+                "retrieval": retrieval,
+                # Perf payload — the RoutingDecision logger reads these. Already
+                # computed for the cost log above; threading them avoids a
+                # second tokenization + cost call in the task.
+                "perf": {
+                    "selected_model": model,
+                    "input_tokens": int(prompt_tokens),
+                    "output_tokens": int(completion_tokens),
+                    "cost_usd": float(cost["total_cost_usd"]),
+                    "latency_ms": int(total_latency * 1000),
+                },
+            }
 
         except Exception as e:
             total_latency = time.perf_counter() - start_time
@@ -512,22 +907,26 @@ class ChatbotService:
             return {
                 "answer": "Sorry, I encountered an internal error. Please try again.",
                 "sources": [],
+                "retrieval": ChatbotService.summarize_retrieval(None),
             }
 
     # -----------------------------------------------------
     # Streaming support
     # -----------------------------------------------------
     @staticmethod
-    async def _stream_response(chatbot, messages: List[Dict], chunks: List[Dict]):
+    async def _stream_response(chatbot, messages: List[Dict], chunks: List[Dict],
+                              model: Optional[str] = None):
         """Return async generator for token streaming."""
         try:
+            safe_model = model or await ChatbotService._safe_model(chatbot)
+
             @sync_to_async
             def _call_openai_stream():
                 return openai.chat.completions.create(
-                    model=chatbot.model,
+                    model=safe_model,
                     messages=messages,
                     stream=True,
-                    temperature=chatbot.temperature,
+                    **_completion_params(safe_model, temperature=chatbot.temperature, max_tokens=None),
                 )
 
             stream = await _call_openai_stream()
@@ -571,6 +970,9 @@ class ChatbotService:
             build_openai_tools,
         )
 
+        # Plan-tier-safe model, used for every OpenAI call in this loop.
+        model = await ChatbotService._safe_model(chatbot)
+
         instances = get_tool_instances(
             getattr(chatbot, "enabled_tools", []) or [],
             getattr(chatbot, "tool_config", {}) or {},
@@ -579,7 +981,7 @@ class ChatbotService:
         # No usable tools resolved (e.g. all require config) — fall back to LLM.
         if not instances:
             return await ChatbotService._llm_only_response(
-                chatbot, user_message, conversation_history
+                chatbot, user_message, conversation_history, model=model
             )
 
         tools_schema = build_openai_tools(instances)
@@ -599,20 +1001,24 @@ class ChatbotService:
         # the most relevant material in scope. The `search_knowledge_base`
         # tool remains available for explicit follow-up queries.
         preloaded_context = ""
+        retrieval = ChatbotService.summarize_retrieval(None)
         if await ChatbotService._check_embeddings_exist(chatbot):
             q_emb = await ChatbotService._generate_query_embedding(user_message)
             if q_emb:
                 chunks = await ChatbotService.retrieve_similar_chunks(
                     q_emb, chatbot, limit=5,
                 )
+                retrieval = ChatbotService.summarize_retrieval(chunks)
                 if chunks:
                     ctx.sources.extend(ChatbotService.extract_citations(chunks))
                     ctx_str = ChatbotService.format_context(chunks)
                     preloaded_context = ChatbotService.trim_context_to_token_limit(
-                        ctx_str, chatbot.model, ChatbotService.TOKEN_LIMIT,
+                        ctx_str, model, ChatbotService.TOKEN_LIMIT,
                     )
                     logger.info(
-                        f"🔍 PRELOAD      | {len(chunks)} chunks injected into tools-path context"
+                        "🔍 PRELOAD      | %d chunks | top_similarity=%s",
+                        retrieval["chunk_count"],
+                        f"{retrieval['top_similarity']:.3f}" if retrieval["top_similarity"] is not None else "—",
                     )
 
         messages: List[Dict] = [
@@ -631,21 +1037,49 @@ class ChatbotService:
             f"🛠  TOOLS        | {len(instances)} enabled: {list(instances.keys())}"
         )
 
+        # Track cumulative token + cost across every OpenAI call in this turn —
+        # the tool loop can call the model several times, and we want one row
+        # per assistant message regardless of how many round-trips that took.
+        tools_started = time.perf_counter()
+        cum_prompt = cum_completion = 0
+        cum_cost = 0.0
+
+        def _accumulate(resp):
+            nonlocal cum_prompt, cum_completion, cum_cost
+            try:
+                u = resp.usage
+                p = int(getattr(u, "prompt_tokens", 0) or 0)
+                c = int(getattr(u, "completion_tokens", 0) or 0)
+                cum_prompt += p
+                cum_completion += c
+                cum_cost += float(_estimate_cost(model, p, c)["total_cost_usd"])
+            except Exception:
+                pass
+
+        def _perf_payload():
+            return {
+                "selected_model": model,
+                "input_tokens": cum_prompt,
+                "output_tokens": cum_completion,
+                "cost_usd": cum_cost,
+                "latency_ms": int((time.perf_counter() - tools_started) * 1000),
+            }
+
         try:
             for iteration in range(ChatbotService.MAX_TOOL_ITERS):
 
                 @sync_to_async
                 def _call():
                     return openai.chat.completions.create(
-                        model=chatbot.model,
+                        model=model,
                         messages=messages,
                         tools=tools_schema,
                         tool_choice="auto",
-                        temperature=chatbot.temperature,
-                        max_tokens=800,
+                        **_completion_params(model, temperature=chatbot.temperature, max_tokens=800),
                     )
 
                 response = await _call()
+                _accumulate(response)
                 msg = response.choices[0].message
 
                 # No tool calls -> final answer.
@@ -657,6 +1091,8 @@ class ChatbotService:
                         "sources": ctx.sources,
                         "handoff": ctx.handoff,
                         "lead_id": str(ctx.lead.id) if ctx.lead else None,
+                        "retrieval": ChatbotService._merge_retrieval(retrieval, ctx.retrieval_signals),
+                        "perf": _perf_payload(),
                     }
 
                 # Echo the assistant's tool-call turn back into the transcript.
@@ -716,18 +1152,20 @@ class ChatbotService:
             @sync_to_async
             def _final():
                 return openai.chat.completions.create(
-                    model=chatbot.model,
+                    model=model,
                     messages=messages,
-                    temperature=chatbot.temperature,
-                    max_tokens=800,
+                    **_completion_params(model, temperature=chatbot.temperature, max_tokens=800),
                 )
 
             final = await _final()
+            _accumulate(final)
             return {
                 "answer": final.choices[0].message.content or "",
                 "sources": ctx.sources,
                 "handoff": ctx.handoff,
                 "lead_id": str(ctx.lead.id) if ctx.lead else None,
+                "retrieval": ChatbotService._merge_retrieval(retrieval, ctx.retrieval_signals),
+                "perf": _perf_payload(),
             }
 
         except Exception as e:
@@ -735,4 +1173,6 @@ class ChatbotService:
             return {
                 "answer": "Sorry, I hit an internal error. Please try again.",
                 "sources": [],
+                "retrieval": ChatbotService._merge_retrieval(retrieval, ctx.retrieval_signals),
+                "perf": _perf_payload(),
             }

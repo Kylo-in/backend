@@ -13,13 +13,23 @@ class Plan(models.Model):
     Existing subscribers keep their FK pointing to the old plan — limits never change for them.
     """
     # ── Model tier — gates which LLMs a plan may invoke at runtime ──
-    MODEL_TIER_MINI  = "mini"   # gpt-4o-mini only (cheapest); Launch tier
-    MODEL_TIER_MIXED = "mixed"  # mini + gpt-4o on opt-in; Growth tier
-    MODEL_TIER_ALL   = "all"    # mini, gpt-4o, Claude Haiku; Scale tier
+    # Four cumulative tiers, ordered cheap → rich. Each unlocks the cheapest N
+    # models (see chatbots.AIModel.min_tier / gates_service):
+    #   trial → 1 cheapest (GPT-5 Nano)      free trial
+    #   mini  → 3 cheapest                    Launch plan
+    #   mixed → 7 cheapest                    Growth plan
+    #   all   → every model                   Scale / Enterprise
+    # The enum strings stay mini/mixed/all for back-compat with stored rows; the
+    # display labels carry the plan meaning.
+    MODEL_TIER_TRIAL = "trial"  # GPT-5 Nano only (cheapest); free-trial tier
+    MODEL_TIER_MINI  = "mini"   # 3 cheapest models; Launch tier
+    MODEL_TIER_MIXED = "mixed"  # 7 cheapest models; Growth tier
+    MODEL_TIER_ALL   = "all"    # every model; Scale / Enterprise tier
     MODEL_TIER_CHOICES = [
-        (MODEL_TIER_MINI,  "Mini only"),
-        (MODEL_TIER_MIXED, "Mini + GPT-4o"),
-        (MODEL_TIER_ALL,   "All models"),
+        (MODEL_TIER_TRIAL, "Trial — 1 cheapest"),
+        (MODEL_TIER_MINI,  "Launch — 3 cheapest"),
+        (MODEL_TIER_MIXED, "Growth — 7 cheapest"),
+        (MODEL_TIER_ALL,   "Scale — all models"),
     ]
 
     # ── Billing period — drives Razorpay plan period + UI grouping ──
@@ -50,6 +60,14 @@ class Plan(models.Model):
     # match how every competitor advertises usage. Limit values were divided
     # by 6 at migration time.
     max_conversations_per_month = models.IntegerField(default=500)   # -1 = unlimited
+    # Knowledge-base size cap, measured in INGESTED CHARACTERS (post-parse,
+    # post-extraction). Language-neutral and predictable for customers — see
+    # architecture-doc discussion on bytes-vs-chars. Locked ladder at launch:
+    # Free 50K / Launch 2M / Growth 10M / Scale 50M / Enterprise unlimited.
+    # `max_pages_scraped` + `max_documents` remain as belt-and-suspenders but
+    # are loosened to -1 on paid plans so the character cap is what actually
+    # fires. -1 = unlimited.
+    max_kb_characters           = models.IntegerField(default=50000)
     max_pages_scraped           = models.IntegerField(default=25)    # -1 = unlimited
     max_documents               = models.IntegerField(default=0)     # -1 = unlimited
 
@@ -59,6 +77,21 @@ class Plan(models.Model):
     hsn_code   = models.CharField(max_length=10, default="998314")
     model_tier = models.CharField(
         max_length=10, choices=MODEL_TIER_CHOICES, default=MODEL_TIER_MINI,
+        help_text="LEGACY — kept for backward-compat during the quality-tier "
+                  "cutover. New gating reads `allowed_quality_tiers`.",
+    )
+
+    # ── Quality-tier gating ───────────────────────────────────────────────
+    # The list of customer-visible AI tiers this plan permits. Matches
+    # AIModel.quality_tier (nano | standard | advanced | premium | flagship).
+    # A model M is offered to a plan P when:
+    #     M.is_active AND M.quality_tier IN P.allowed_quality_tiers
+    # See architecture doc §3 (plan → tier gating) and §4.3 (single predicate).
+    allowed_quality_tiers = models.JSONField(
+        default=list, blank=True,
+        help_text="Quality tiers this plan may use, e.g. "
+                  '["standard", "advanced"]. Empty list = no AI access. '
+                  "See architecture doc §3.",
     )
 
     # Pricing cadence. Trial and Enterprise rows default to "monthly" purely
@@ -127,7 +160,10 @@ class Subscription(models.Model):
     # Trial tracking
     trial_end               = models.DateTimeField(null=True, blank=True)
     trial_messages_used     = models.PositiveIntegerField(default=0)
-    trial_messages_total    = models.PositiveIntegerField(default=700)  # from settings at signup
+    # Trial = 7-day preview of Free (Nano AI, 50 conversations). The settings
+    # key TRIAL_MESSAGE_BALANCE is the runtime source for new signups; this
+    # default is the schema floor in case the setting is unset.
+    trial_messages_total    = models.PositiveIntegerField(default=50)
 
     # Paid period tracking
     current_period_start    = models.DateTimeField(null=True, blank=True)

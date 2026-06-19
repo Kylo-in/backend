@@ -241,13 +241,22 @@ def finalize_upgrade(
     payment_id is a no-op on the second call.
 
     Sequence:
-      1. Cancel old Razorpay subscription (immediate, no cycle-end grace).
-      2. Create new Razorpay subscription starting at the OLD period end —
+      1. Verify the Razorpay order: confirm it belongs to this subscription,
+         is actually paid, and was issued for *this* target plan. The HMAC
+         signature on the verify-upgrade call only proves the (order, payment)
+         pair came from Razorpay — it does NOT prove the user paid for the
+         plan they claimed in the request body. We must re-fetch the order
+         and compare `notes.new_plan_id` (which we wrote at create_upgrade_order
+         time) to the requested target. This blocks the bait-and-switch where
+         an attacker pays for a ₹100 Launch proration but POSTs verify with
+         plan_id=Enterprise.
+      2. Cancel old Razorpay subscription (immediate, no cycle-end grace).
+      3. Create new Razorpay subscription starting at the OLD period end —
          user already paid the prorated remainder, so the next full charge
          shouldn't arrive until the next cycle would have started.
-      3. Update DB Subscription: plan, razorpay_subscription_id.
-      4. Record the Payment row.
-      5. Attach Payment to the DRAFT Invoice and flip it to PAID.
+      4. Update DB Subscription: plan, razorpay_subscription_id.
+      5. Record the Payment row.
+      6. Attach Payment to the DRAFT Invoice and flip it to PAID.
     """
     # Idempotency guard — if we already recorded this payment, return early.
     if Payment.objects.filter(razorpay_payment_id=razorpay_payment_id).exists():
@@ -258,6 +267,60 @@ def finalize_upgrade(
         return subscription
 
     client = get_client()
+
+    # ── 1. Re-fetch the order from Razorpay and verify it matches what the
+    #    client claims. The signature check that ran upstream only confirms
+    #    the order_id/payment_id pair is genuine; it does NOT bind them to a
+    #    plan or subscription. We bind here.
+    try:
+        order = client.order.fetch(razorpay_order_id)
+    except Exception as exc:
+        logger.exception(
+            "Razorpay order fetch failed for upgrade verify (order=%s, sub=%s): %s",
+            razorpay_order_id, subscription.id, exc,
+        )
+        raise UpgradeError("Could not verify the payment order. Please retry.")
+
+    # Razorpay's Python SDK returns dicts, but be defensive: a malformed
+    # response (or a future SDK change) shouldn't be a security hole. Treat
+    # any non-dict shape as "no notes" — the comparisons below will then
+    # mismatch the expected values and the request gets rejected.
+    order_notes = order.get("notes") if isinstance(order, dict) else None
+    if not isinstance(order_notes, dict):
+        order_notes = {}
+    order_status = order.get("status") if isinstance(order, dict) else None
+
+    expected_subscription_id = str(subscription.id)
+    expected_target_plan_id  = str(target_plan.id)
+    seen_subscription_id     = str(order_notes.get("subscription_id") or "")
+    seen_new_plan_id         = str(order_notes.get("new_plan_id") or "")
+
+    # Generic message + structured log: never tell the attacker which field
+    # failed (they'd iterate). Operators see the breakdown in logs.
+    mismatch = False
+    if order_status != "paid":
+        logger.warning(
+            "Upgrade verify rejected: order %s not paid (status=%r) for sub %s",
+            razorpay_order_id, order_status, subscription.id,
+        )
+        mismatch = True
+    if seen_subscription_id != expected_subscription_id:
+        logger.warning(
+            "Upgrade verify rejected: order %s belongs to sub %s, request claims sub %s",
+            razorpay_order_id, seen_subscription_id, expected_subscription_id,
+        )
+        mismatch = True
+    if seen_new_plan_id != expected_target_plan_id:
+        logger.warning(
+            "Upgrade verify rejected: order %s was for plan %s, request claims plan %s "
+            "(possible bait-and-switch attack by user %s)",
+            razorpay_order_id, seen_new_plan_id, expected_target_plan_id,
+            subscription.user_id,
+        )
+        mismatch = True
+    if mismatch:
+        raise UpgradeError("This payment isn't valid for the requested upgrade.")
+
     old_rp_id = subscription.razorpay_subscription_id
 
     # ── Cancel old Razorpay subscription immediately ────────────────────
