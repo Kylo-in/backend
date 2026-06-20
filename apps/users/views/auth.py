@@ -60,9 +60,10 @@ class RegisterView(generics.CreateAPIView):
         serializer.is_valid(raise_exception=True)
         user = serializer.save()
 
-        # Start 7-day trial immediately on registration
-        from apps.billing.services.gates_service import get_subscription as _start_trial
-        _start_trial(user)
+        # Provision the user's subscription immediately on registration. New
+        # signups land on the standing FREE plan (the 7-day trial is retired).
+        from apps.billing.services.gates_service import get_subscription as _provision_subscription
+        _provision_subscription(user)
 
         token = generate_token_string()
         EmailVerificationToken.objects.create(user=user, token=token)

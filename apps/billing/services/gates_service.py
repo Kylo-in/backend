@@ -43,31 +43,90 @@ def get_subscription(user):
     try:
         sub = user.subscription
     except Subscription.DoesNotExist:
-        trial_plan = Plan.objects.filter(is_trial=True, is_active=True).first()
-        if not trial_plan:
-            raise RuntimeError("No active trial plan found. Run: python manage.py seed_plans")
-        trial_days    = getattr(settings, "TRIAL_DAYS", 7)
-        # Trial = 7-day preview of Free (Nano AI, 50 messages). Override via
-        # settings.TRIAL_MESSAGE_BALANCE if you want a temporarily larger
-        # promotional budget for a launch event etc.
-        trial_balance = getattr(settings, "TRIAL_MESSAGE_BALANCE", 50)
+        # New signups land on the standing FREE plan (active, no time limit) —
+        # the 7-day trial has been retired. Free enforces its own plan limits
+        # via get_effective_plan like any active plan.
+        free_plan = (
+            Plan.objects.filter(is_free=True, is_active=True).first()
+            # Fallback to the legacy trial plan only if Free isn't seeded yet,
+            # so a half-migrated environment never 500s on signup.
+            or Plan.objects.filter(is_trial=True, is_active=True).first()
+        )
+        if not free_plan:
+            raise RuntimeError("No active free plan found. Run: python manage.py seed_plans")
         try:
             with transaction.atomic():
                 sub = Subscription.objects.create(
                     user=user,
-                    plan=trial_plan,
-                    status=Subscription.STATUS_TRIAL,
-                    trial_end=timezone.now() + timedelta(days=trial_days),
-                    trial_messages_total=trial_balance,
+                    plan=free_plan,
+                    status=Subscription.STATUS_ACTIVE,
+                    current_period_start=timezone.now(),
                 )
         except IntegrityError:
             # Lost the race — another concurrent request inserted first.
             sub = Subscription.objects.get(user=user)
         return sub
 
-    # Auto-expire trial on every access
+    # No-op for active/free; still expires any legacy trial rows that linger.
     sub.check_trial_expiry()
     return sub
+
+
+def _add_months(d, n=1):
+    """Add `n` calendar months to a date, clamping the day to the target
+    month's length (e.g. Jan 31 + 1mo → Feb 28/29)."""
+    import calendar
+    from datetime import date as _date
+    m = d.month - 1 + n
+    y = d.year + m // 12
+    m = m % 12 + 1
+    day = min(d.day, calendar.monthrange(y, m)[1])
+    return _date(y, m, day)
+
+
+def ensure_usage_period(user, sub):
+    """Lazily roll the monthly conversation-usage window for EVERY plan.
+
+    The window is anchored to the subscription's join/activation date
+    (current_period_start), so it resets on that day-of-month each month. When
+    the anniversary passes we zero the counter and advance the anchor. No cron
+    needed — the rollover lands on the next access after the reset date (the
+    dashboard polls subscription status, so it's effectively automatic).
+
+    Returns the up-to-date UsageTracker.
+    """
+    from apps.billing.models import UsageTracker
+    from django.utils import timezone as tz
+
+    today = tz.now().date()
+    ut = UsageTracker.objects.filter(user=user).first()
+    if ut is None:
+        anchor = (
+            sub.current_period_start.date() if sub.current_period_start
+            else (sub.created_at.date() if getattr(sub, "created_at", None) else today)
+        )
+        if anchor > today:
+            anchor = today
+        ut, _ = UsageTracker.objects.get_or_create(
+            user=user, defaults={"period_start": anchor, "messages_used": 0}
+        )
+
+    rolled = False
+    end = _add_months(ut.period_start, 1)
+    while today >= end:
+        ut.period_start = end
+        end = _add_months(ut.period_start, 1)
+        rolled = True
+    if rolled:
+        ut.messages_used = 0
+        ut.save(update_fields=["period_start", "messages_used", "updated_at"])
+    return ut
+
+
+def usage_reset_date(user, sub):
+    """The next date the conversation counter resets (anchor + 1 month)."""
+    ut = ensure_usage_period(user, sub)
+    return _add_months(ut.period_start, 1)
 
 
 def lock_subscription(user):
@@ -253,7 +312,9 @@ def check_message_limit(user):
     if plan.max_conversations_per_month == -1:
         return  # unlimited
 
-    usage = getattr(user, "usage", None)
+    # Roll the monthly window first so a new period's quota is available the
+    # moment the reset date passes.
+    usage = ensure_usage_period(user, sub)
     if usage and usage.messages_used >= plan.max_conversations_per_month:
         raise PermissionDenied(
             f"You've used all {plan.max_conversations_per_month:,} conversations for this month. "
@@ -288,23 +349,10 @@ def increment_conversation_count(user, is_new_conversation: bool):
         sub.save(update_fields=["trial_messages_used", "updated_at"])
         return
 
-    # Paid: ensure UsageTracker exists. `period_start` is NOT NULL, so we
-    # can't use `update_or_create(defaults={})` — that would attempt an
-    # insert with NULL. Use get_or_create with a sensible default (the
-    # current billing period start, or today as fallback for accounts that
-    # haven't seen a webhook yet).
-    period_start_default = (
-        sub.current_period_start.date()
-        if sub.current_period_start
-        else tz.now().date()
-    )
-    UsageTracker.objects.get_or_create(
-        user=user,
-        defaults={
-            "period_start":  period_start_default,
-            "messages_used": 0,
-        },
-    )
+    # Roll the monthly window (creates the tracker anchored to the join date if
+    # absent, and resets the counter if the reset date has passed) BEFORE we
+    # increment, so the bump always lands in the current period.
+    ensure_usage_period(user, sub)
     UsageTracker.objects.filter(user=user).update(
         messages_used=db_models.F("messages_used") + 1
     )
@@ -917,7 +965,8 @@ def effective_quality_tiers(user):
 # gate here.
 # ─────────────────────────────────────────────────────────────────────────────
 
-_PLAN_FEATURES = ("white_label", "team_management", "api_access", "priority_support")
+_PLAN_FEATURES = ("white_label", "team_management", "api_access", "priority_support",
+                  "analytics", "conversations")
 
 
 def plan_features(user) -> dict:
@@ -1003,6 +1052,8 @@ def get_subscription_status(user):
             "team_management":  plan.team_management,
             "api_access":       plan.api_access,
             "priority_support": plan.priority_support,
+            "analytics":        plan.analytics,
+            "conversations":    plan.conversations,
         }
 
         # On a trial, the conversation allowance is the fixed trial-message
@@ -1026,8 +1077,12 @@ def get_subscription_status(user):
         if sub.is_on_trial:
             conversations_used = sub.trial_messages_used
         else:
-            usage = getattr(user, "usage", None)
+            # Roll the monthly window so the count + reset date are current.
+            usage = ensure_usage_period(user, sub)
             conversations_used = usage.messages_used if usage else 0
+            # Next reset date (anchor + 1 month) — surfaced for the sidebar
+            # "Resets on …" line and the 7-days-before warning.
+            data["usage_reset_date"] = _add_months(usage.period_start, 1).isoformat()
 
         data["usage"] = {
             "chatbots_used":      chatbots_used,

@@ -322,10 +322,12 @@ class HealthCheckView(APIView):
             workers_ok = len(workers) > 0
             if not workers_ok:
                 healthy = False
+            # Only expose the COUNT on this unauthenticated endpoint. Worker
+            # hostnames are internal infra detail (host/queue naming) and have
+            # no business leaking to anonymous callers.
             checks["workers"] = {
                 "ok": workers_ok,
                 "count": len(workers),
-                "names": workers,
             }
         except Exception as exc:  # noqa: BLE001
             healthy = False

@@ -131,17 +131,39 @@ def render_system_prompt(chatbot) -> str:
     raw = getattr(chatbot, "system_prompt", None)
     bot_name = _resolve_bot_name(chatbot)
     if not raw:
-        return f"You are {bot_name}, a helpful AI assistant."
+        base = f"You are {bot_name}, a helpful AI assistant."
+    else:
+        business_context = (getattr(chatbot, "business_context", "") or "the business")
+        fields = _SafeFormatDict(bot_name=bot_name, business_context=business_context)
+        try:
+            base = raw.format_map(fields)
+        except (ValueError, IndexError):
+            # Stray/unbalanced braces in the prompt — fall back to targeted replace
+            # so the name is still injected.
+            base = (raw.replace("{bot_name}", bot_name)
+                       .replace("{business_context}", business_context))
 
-    business_context = (getattr(chatbot, "business_context", "") or "the business")
-    fields = _SafeFormatDict(bot_name=bot_name, business_context=business_context)
-    try:
-        return raw.format_map(fields)
-    except (ValueError, IndexError):
-        # Stray/unbalanced braces in the prompt — fall back to targeted replace
-        # so the name is still injected.
-        return (raw.replace("{bot_name}", bot_name)
-                   .replace("{business_context}", business_context))
+    directive = _reply_length_directive(chatbot)
+    return f"{base}\n\n{directive}" if directive else base
+
+
+def _reply_length_directive(chatbot) -> str:
+    """Map the bot's `reply_length` control to a concrete length instruction.
+
+    'balanced' returns "" (the base prompt's own guidance applies); the other
+    two append an explicit directive so the Behaviour-tab control actually
+    changes how long replies are."""
+    rl = (getattr(chatbot, "reply_length", "balanced") or "balanced")
+    return {
+        "concise": (
+            "Reply length: keep answers short and to the point — 1-3 sentences "
+            "or a few bullets. Lead with the answer; skip preamble."
+        ),
+        "detailed": (
+            "Reply length: give thorough, well-structured answers with the "
+            "relevant context, examples, and step-by-step detail when it helps."
+        ),
+    }.get(rl, "")
 
 
 def improve_system_instructions(chatbot, draft: str = "") -> str:

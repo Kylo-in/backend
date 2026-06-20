@@ -22,6 +22,27 @@ import logging
 logger = logging.getLogger(__name__)
 
 
+def _owner(request):
+    """Account owner for the requester — the tenant KB sources are scoped to."""
+    from apps.users.services.team import account_owner
+    return account_owner(request.user)
+
+
+def _forbidden_if_cannot(request, action):
+    """
+    Return a 403 Response if a team member lacks `action` (create|edit|delete)
+    permission on the account, else None. Owners always pass. Reads aren't
+    gated — every member of the workspace may view the shared KB.
+    """
+    from apps.users.services.team import can
+    if not can(request.user, action):
+        return Response(
+            {"detail": f"You don't have permission to {action} knowledge sources."},
+            status=status.HTTP_403_FORBIDDEN,
+        )
+    return None
+
+
 # ----------------------------------------------------------
 # Knowledge Source Views
 # ----------------------------------------------------------
@@ -32,7 +53,7 @@ class KnowledgeSourceListView(generics.ListAPIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def get_queryset(self):
-        qs = KnowledgeSource.objects.filter(user=self.request.user).select_related(
+        qs = KnowledgeSource.objects.filter(user=_owner(self.request)).select_related(
             "website_crawl"
         )
 
@@ -64,13 +85,25 @@ class KnowledgeSourceDetailView(generics.RetrieveUpdateDestroyAPIView):
     http_method_names  = ["get", "patch", "delete"]   # disallow full PUT
 
     def get_queryset(self):
-        return KnowledgeSource.objects.filter(user=self.request.user).select_related(
+        return KnowledgeSource.objects.filter(user=_owner(self.request)).select_related(
             "website_crawl"
         )
+
+    def perform_update(self, serializer):
+        """Pause/resume/rename — gated on the member's edit permission."""
+        from apps.users.services.team import can
+        from rest_framework.exceptions import PermissionDenied as DRFPermissionDenied
+        if not can(self.request.user, "edit"):
+            raise DRFPermissionDenied("You don't have permission to edit knowledge sources.")
+        serializer.save()
 
     @transaction.atomic
     def perform_destroy(self, instance):
         """Safely delete a knowledge source and all associated data."""
+        from apps.users.services.team import can
+        from rest_framework.exceptions import PermissionDenied as DRFPermissionDenied
+        if not can(self.request.user, "delete"):
+            raise DRFPermissionDenied("You don't have permission to delete knowledge sources.")
         logger.info(f"Deleting KnowledgeSource {instance.id} for {self.request.user.email}")
 
         deleted_count, _ = Embedding.objects.filter(knowledge_source=instance).delete()
@@ -124,20 +157,28 @@ class DocumentUploadView(generics.CreateAPIView):
             get_subscription_status,
         )
         from django.core.exceptions import PermissionDenied as DjangoPermissionDenied
+
+        # Member write-permission + tenant resolution. Gates run against the
+        # ACCOUNT OWNER's plan (not the member's), and the source is created
+        # under the owner.
+        denied = _forbidden_if_cannot(request, "create")
+        if denied:
+            return denied
+        owner = _owner(request)
         try:
-            check_documents_limit(request.user, documents_to_add=1)
+            check_documents_limit(owner, documents_to_add=1)
             # Character cap is the real KB constraint. chars_to_add=1 rejects
             # when there's no headroom for even one character (used >= cap) —
             # so we fail fast with a clear 402 here instead of accepting the
             # file, queueing a job, and letting the pipeline reject it as a
             # confusing failed ingest. Matches the frontend's used>=max gate.
-            check_kb_characters_limit(request.user, chars_to_add=1)
+            check_kb_characters_limit(owner, chars_to_add=1)
         except DjangoPermissionDenied as exc:
             # Return a structured payload so the frontend can render an
             # inline "delete a source to free room OR upgrade" CTA
             # instead of a generic toast.
             return Response(
-                self._limit_payload(request.user, str(exc)),
+                self._limit_payload(owner, str(exc)),
                 status=status.HTTP_402_PAYMENT_REQUIRED,
             )
 
@@ -200,13 +241,18 @@ class TextSourceCreateView(generics.CreateAPIView):
             check_kb_characters_limit,
         )
         from django.core.exceptions import PermissionDenied as DjangoPermissionDenied
+
+        denied = _forbidden_if_cannot(request, "create")
+        if denied:
+            return denied
+        owner = _owner(request)
         try:
-            check_documents_limit(request.user, documents_to_add=1)
+            check_documents_limit(owner, documents_to_add=1)
             # Fail fast when the KB has no headroom left (see DocumentUploadView).
-            check_kb_characters_limit(request.user, chars_to_add=1)
+            check_kb_characters_limit(owner, chars_to_add=1)
         except DjangoPermissionDenied as exc:
             return Response(
-                DocumentUploadView._limit_payload(request.user, str(exc)),
+                DocumentUploadView._limit_payload(owner, str(exc)),
                 status=status.HTTP_402_PAYMENT_REQUIRED,
             )
 
@@ -238,8 +284,11 @@ class TextSourceUpdateView(APIView):
     def patch(self, request, pk):
         from apps.core.models import Job
 
+        denied = _forbidden_if_cannot(request, "edit")
+        if denied:
+            return denied
         knowledge_source = get_object_or_404(
-            KnowledgeSource, id=pk, user=request.user,
+            KnowledgeSource, id=pk, user=_owner(request),
         )
         if knowledge_source.source_type != KnowledgeSource.SOURCE_TYPE_TEXT:
             return Response(
@@ -302,6 +351,11 @@ class WebsiteCrawlCreateView(generics.CreateAPIView):
         from rest_framework.exceptions import PermissionDenied as DRFPermissionDenied
         from django.core.exceptions import PermissionDenied as DjangoPermissionDenied
 
+        denied = _forbidden_if_cannot(request, "create")
+        if denied:
+            return denied
+        owner = _owner(request)
+
         # Validate first so we have a resolved chatbot to gate against.
         # `check_pages_limit(chatbot=…)` is bot-scoped, which matches what
         # the user sees in the Knowledge tab — gating account-wide had
@@ -314,11 +368,11 @@ class WebsiteCrawlCreateView(generics.CreateAPIView):
         try:
             # +1 here is a coarse pre-check; the crawler enforces the real
             # per-job page cap mid-flight via WebsiteCrawl.max_pages.
-            check_pages_limit(request.user, pages_to_add=1, chatbot=chatbot)
+            check_pages_limit(owner, pages_to_add=1, chatbot=chatbot)
             # Fail fast if the KB has no headroom left — otherwise the crawl
             # would run, scrape, and the pipeline's keep-what-fits trim would
             # index zero pages and raise. chars_to_add=1 trips at used >= cap.
-            check_kb_characters_limit(request.user, chars_to_add=1)
+            check_kb_characters_limit(owner, chars_to_add=1)
         except DjangoPermissionDenied as exc:
             raise DRFPermissionDenied(str(exc))
 
@@ -356,8 +410,12 @@ class KnowledgeSourceRecrawlView(APIView):
         from apps.core.models import Job
         from apps.core.tasks import trigger_queue_processing
 
+        denied = _forbidden_if_cannot(request, "edit")
+        if denied:
+            return denied
+        owner = _owner(request)
         knowledge_source = get_object_or_404(
-            KnowledgeSource, id=pk, user=request.user,
+            KnowledgeSource, id=pk, user=owner,
         )
 
         if knowledge_source.source_type != KnowledgeSource.SOURCE_TYPE_WEBSITE:
@@ -469,7 +527,7 @@ class KnowledgeSourceRecrawlView(APIView):
         ])
 
         job = Job.objects.create(
-            user=request.user,
+            user=owner,
             job_type=Job.JOB_TYPE_BUILD,
             knowledge_source=knowledge_source,
             status=Job.STATUS_QUEUED,
@@ -515,7 +573,7 @@ class CrawledPageListView(generics.ListAPIView):
         source_id = self.kwargs.get("source_id")
 
         knowledge_source = get_object_or_404(
-            KnowledgeSource, id=source_id, user=self.request.user
+            KnowledgeSource, id=source_id, user=_owner(self.request)
         )
 
         if knowledge_source.source_type != KnowledgeSource.SOURCE_TYPE_WEBSITE:

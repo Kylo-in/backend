@@ -68,12 +68,37 @@ PLANS = [
         "billing_period":              "monthly",
     },
 
+    # ── Free — the standing free tier new signups land on (no trial) ────
+    {
+        "name":              "free",
+        "display_name":      "Free",
+        "version":           1,
+        "price_inr":         "0.00",
+        "sort_order":        0,
+        "is_trial":          False,
+        "is_free":           True,
+        "requires_sales_call": False,
+        "max_chatbots":                1,
+        "max_conversations_per_month": 50,
+        "max_kb_characters":           100_000,   # ~50 pages
+        "max_pages_scraped":           -1,
+        "max_documents":               1,
+        "razorpay_plan_id":            "",
+        "model_tier":                  "trial",   # GPT-5 Nano only
+        "allowed_quality_tiers":       ["nano"],
+        "max_seats":                   1,
+        # analytics + conversations intentionally omitted → default False (gated)
+        "billing_period":              "monthly",
+    },
+
     # ── Launch — solo SMB, Standard AI ──────────────────────────────────
     {
         "name":              "launch_v1",
         "display_name":      "Launch",
         "version":           1,
         "price_inr":         "1499.00",
+        "analytics":                   True,
+        "conversations":               True,
         "sort_order":        1,
         "is_trial":          False,
         "requires_sales_call": False,
@@ -96,6 +121,8 @@ PLANS = [
         "version":           1,
         # 1499 × 12 = 17,988 → 20% off = 14,390 → round to 14,388 (₹1,199/mo effective)
         "price_inr":         "14388.00",
+        "analytics":                   True,
+        "conversations":               True,
         "sort_order":        1,
         "is_trial":          False,
         "requires_sales_call": False,
@@ -119,6 +146,8 @@ PLANS = [
         "display_name":      "Growth",
         "version":           1,
         "price_inr":         "4999.00",
+        "analytics":                   True,
+        "conversations":               True,
         "sort_order":        2,
         "is_trial":          False,
         "requires_sales_call": False,
@@ -142,6 +171,8 @@ PLANS = [
         "version":           1,
         # 4999 × 12 = 59,988 → 20% off = 47,988 (₹3,999/mo effective)
         "price_inr":         "47988.00",
+        "analytics":                   True,
+        "conversations":               True,
         "sort_order":        2,
         "is_trial":          False,
         "requires_sales_call": False,
@@ -166,6 +197,8 @@ PLANS = [
         "display_name":      "Scale",
         "version":           1,
         "price_inr":         "14999.00",
+        "analytics":                   True,
+        "conversations":               True,
         "sort_order":        3,
         "is_trial":          False,
         "requires_sales_call": False,
@@ -192,6 +225,8 @@ PLANS = [
         "version":           1,
         # 14999 × 12 = 1,79,988 → 20% off = 1,43,988 (₹11,999/mo effective)
         "price_inr":         "143988.00",
+        "analytics":                   True,
+        "conversations":               True,
         "sort_order":        3,
         "is_trial":          False,
         "requires_sales_call": False,
@@ -222,6 +257,8 @@ PLANS = [
         "sort_order":        4,
         "is_trial":          False,
         "requires_sales_call": True,
+        "analytics":                   True,
+        "conversations":               True,
         "max_chatbots":                -1,
         "max_conversations_per_month": -1,
         "max_kb_characters":           -1,
@@ -347,6 +384,17 @@ class Command(BaseCommand):
                 if existing.billing_period != plan_data["billing_period"]:
                     existing.billing_period = plan_data["billing_period"]
                     updated_fields.append("billing_period")
+                # Entitlement flags are business-controlled (unlike per-subscriber
+                # frozen limits), so keep them in lockstep with the seed on every
+                # run. Omitted flags default to False (e.g. Free has no analytics).
+                # This prevents the drift where a column added later (default
+                # False) left paying customers gated out of a feature.
+                for flag in ("white_label", "team_management", "api_access",
+                             "priority_support", "analytics", "conversations"):
+                    desired = bool(plan_data.get(flag, False))
+                    if getattr(existing, flag) != desired:
+                        setattr(existing, flag, desired)
+                        updated_fields.append(flag)
                 if updated_fields:
                     existing.save(update_fields=updated_fields)
                     self.stdout.write(self.style.SUCCESS(

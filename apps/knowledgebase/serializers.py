@@ -13,6 +13,21 @@ from apps.core.tasks import trigger_queue_processing
 # Hard cap on uploaded file size (per file). 25 MB is more than enough
 # for a typical KB document; anything bigger should be split client-side.
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
+
+
+def _account_owner(context):
+    """Resolve the ACCOUNT OWNER for the requesting user.
+
+    Knowledge sources belong to the account owner (exactly like chatbots), so
+    a team member's uploads land on the owner's account and the whole team —
+    plus the billing gates and RAG retrieval — operate on one shared knowledge
+    base. Without this, a member's sources were keyed to the member and stayed
+    invisible to the owner and the rest of the team.
+    """
+    from apps.users.services.team import account_owner
+    request = context.get("request")
+    user = getattr(request, "user", None)
+    return account_owner(user) if user is not None else None
 ALLOWED_EXTENSIONS = {"pdf", "docx", "txt"}
 
 # Pasted-text bounds. Min keeps junk/empty out of the index; max bounds
@@ -174,14 +189,30 @@ class WebsiteCrawlCreateSerializer(serializers.Serializer):
     chatbot = serializers.UUIDField(required=True)
 
     def validate_base_url(self, value):
-        """Ensure URL starts with http/https and is normalized."""
+        """Ensure URL is http/https, normalized, and points at a PUBLIC host.
+
+        The crawl result is stored in the KB and surfaced through the public
+        chat widget, so an unguarded URL is a read-SSRF/exfiltration vector
+        (cloud metadata, localhost, RFC-1918). Block non-public targets at the
+        door; the fetch transport re-checks every redirect/discovered URL too.
+        """
+        from apps.core.ssrf import assert_public_url, SSRFError
+
         if not value.startswith(("http://", "https://")):
             value = f"https://{value}"
-        return value.rstrip("/")
+        value = value.rstrip("/")
+        try:
+            assert_public_url(value)
+        except SSRFError:
+            raise serializers.ValidationError(
+                "That address can't be crawled. Use a public website URL — "
+                "internal, localhost, and private-network addresses aren't allowed."
+            )
+        return value
 
     def validate_chatbot(self, value):
         from apps.chatbots.models import Chatbot
-        user = self.context["request"].user
+        user = _account_owner(self.context)
         try:
             return Chatbot.objects.get(id=value, user=user, is_deleted=False)
         except Chatbot.DoesNotExist:
@@ -189,11 +220,17 @@ class WebsiteCrawlCreateSerializer(serializers.Serializer):
 
     def create(self, validated_data):
         """Create knowledge source, crawl, and job records."""
-        user = self.context["request"].user
+        user = _account_owner(self.context)
+        from django.conf import settings
+        cap = getattr(settings, "MAX_CRAWL_PAGES", 500)
         base_url = validated_data["base_url"]
         max_pages = validated_data.get("max_pages")
         if not max_pages or int(max_pages) <= 0:
-            max_pages = None  # Unlimited crawl
+            # Blank → use the cap as the default, NOT an unbounded crawl.
+            max_pages = cap
+        else:
+            # Never let a client request more than the configured ceiling.
+            max_pages = min(int(max_pages), cap)
         max_depth = validated_data.get("max_depth", 3)
         # Don't slugify the URL — that mangles "https://kylo.in" into
         # "httpskyloin". Use the hostname (path included for sub-paths) so
@@ -260,7 +297,7 @@ class DocumentUploadSerializer(serializers.Serializer):
 
     def validate_chatbot(self, value):
         from apps.chatbots.models import Chatbot
-        user = self.context["request"].user
+        user = _account_owner(self.context)
         try:
             return Chatbot.objects.get(id=value, user=user, is_deleted=False)
         except Chatbot.DoesNotExist:
@@ -285,7 +322,7 @@ class DocumentUploadSerializer(serializers.Serializer):
     def create(self, validated_data):
         from django.utils import timezone
 
-        user    = self.context["request"].user
+        user    = _account_owner(self.context)
         file    = validated_data["file"]
         title   = (validated_data.get("title") or "").strip()
         chatbot = validated_data["chatbot"]
@@ -380,14 +417,14 @@ class TextSourceCreateSerializer(serializers.Serializer):
 
     def validate_chatbot(self, value):
         from apps.chatbots.models import Chatbot
-        user = self.context["request"].user
+        user = _account_owner(self.context)
         try:
             return Chatbot.objects.get(id=value, user=user, is_deleted=False)
         except Chatbot.DoesNotExist:
             raise serializers.ValidationError("Chatbot not found or not owned by this user.")
 
     def create(self, validated_data):
-        user    = self.context["request"].user
+        user    = _account_owner(self.context)
         content = validated_data["content"]   # already normalized + validated
         chatbot = validated_data["chatbot"]
         title   = (validated_data.get("title") or "").strip()
@@ -444,7 +481,7 @@ class TextSourceUpdateSerializer(serializers.Serializer):
 
     def update(self, instance, validated_data):
         # instance is the KnowledgeSource
-        user    = self.context["request"].user
+        user    = _account_owner(self.context)
         snippet = instance.text_snippet
         changed_fields = []
         reindex = False

@@ -13,6 +13,7 @@ from apps.core.models import Job
 from django.conf import settings
 from channels.layers import get_channel_layer
 from asgiref.sync import async_to_sync
+from apps.core.ssrf import safe_async_client
 
 logger = logging.getLogger(__name__)
 
@@ -476,8 +477,8 @@ class CrawlerService:
         logger.info(f"[Crawler] Starting SPA-AWARE crawl for {self.base_url}")
         
         limits = httpx.Limits(max_keepalive_connections=20, max_connections=30, keepalive_expiry=30.0)
-        
-        async with httpx.AsyncClient(timeout=self.request_timeout, follow_redirects=True, limits=limits) as client:
+
+        async with safe_async_client(timeout=self.request_timeout, follow_redirects=True, limits=limits) as client:
             
             # PHASE 1: Initial crawl
             while to_crawl and (not self.max_pages or len(self.visited_urls) < self.max_pages):

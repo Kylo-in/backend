@@ -25,6 +25,7 @@ from apps.knowledgebase.models import (
     WebsiteCrawl,
 )
 from apps.knowledgebase.services.embedding_service import EmbeddingService
+from apps.core.ssrf import safe_async_client, assert_public_url_async, SSRFError
 
 logger = logging.getLogger(__name__)
 
@@ -133,7 +134,7 @@ class HybridScraper:
         self._browser = None
 
     async def __aenter__(self):
-        self._client = httpx.AsyncClient(
+        self._client = safe_async_client(
             timeout=SCRAPE_TIMEOUT,
             follow_redirects=True,
             headers={"User-Agent": USER_AGENT},
@@ -155,6 +156,14 @@ class HybridScraper:
 
     # --------------------------------------------------------------
     async def scrape(self, url: str) -> PageResult:
+        # SSRF guard before either the httpx or the Playwright path runs.
+        # (the httpx client also re-checks every redirect hop at the transport.)
+        try:
+            await assert_public_url_async(url)
+        except SSRFError as exc:
+            logger.warning("Blocked SSRF scrape target %s: %s", url, exc)
+            return PageResult(url, "", "", 0, False, f"Blocked URL: {exc}")
+
         try:
             text, html = await self._fetch_static(url)
         except Exception as exc:
@@ -218,6 +227,8 @@ class HybridScraper:
             page = await ctx.new_page()
             try:
                 await page.goto(url, wait_until="networkidle", timeout=SCRAPE_TIMEOUT * 1000)
+                # Block redirect-to-internal that Playwright followed on its own.
+                await assert_public_url_async(page.url)
                 await page.wait_for_timeout(1500)
                 html = await page.content()
                 return html

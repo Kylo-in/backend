@@ -18,16 +18,20 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 # ── Local — same app ──────────────────────────────────────────────────────────
+from apps.billing.feature_gate import RequiresFeatureMixin
 from apps.chatbots.models import Chatbot, Conversation, Message
-from apps.chatbots.serializers import ConversationSerializer, MessageSerializer
+from apps.chatbots.serializers import (
+    ConversationSerializer, ConversationListSerializer, MessageSerializer,
+)
 from apps.users.services.team import account_owner
 
 logger = logging.getLogger(__name__)
 
 
-class ConversationListView(generics.ListAPIView):
+class ConversationListView(RequiresFeatureMixin, generics.ListAPIView):
+    required_feature = "conversations"
     """List all conversations for a chatbot."""
-    serializer_class   = ConversationSerializer
+    serializer_class   = ConversationListSerializer
     permission_classes = [permissions.IsAuthenticated]
 
     def get_queryset(self):
@@ -36,23 +40,22 @@ class ConversationListView(generics.ListAPIView):
         )
         # Exclude dashboard "Test your bot" chats — they're not real visitor
         # conversations and must not appear in the inbox.
-        # Annotate visitor-rating tallies so the inbox can show per-chat
-        # 👍/👎 badges and filter counts without an extra query per row.
+        #
+        # The list serializer no longer embeds the full message array (the inbox
+        # loads each transcript on demand), so we DON'T prefetch messages here —
+        # that was the multi-thousand-message payload. Rating tallies and the
+        # last-message preview are pulled from annotations: cheap, no per-row N+1.
+        last_msg = (
+            Message.objects.filter(conversation=OuterRef("pk"))
+            .order_by("-created_at")
+            .values("content")[:1]
+        )
         qs = (
             chatbot.conversations
             .exclude(source=Conversation.SOURCE_DASHBOARD)
             # Avoid per-row chatbot/avatar lookups when the serializer renders
             # the bot avatar.
             .select_related("chatbot__avatar")
-            # Embedded MessageSerializer reads each message's routing_decision
-            # (OneToOne) for the model/tier label — prefetch it so the nested
-            # serialization doesn't fan out into an N+1.
-            .prefetch_related(
-                Prefetch(
-                    "messages",
-                    queryset=Message.objects.select_related("routing_decision").order_by("created_at"),
-                )
-            )
             .annotate(
                 positive_count=Count(
                     "messages",
@@ -64,6 +67,7 @@ class ConversationListView(generics.ListAPIView):
                     filter=Q(messages__rating=Message.RATING_DOWN),
                     distinct=True,
                 ),
+                last_preview=Subquery(last_msg),
             )
             .order_by("-updated_at")
         )
@@ -80,7 +84,8 @@ class ConversationListView(generics.ListAPIView):
         return qs
 
 
-class ConversationDetailView(generics.RetrieveDestroyAPIView):
+class ConversationDetailView(RequiresFeatureMixin, generics.RetrieveDestroyAPIView):
+    required_feature = "conversations"
     """Retrieve or delete a conversation."""
     serializer_class   = ConversationSerializer
     permission_classes = [permissions.IsAuthenticated]
@@ -99,7 +104,8 @@ class ConversationDetailView(generics.RetrieveDestroyAPIView):
         instance.delete()
 
 
-class ConversationMessagesView(generics.ListAPIView):
+class ConversationMessagesView(RequiresFeatureMixin, generics.ListAPIView):
+    required_feature = "conversations"
     """List all messages in a conversation."""
     serializer_class   = MessageSerializer
     permission_classes = [permissions.IsAuthenticated]
@@ -121,6 +127,9 @@ class ConversationMessagesView(generics.ListAPIView):
 
 
 class ConversationCountView(APIView):
+    # NOT feature-gated: this only returns integer counts (no conversation
+    # content) and is polled for the sidebar badge. Gating it would spam the
+    # global upgrade modal on every poll. The data-exposing views are gated.
     """
     GET /api/v1/chatbots/conversations/count/
 
@@ -159,7 +168,8 @@ class ConversationCountView(APIView):
         })
 
 
-class ConversationAgentReplyView(APIView):
+class ConversationAgentReplyView(RequiresFeatureMixin, APIView):
+    required_feature = "conversations"
     """
     POST /api/v1/chatbots/conversations/<uuid:pk>/reply/
 
@@ -241,7 +251,8 @@ class ConversationAgentReplyView(APIView):
         }, status=201)
 
 
-class ConversationTakeOverView(APIView):
+class ConversationTakeOverView(RequiresFeatureMixin, APIView):
+    required_feature = "conversations"
     """
     POST /api/v1/chatbots/conversations/<uuid:pk>/take-over/
 
@@ -268,7 +279,8 @@ class ConversationTakeOverView(APIView):
         })
 
 
-class ConversationHandBackView(APIView):
+class ConversationHandBackView(RequiresFeatureMixin, APIView):
+    required_feature = "conversations"
     """
     POST /api/v1/chatbots/conversations/<uuid:pk>/hand-back/
 
@@ -289,7 +301,8 @@ class ConversationHandBackView(APIView):
         })
 
 
-class ConversationMarkViewedView(APIView):
+class ConversationMarkViewedView(RequiresFeatureMixin, APIView):
+    required_feature = "conversations"
     """
     POST /api/v1/chatbots/conversations/<uuid:pk>/mark-viewed/
 

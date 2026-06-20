@@ -12,6 +12,8 @@ from typing import Dict, Optional, List
 from urllib.parse import urlparse
 from django.utils import timezone
 
+from apps.core.ssrf import assert_public_url_async, safe_async_client, SSRFError
+
 logger = logging.getLogger(__name__)
 
 # Try to import playwright
@@ -40,6 +42,14 @@ class ScraperService:
         """
         Fetch and scrape content. Auto-detects if JavaScript rendering is needed.
         """
+        # SSRF guard — blocks private/loopback/metadata targets before EITHER
+        # the httpx or the Playwright path touches the network.
+        try:
+            await assert_public_url_async(url)
+        except SSRFError as e:
+            logger.warning("Blocked SSRF scrape target %s: %s", url, e)
+            return self._error_result(url, f"Blocked URL: {e}")
+
         # Try simple httpx first for speed
         if not force_playwright and self.use_playwright:
             simple_result = await self._scrape_with_httpx(url)
@@ -62,7 +72,7 @@ class ScraperService:
     async def _scrape_with_httpx(self, url: str) -> Dict[str, any]:
         """Fast scraping for static HTML pages."""
         try:
-            async with httpx.AsyncClient(timeout=self.timeout, follow_redirects=True) as client:
+            async with safe_async_client(timeout=self.timeout, follow_redirects=True) as client:
                 response = await client.get(
                     url,
                     headers={
@@ -101,7 +111,11 @@ class ScraperService:
                 
                 # Navigate and wait for page to fully load
                 await page.goto(url, wait_until='networkidle', timeout=self.timeout * 1000)
-                
+
+                # Re-check after navigation: a public URL can 302 into an
+                # internal host, which Playwright follows on its own.
+                await assert_public_url_async(page.url)
+
                 # Give JS time to render
                 await page.wait_for_timeout(2000)
                 

@@ -1,6 +1,7 @@
 # apps/flows/serializers.py
 from rest_framework import serializers
 from .models import FlowDefinition, WebhookConfig, FlowSession, LeadCapture, WebhookLog
+from apps.core.secret_mask import mask_secrets, unmask_secrets
 
 
 class WebhookConfigSerializer(serializers.ModelSerializer):
@@ -12,6 +13,24 @@ class WebhookConfigSerializer(serializers.ModelSerializer):
             "is_active", "created_at", "updated_at",
         ]
         read_only_fields = ["id", "created_at", "updated_at"]
+
+    def to_representation(self, instance):
+        # Don't echo secret-looking header values (Authorization, X-Api-Key …)
+        # back to clients — team members included. The owner re-types a header
+        # to change it; otherwise the masked sentinel round-trips harmlessly.
+        data = super().to_representation(instance)
+        if isinstance(data.get("headers"), dict):
+            data["headers"] = mask_secrets(data["headers"])
+        return data
+
+    def update(self, instance, validated_data):
+        # Round-trip safe: a header sent back as the mask sentinel keeps its
+        # stored value instead of being overwritten with "••••".
+        if "headers" in validated_data:
+            validated_data["headers"] = unmask_secrets(
+                validated_data["headers"], instance.headers
+            )
+        return super().update(instance, validated_data)
 
 
 class FlowDefinitionSerializer(serializers.ModelSerializer):

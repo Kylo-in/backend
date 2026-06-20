@@ -727,15 +727,31 @@ class TeamView(APIView):
                         {"detail": "That user already owns a team and can't be added as a member."},
                         status=status.HTTP_409_CONFLICT,
                     )
-            membership = TeamMembership.objects.create(
-                owner=owner,
-                member=target,
-                role=role,
-                organization=owner_org,
-                can_create=perms["create"],
-                can_edit=perms["edit"],
-                can_delete=perms["delete"],
-            )
+            # Seat enforcement under a row lock: serialise concurrent invites
+            # for this owner so two simultaneous adds can't both pass the seat
+            # check and overshoot max_seats (TOCTOU). The has_free_seat check
+            # above is a fast pre-filter; this locked re-check is authoritative.
+            from django.db import transaction
+            from apps.billing.services.gates_service import lock_subscription
+            with transaction.atomic():
+                lock_subscription(owner)   # SELECT … FOR UPDATE, held to commit
+                if not has_free_seat(owner):
+                    su = seat_usage(owner)
+                    return Response(
+                        {"detail": f"All {su['limit']} seats on your plan are in use. "
+                                   "Upgrade to add more teammates.",
+                         "code": "upgrade_required"},
+                        status=status.HTTP_402_PAYMENT_REQUIRED,
+                    )
+                membership = TeamMembership.objects.create(
+                    owner=owner,
+                    member=target,
+                    role=role,
+                    organization=owner_org,
+                    can_create=perms["create"],
+                    can_edit=perms["edit"],
+                    can_delete=perms["delete"],
+                )
             return Response(TeamMemberSerializer(membership).data, status=status.HTTP_201_CREATED)
 
         # ── No account → pending invite with a tokenised link (Epic 2.2) ──
@@ -750,10 +766,24 @@ class TeamView(APIView):
                 status=status.HTTP_409_CONFLICT,
             )
 
-        invite = invite_svc.create_invite(
-            owner=owner, invited_by=request.user,
-            email=email, role=role, perms=perms, has_account=False,
-        )
+        # Same locked seat re-check as the immediate-add path — a pending
+        # invite holds a seat too, so concurrent invites must serialise here.
+        from django.db import transaction
+        from apps.billing.services.gates_service import lock_subscription
+        with transaction.atomic():
+            lock_subscription(owner)
+            if not has_free_seat(owner):
+                su = seat_usage(owner)
+                return Response(
+                    {"detail": f"All {su['limit']} seats on your plan are in use. "
+                               "Upgrade to add more teammates.",
+                     "code": "upgrade_required"},
+                    status=status.HTTP_402_PAYMENT_REQUIRED,
+                )
+            invite = invite_svc.create_invite(
+                owner=owner, invited_by=request.user,
+                email=email, role=role, perms=perms, has_account=False,
+            )
         from apps.users.services.team import pending_invite_rows
         # Return the freshly-created invite row so the UI can render it.
         row = next((r for r in pending_invite_rows(owner) if r["id"] == invite.id), None)

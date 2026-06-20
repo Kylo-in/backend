@@ -125,6 +125,17 @@ class Plan(models.Model):
         help_text="Marketing/SLA flag — priority support queue. No in-product "
                   "code path; surfaced as a pricing bullet only.",
     )
+    # Paid-only product surfaces. Free/entry plans can build & deploy bots but
+    # not view analytics or the conversation inbox until they upgrade. Enforced
+    # server-side via require_feature (402) so data never leaks to ungated plans.
+    analytics = models.BooleanField(
+        default=False,
+        help_text="Access the Analytics dashboard (volume, resolution, top questions).",
+    )
+    conversations = models.BooleanField(
+        default=False,
+        help_text="Access the Conversations inbox (read/handle visitor chats).",
+    )
 
     # Team seats: how many people may belong to the workspace, INCLUDING the
     # owner and any pending invites. -1 = unlimited (Enterprise). Drives the
@@ -135,6 +146,13 @@ class Plan(models.Model):
     )
 
     is_active = models.BooleanField(default=True)  # False = retired; existing subs unaffected
+    # The standing free tier (replaces the old 7-day trial). An is_free plan is
+    # active and enforces its own limits, but is NOT "paid" — has_paid_access
+    # stays False so upgrade CTAs keep showing. Exactly one plan should set this.
+    is_free = models.BooleanField(
+        default=False,
+        help_text="The standing free tier new signups land on. Active but not paid.",
+    )
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -259,8 +277,14 @@ class Subscription(models.Model):
 
     @property
     def has_paid_access(self):
-        """True if user has an active paid subscription (not trial)."""
-        return self.status in (self.STATUS_ACTIVE, self.STATUS_PAUSED)
+        """True if the user is on an active PAID plan (excludes the free tier).
+
+        The free tier is an active subscription too, but it isn't "paid" — we
+        keep this False for it so upgrade CTAs/labels treat Free like a
+        prospect, not a paying customer."""
+        if self.status not in (self.STATUS_ACTIVE, self.STATUS_PAUSED):
+            return False
+        return not bool(self.plan and self.plan.is_free)
 
     def get_effective_plan(self):
         """
@@ -284,7 +308,8 @@ class Subscription(models.Model):
         if self.status == self.STATUS_CANCELLED and self.cancel_at_period_end:
             if self.current_period_end and self.current_period_end > timezone.now():
                 return self.plan
-        if self.has_paid_access:
+        # Active/Paused (paid OR free) → enforce that plan's limits.
+        if self.status in (self.STATUS_ACTIVE, self.STATUS_PAUSED):
             return self.plan
         return None
 

@@ -75,10 +75,24 @@ class ChatbotListCreateView(generics.ListCreateAPIView):
         return ChatbotListSerializer
 
     def get_queryset(self):
+        from django.db.models import Count, Q
+        from django.utils import timezone
+        from datetime import timedelta
+
+        since = timezone.now() - timedelta(hours=24)
         return (
             Chatbot.objects.filter(user=account_owner(self.request.user), is_deleted=False)
             .select_related("avatar", "model")
             .prefetch_related("knowledge_sources")
+            # Real fleet stats for the dashboard (replaces fabricated placeholders).
+            .annotate(
+                total_chats=Count("conversations", distinct=True),
+                active_sessions=Count(
+                    "conversations",
+                    filter=Q(conversations__last_message_at__gte=since),
+                    distinct=True,
+                ),
+            )
         )
 
     def perform_create(self, serializer):

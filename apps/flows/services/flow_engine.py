@@ -398,6 +398,13 @@ class FlowEngine:
             )
             start = time.perf_counter()
             try:
+                from apps.core.ssrf import assert_public_url
+                # SSRF guard: webhook.url (and {{vars}} interpolated from
+                # visitor-collected data) is user-controlled, and the response
+                # is surfaced back into the conversation — block internal,
+                # loopback, and cloud-metadata targets. A blocked URL raises
+                # here and is recorded as a FAILED webhook by the except below.
+                assert_public_url(rendered_url)
                 resp = requests.request(
                     method=webhook.method,
                     url=rendered_url,

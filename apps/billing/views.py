@@ -136,6 +136,8 @@ class PlansListView(APIView):
                 "team_management":             p.team_management,
                 "api_access":                  p.api_access,
                 "priority_support":            p.priority_support,
+                "analytics":                   p.analytics,
+                "conversations":               p.conversations,
                 "max_seats":                   p.max_seats,
                 # Legacy — retained during the cutover so older client code
                 # doesn't break. Remove after the frontend rollout settles.
@@ -150,6 +152,9 @@ class PlansListView(APIView):
                 # (it's still returned because we include the user's own plan
                 # for "current plan" lookups, but it's not purchasable).
                 "is_trial":                    p.is_trial,
+                # The standing Free tier — the grid shows it as its own lead
+                # card and must exclude it from the purchasable plans.
+                "is_free":                     p.is_free,
             })(_quality_tier_data(p))
             for p in plans
         ])
@@ -328,6 +333,55 @@ class VerifyPaymentView(APIView):
             )
 
         if sub.status == Subscription.STATUS_PENDING:
+            # The plan being activated — captured BEFORE we promote pending→plan
+            # so the amount check and period length use the right tier.
+            target_plan = sub.pending_plan or sub.plan
+
+            # ── Confirm the money actually moved ────────────────────────────
+            # The HMAC signature proves the (payment, subscription) pair is
+            # genuine, but NOT that the payment captured or that the amount
+            # matches the plan. Re-fetch the payment and check. The
+            # `subscription.charged` webhook stays authoritative, so a transient
+            # fetch error falls back to optimistic activation rather than
+            # blocking a paying customer.
+            try:
+                payment = get_razorpay_client().payment.fetch(payment_id)
+            except Exception as exc:
+                logger.warning(
+                    "verify-payment: Razorpay payment fetch failed for %s "
+                    "(activating optimistically, webhook will reconcile): %s",
+                    payment_id, exc,
+                )
+                payment = None
+
+            if isinstance(payment, dict):
+                # 'failed' is the one state that must never activate a plan.
+                if payment.get("status") == "failed":
+                    logger.warning(
+                        "verify-payment rejected: payment %s status=failed for user %s",
+                        payment_id, request.user.email,
+                    )
+                    return Response(
+                        {"detail": "Payment verification failed."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                # Amount sanity check. price_inr is the per-period price and the
+                # Razorpay plan is configured to match it, so paid == price*100
+                # for both monthly and yearly. A mismatch is logged loudly for
+                # finance to reconcile rather than hard-failing — GST/paise edge
+                # cases must not lock a real customer out of what they paid for.
+                paid_amount = payment.get("amount")
+                if (target_plan and target_plan.price_inr is not None
+                        and isinstance(paid_amount, int)):
+                    expected_amount = int(round(float(target_plan.price_inr) * 100))
+                    if paid_amount != expected_amount:
+                        logger.warning(
+                            "verify-payment amount mismatch: paid=%s expected=%s "
+                            "plan=%s user=%s",
+                            paid_amount, expected_amount,
+                            getattr(target_plan, "id", None), request.user.email,
+                        )
+
             # Optimistic flip — webhook is still source of truth.
             sub.status = Subscription.STATUS_ACTIVE
 
@@ -347,16 +401,17 @@ class VerifyPaymentView(APIView):
             # webhook is delayed or misrouted (local dev with no tunnel, prod
             # outage on Razorpay's side), the user's `current_period_end`
             # stays None forever — usage meter breaks, period rollover never
-            # fires. Seeding now+30d gives the UI something sensible to
-            # display; the webhook handler unconditionally overwrites these
-            # with the real period boundaries when it arrives.
+            # fires. Seed by BILLING PERIOD (not a flat 30d) so an annual
+            # subscriber isn't locked out after a month when the webhook is
+            # late; the webhook overwrites these with the real boundaries.
             now = timezone.now()
             if sub.current_period_start is None:
                 sub.current_period_start = now
                 update_fields.append("current_period_start")
             if sub.current_period_end is None:
                 from datetime import timedelta
-                sub.current_period_end = now + timedelta(days=30)
+                period_days = 365 if getattr(target_plan, "billing_period", "") == Plan.BILLING_YEARLY else 30
+                sub.current_period_end = now + timedelta(days=period_days)
                 update_fields.append("current_period_end")
             sub.save(update_fields=update_fields)
 

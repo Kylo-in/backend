@@ -77,6 +77,11 @@ SOFT_DELETE_RETENTION_DAYS = int(env("SOFT_DELETE_RETENTION_DAYS", "30"))
 # How long a discovered-but-never-attached crawl (chatbot=NULL, idle) may
 # linger before the cleanup job wipes it. Abandoned-crawl TTL, in hours.
 ABANDONED_CRAWL_TTL_HOURS  = int(env("ABANDONED_CRAWL_TTL_HOURS", "48"))
+# Hard ceiling on pages per website crawl. Prevents an unbounded crawl from
+# running up scrape/embedding cost (and time) without limit — applied as both
+# the default (when the user leaves it blank) and the max (clamps any larger
+# value the client sends). Env-tunable for high-volume customers.
+MAX_CRAWL_PAGES            = int(env("MAX_CRAWL_PAGES", "500"))
 
 # ── Kylo entity (used on every GST invoice we issue) ──────────────
 # 15-char GSTIN of the Kylo Pvt Ltd entity (will be filled once registered).

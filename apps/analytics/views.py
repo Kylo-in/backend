@@ -18,6 +18,7 @@ from rest_framework.views import APIView
 from apps.analytics.models import DailyStats
 from apps.analytics.serializers import DailyStatsSerializer
 from apps.analytics.scoping import scope_queryset
+from apps.billing.feature_gate import RequiresFeatureMixin
 from apps.chatbots.models import Conversation, Message
 from apps.users.services.team import account_owner
 
@@ -30,7 +31,8 @@ MAX_DAYS     = 90
 
 # ── Summary KPIs ─────────────────────────────────────────────────────────────
 
-class AnalyticsSummaryView(APIView):
+class AnalyticsSummaryView(RequiresFeatureMixin, APIView):
+    required_feature = "analytics"
     """
     GET /api/v1/analytics/summary/?days=30&chatbot_id=<uuid>
 
@@ -99,7 +101,8 @@ class AnalyticsSummaryView(APIView):
 
 # ── Daily volume series ───────────────────────────────────────────────────────
 
-class AnalyticsVolumeView(APIView):
+class AnalyticsVolumeView(RequiresFeatureMixin, APIView):
+    required_feature = "analytics"
     """
     GET /api/v1/analytics/volume/?days=30&chatbot_id=<uuid>
 
@@ -124,7 +127,8 @@ class AnalyticsVolumeView(APIView):
 
 # ── Per-bot breakdown ─────────────────────────────────────────────────────────
 
-class AnalyticsByBotView(APIView):
+class AnalyticsByBotView(RequiresFeatureMixin, APIView):
+    required_feature = "analytics"
     """
     GET /api/v1/analytics/by-bot/?days=30
 
@@ -162,7 +166,8 @@ class AnalyticsByBotView(APIView):
 
 # ── Top questions ────────────────────────────────────────────────────────────
 
-class AnalyticsTopQuestionsView(APIView):
+class AnalyticsTopQuestionsView(RequiresFeatureMixin, APIView):
+    required_feature = "analytics"
     """
     GET /api/v1/analytics/top-questions/?days=30&limit=10&chatbot_id=<uuid>
 

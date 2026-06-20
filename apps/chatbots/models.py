@@ -434,6 +434,24 @@ class Chatbot(models.Model):
         )
     )
     temperature = models.FloatField(default=0.7)
+
+    # ── Reply length control (Behaviour tab) ──────────────────────────────────
+    # Drives a length directive appended to the system prompt at generation
+    # time (chatbot_service.render_system_prompt). Previously the UI sent this
+    # but no model field existed, so DRF silently dropped it and the control
+    # did nothing.
+    REPLY_LENGTH_CONCISE  = "concise"
+    REPLY_LENGTH_BALANCED = "balanced"
+    REPLY_LENGTH_DETAILED = "detailed"
+    REPLY_LENGTH_CHOICES = [
+        (REPLY_LENGTH_CONCISE,  "Concise"),
+        (REPLY_LENGTH_BALANCED, "Balanced"),
+        (REPLY_LENGTH_DETAILED, "Detailed"),
+    ]
+    reply_length = models.CharField(
+        max_length=10, choices=REPLY_LENGTH_CHOICES, default=REPLY_LENGTH_BALANCED,
+        help_text="How long/verbose replies are. Wired into the system prompt.",
+    )
     # FK into the AIModel catalogue (source of truth). to_field="api_id" keeps the
     # stored value the provider model id (e.g. "gpt-5-nano"), so chatbot.model_id is
     # the api_id string directly — no join needed on the hot generation path.

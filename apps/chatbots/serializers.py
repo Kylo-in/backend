@@ -99,6 +99,8 @@ class ChatbotListSerializer(serializers.ModelSerializer):
     model_display      = serializers.CharField(source="model.label",        read_only=True)
     last_updated_since = serializers.SerializerMethodField()
     source_count       = serializers.SerializerMethodField()
+    total_chats        = serializers.SerializerMethodField()
+    active_sessions    = serializers.SerializerMethodField()
     template           = ChatbotTemplateMinimalSerializer(read_only=True)
 
     class Meta:
@@ -109,6 +111,7 @@ class ChatbotListSerializer(serializers.ModelSerializer):
             "model", "model_display",
             "bot_mode",
             "source_count",
+            "total_chats", "active_sessions",
             "suggested_prompts",
             "template",
             "created_at", "updated_at", "last_updated_since",
@@ -122,6 +125,16 @@ class ChatbotListSerializer(serializers.ModelSerializer):
     def get_source_count(self, obj) -> int:
         # Aggregate across every source the bot owns (M2O reverse FK).
         return obj.source_count
+
+    def get_total_chats(self, obj) -> int:
+        # Real conversation count — annotated on the list queryset to avoid an
+        # N+1. Falls back to 0 when unannotated (e.g. the trash list) rather
+        # than the fabricated placeholder the dashboard used to show.
+        return int(getattr(obj, "total_chats", 0) or 0)
+
+    def get_active_sessions(self, obj) -> int:
+        # Conversations with activity in the last 24h (annotated on the list).
+        return int(getattr(obj, "active_sessions", 0) or 0)
 
     def get_last_updated_since(self, obj) -> str | None:
         return f"{timesince(obj.updated_at)} ago" if obj.updated_at else None
@@ -146,7 +159,7 @@ class ChatbotDetailSerializer(serializers.ModelSerializer):
         fields = [
             "id", "name", "display_name", "description",
             "personality", "initial_greeting", "system_instructions",
-            "temperature", "model", "model_display",
+            "temperature", "reply_length", "model", "model_display",
             "minimum_quality_tier", "maximum_quality_tier",
             "suggested_prompts",
             "enabled_tools", "tool_config",
@@ -167,6 +180,17 @@ class ChatbotDetailSerializer(serializers.ModelSerializer):
 
     def get_last_updated_since(self, obj) -> str | None:
         return f"{timesince(obj.updated_at)} ago" if obj.updated_at else None
+
+    def to_representation(self, instance):
+        # tool_config holds third-party API keys in plaintext. Mask secret-
+        # looking values so they're never echoed back to clients (team members
+        # included); the owner re-types a key to change it. ChatbotWriteSerializer
+        # renders through this serializer, so write responses are masked too.
+        data = super().to_representation(instance)
+        if isinstance(data.get("tool_config"), dict):
+            from apps.core.secret_mask import mask_secrets
+            data["tool_config"] = mask_secrets(data["tool_config"])
+        return data
 
 
 # ── ChatbotWriteSerializer — create + update (writable fields only) ───────────
@@ -221,7 +245,7 @@ class ChatbotWriteSerializer(serializers.ModelSerializer):
         fields = [
             "name", "display_name", "description",
             "personality", "initial_greeting", "system_instructions",
-            "temperature", "model", "is_active",
+            "temperature", "reply_length", "model", "is_active",
             "minimum_quality_tier", "maximum_quality_tier",
             "suggested_prompts",
             "enabled_tools", "tool_config",
@@ -316,6 +340,16 @@ class ChatbotWriteSerializer(serializers.ModelSerializer):
     def update(self, instance, validated_data):
         # template_slug is ignored on update
         validated_data.pop("template_slug", None)
+
+        # Round-trip safe secrets: tool_config is masked on read, so a client
+        # that loaded the bot and saves it back sends the mask sentinel for any
+        # secret it didn't change — restore the stored value instead of writing
+        # "••••" over a real API key.
+        if "tool_config" in validated_data:
+            from apps.core.secret_mask import unmask_secrets
+            validated_data["tool_config"] = unmask_secrets(
+                validated_data["tool_config"], instance.tool_config or {}
+            )
 
         avatar_id = validated_data.pop("avatar_id", None)
         if avatar_id is not None:
@@ -423,6 +457,29 @@ class ConversationSerializer(serializers.ModelSerializer):
         if val is not None:
             return val
         return obj.messages.filter(rating=Message.RATING_DOWN).count()
+
+
+class ConversationListSerializer(ConversationSerializer):
+    """Inbox LIST variant — omits the heavy nested `messages` array.
+
+    The old list response embedded every message of every conversation, so a
+    busy inbox was a multi-thousand-message payload. The inbox loads each
+    transcript on demand (GET /conversations/<id>/messages/), so the list only
+    needs scalars + a preview. Rating tallies and the preview come from the
+    queryset annotations set by ConversationListView (no per-row N+1).
+    """
+    positive_count       = serializers.IntegerField(read_only=True)
+    negative_count       = serializers.IntegerField(read_only=True)
+    last_message_preview = serializers.SerializerMethodField()
+
+    class Meta(ConversationSerializer.Meta):
+        fields = [f for f in ConversationSerializer.Meta.fields if f != "messages"]
+
+    def get_last_message_preview(self, obj):
+        content = getattr(obj, "last_preview", None)
+        if content is None:
+            return None
+        return (content[:80] + "...") if content else None
 
 
 # ==========================================================

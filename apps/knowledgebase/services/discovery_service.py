@@ -23,6 +23,8 @@ from urllib.parse import urljoin, urlparse
 import httpx
 from bs4 import BeautifulSoup
 
+from apps.core.ssrf import safe_async_client, assert_public_url_async, SSRFError
+
 logger = logging.getLogger(__name__)
 
 
@@ -109,7 +111,7 @@ class DiscoveryService:
         Strategy: robots.txt sitemaps → /sitemap.xml → /sitemap_index.xml → crawl fallback.
         """
         logger.info("[Discovery] ===== Starting discovery for %s =====", self.base_url)
-        async with httpx.AsyncClient(
+        async with safe_async_client(
             timeout=self.timeout,
             follow_redirects=True,
             headers={"User-Agent": USER_AGENT},
@@ -473,6 +475,11 @@ class DiscoveryService:
 
         urls: Set[str] = set()
         try:
+            await assert_public_url_async(url)
+        except SSRFError as exc:
+            logger.warning("Blocked SSRF discovery target %s: %s", url, exc)
+            return urls
+        try:
             async with async_playwright() as p:
                 browser = await p.chromium.launch(headless=True)
                 try:
@@ -482,6 +489,8 @@ class DiscoveryService:
                         # `networkidle` waits for JS to settle.
                         await page.goto(url, wait_until="networkidle",
                                         timeout=int(self.timeout * 1000))
+                        # Re-check after redirects Playwright followed itself.
+                        await assert_public_url_async(page.url)
                         # Give client-side router an extra moment to mount links.
                         await page.wait_for_timeout(1500)
 

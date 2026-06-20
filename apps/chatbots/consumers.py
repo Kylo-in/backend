@@ -3,6 +3,7 @@ import json
 import uuid
 from channels.generic.websocket import AsyncWebsocketConsumer
 from channels.db import database_sync_to_async
+from asgiref.sync import sync_to_async
 from django.utils import timezone
 from django.core.exceptions import PermissionDenied
 from .models import Chatbot, Conversation, Message
@@ -152,6 +153,21 @@ class WidgetChatConsumer(AsyncWebsocketConsumer):
             await self.close(code=4002)
             return
 
+        # ── Abuse + cost guards ──────────────────────────────────────────────
+        # The WebSocket transport must enforce the SAME per-IP / per-token /
+        # per-day caps and message-length cap as the REST widget endpoint
+        # (widget_send_message). Without this, a socket loop on
+        # ws/widget/<token>/ bypasses every Redis guard and drains the owner's
+        # OpenAI budget — exactly what the daily ceiling exists to prevent.
+        rate = await self._check_widget_rate(len(user_message))
+        if not rate.allowed:
+            await self.send(text_data=json.dumps({
+                'type':        'rate_limited',
+                'message':     rate.reason,
+                'retry_after': rate.retry_after,
+            }))
+            return
+
         # Get or create conversation. `is_new_conversation` drives the
         # per-conversation usage increment further down.
         conversation, is_new_conversation = await self.get_or_create_conversation(data)
@@ -278,6 +294,31 @@ class WidgetChatConsumer(AsyncWebsocketConsumer):
                 except Exception as exc:
                     logger.warning("resume group_add failed: %s", exc)
     
+    def _client_ip(self):
+        """
+        Best-effort socket peer IP from the ASGI scope. Mirrors the REST
+        endpoint's request.META['REMOTE_ADDR'] — i.e. the real connecting
+        peer, not a client-supplied X-Forwarded-For header (which an abuser
+        could rotate to dodge the per-IP cap).
+        """
+        client = self.scope.get('client')
+        if client and len(client) >= 1:
+            return client[0]
+        return None
+
+    async def _check_widget_rate(self, message_length: int):
+        """
+        Run the same Redis rate/cost guards as the REST widget endpoint.
+        check_widget_message_rate hits the cache (blocking I/O), so it's
+        dispatched to a thread to keep the event loop free.
+        """
+        from apps.chatbots.services.widget_rate_limit import check_widget_message_rate
+        return await sync_to_async(check_widget_message_rate, thread_sensitive=False)(
+            token=self.token,
+            ip=self._client_ip(),
+            message_length=message_length,
+        )
+
     @database_sync_to_async
     def get_chatbot(self):
         """
