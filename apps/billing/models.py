@@ -100,6 +100,40 @@ class Plan(models.Model):
         max_length=10, choices=BILLING_PERIOD_CHOICES, default=BILLING_MONTHLY,
     )
 
+    # ── Plan feature flags (non-limit entitlements) ───────────────────────
+    # These are capability toggles, distinct from the numeric limits above.
+    # Each is enforced server-side at its feature's entry point (see
+    # gates_service.require_feature) and surfaced as a pricing-card bullet.
+    # Launch ladder: white_label → Growth+; the rest → Scale+. All True on
+    # Enterprise. Default False so a new/legacy row never silently grants a
+    # paid capability.
+    white_label = models.BooleanField(
+        default=False,
+        help_text="Allow hiding the 'Powered by Kylo' widget branding.",
+    )
+    team_management = models.BooleanField(
+        default=False,
+        help_text="Allow adding team members to the account.",
+    )
+    api_access = models.BooleanField(
+        default=False,
+        help_text="Grants access to the developer API (gate is wired at the "
+                  "API-key issuance endpoint when that ships).",
+    )
+    priority_support = models.BooleanField(
+        default=False,
+        help_text="Marketing/SLA flag — priority support queue. No in-product "
+                  "code path; surfaced as a pricing bullet only.",
+    )
+
+    # Team seats: how many people may belong to the workspace, INCLUDING the
+    # owner and any pending invites. -1 = unlimited (Enterprise). Drives the
+    # Team page seat meter and the invite gate. 1 = solo (Free).
+    max_seats = models.IntegerField(
+        default=1,
+        help_text="Team seats incl. owner + pending invites. -1 = unlimited.",
+    )
+
     is_active = models.BooleanField(default=True)  # False = retired; existing subs unaffected
     created_at = models.DateTimeField(auto_now_add=True)
 

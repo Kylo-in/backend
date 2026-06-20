@@ -84,6 +84,16 @@ class User(AbstractBaseUser, PermissionsMixin):
     # First login tracking
     is_first_login = models.BooleanField(default=True)
 
+    # Active workspace (Phase 1). Which Organization the user is currently
+    # operating in. NULL → their Personal workspace (own org). Set by the
+    # workspace switcher. Global per user for now (not per-device); can move to
+    # UserSession later if per-device switching is wanted. SET_NULL so deleting
+    # an org never deletes the user.
+    active_organization = models.ForeignKey(
+        "Organization", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="active_for_users",
+    )
+
     # -----------------------------------------------------------------
     # Onboarding (first-time setup flow)
     # -----------------------------------------------------------------
@@ -297,20 +307,83 @@ class UserSession(models.Model):
 
 
 # -------------------------------------------------------------------
+# Organization (workspace / tenant) — Phase 1 of the platform plan.
+#
+# A workspace is the boundary every product scopes data to. In Phase 1 it is
+# deliberately *anchored* 1:1 to its owner User: product data + billing stay
+# keyed to that User (via account_owner), so introducing this entity is purely
+# additive and changes no existing behaviour. Every user gets exactly one
+# Organization (their "Personal" workspace); members of other workspaces are
+# TeamMembership rows pointing at those orgs.
+#
+# The OneToOne on `owner` is intentional for now (one org per owner). It relaxes
+# to a ForeignKey only if/when a user may own multiple orgs — an additive change.
+# -------------------------------------------------------------------
+class Organization(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    owner = models.OneToOneField(
+        User, on_delete=models.CASCADE, related_name="owned_organization",
+        help_text="The billing/data anchor for this workspace (Phase 1: one org per owner).",
+    )
+    name = models.CharField(max_length=255)
+    slug = models.SlugField(max_length=140, unique=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "organizations"
+        ordering = ["created_at"]
+        indexes = [models.Index(fields=["owner"])]
+
+    def __str__(self):
+        return self.name or str(self.id)
+
+
+# -------------------------------------------------------------------
 # Team membership — multi-user accounts.
 # An account is owned by a single User (the `owner`). Other users can be
 # added as `member`s with per-action permissions over the owner's chatbots.
-# A user can be a member of at most ONE account (member is unique), which
-# keeps account resolution unambiguous.
+#
+# Phase 1 note: `member` is still a OneToOneField (a user is a member of at
+# most one other workspace) — the relax to ForeignKey for multi-workspace is a
+# later, separate migration step. `organization` is added now (nullable +
+# backfilled) so the link exists before that swap.
 # -------------------------------------------------------------------
 class TeamMembership(models.Model):
+    # Roles a member can hold. The Owner is the account User itself (not a
+    # membership row), so "owner" isn't a value here. A role carries a default
+    # set of chatbot permissions; the can_* booleans below may diverge from it
+    # ("Custom"). See apps.users.services.team.ROLE_DEFAULT_PERMS.
+    ROLE_ADMIN  = "admin"
+    ROLE_EDITOR = "editor"
+    ROLE_VIEWER = "viewer"
+    ROLE_CHOICES = [
+        (ROLE_ADMIN,  "Admin"),
+        (ROLE_EDITOR, "Editor"),
+        (ROLE_VIEWER, "Viewer"),
+    ]
+
     owner = models.ForeignKey(
         User, on_delete=models.CASCADE, related_name="team_members",
         help_text="The account owner this member belongs to."
     )
-    member = models.OneToOneField(
-        User, on_delete=models.CASCADE, related_name="team_membership",
-        help_text="The user who has been granted access to the owner's account."
+    # The workspace this membership belongs to (organization.owner == owner).
+    # Backfilled by migration 0016; required now that every row is linked.
+    organization = models.ForeignKey(
+        "Organization", on_delete=models.CASCADE, related_name="memberships",
+        help_text="Workspace this membership grants access to.",
+    )
+    # Multi-workspace: a user can be a member of several workspaces, so this is
+    # a ForeignKey (was OneToOne). Uniqueness is now per (organization, member)
+    # — see Meta.constraints — so a user joins a given workspace at most once.
+    member = models.ForeignKey(
+        User, on_delete=models.CASCADE, related_name="team_memberships",
+        help_text="The user who has been granted access to this workspace."
+    )
+    role = models.CharField(
+        max_length=10, choices=ROLE_CHOICES, default=ROLE_EDITOR,
+        help_text="Member's role. Sets the default chatbot permissions; the "
+                  "can_* flags may override them (surfaced as 'Custom').",
     )
     can_create = models.BooleanField(default=False)
     can_edit = models.BooleanField(default=True)
@@ -322,7 +395,98 @@ class TeamMembership(models.Model):
         ordering = ["created_at"]
         indexes = [
             models.Index(fields=["owner"]),
+            models.Index(fields=["member"]),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["organization", "member"],
+                name="unique_member_per_workspace",
+            ),
         ]
 
     def __str__(self):
         return f"{self.member.email} → {self.owner.email}"
+
+
+# -------------------------------------------------------------------
+# Pending team invite (Epic 2 / Epic 3).
+#
+# Models the invite lifecycle for emails that DON'T yet have a Kylo
+# account, plus existing users who are invited via a tokenised link
+# rather than added instantly. A PendingInvite holds the role + chatbot
+# permissions chosen at invite time and a tokenised accept link.
+#
+# Lifecycle:  pending → accepted | declined | revoked, and pending → (expired)
+# once expires_at passes. Acceptance turns the invite into a TeamMembership.
+#
+# Seat accounting: a `pending` invite that hasn't expired consumes a seat
+# (see services.team.seat_usage), so members + live invites can't exceed the
+# plan's seat count.
+# -------------------------------------------------------------------
+class PendingInvite(BaseTokenModel):
+    STATUS_PENDING  = "pending"
+    STATUS_ACCEPTED = "accepted"
+    STATUS_DECLINED = "declined"
+    STATUS_REVOKED  = "revoked"
+    STATUS_CHOICES = [
+        (STATUS_PENDING,  "Pending"),
+        (STATUS_ACCEPTED, "Accepted"),
+        (STATUS_DECLINED, "Declined"),
+        (STATUS_REVOKED,  "Revoked"),
+    ]
+
+    owner = models.ForeignKey(
+        User, on_delete=models.CASCADE, related_name="sent_invites",
+        help_text="The account owner whose workspace the invitee is joining.",
+    )
+    invited_by = models.ForeignKey(
+        User, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="invites_created",
+        help_text="The owner or admin who sent the invite (for the audit trail).",
+    )
+    email = models.EmailField(db_index=True)
+
+    # Role + chatbot permissions captured at invite time. Mirror the
+    # TeamMembership fields so acceptance is a straight copy. The can_* flags
+    # may diverge from the role's defaults ("Custom").
+    role = models.CharField(
+        max_length=10, choices=TeamMembership.ROLE_CHOICES,
+        default=TeamMembership.ROLE_EDITOR,
+    )
+    can_create = models.BooleanField(default=False)
+    can_edit = models.BooleanField(default=True)
+    can_delete = models.BooleanField(default=False)
+
+    status = models.CharField(
+        max_length=10, choices=STATUS_CHOICES, default=STATUS_PENDING, db_index=True,
+    )
+    responded_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["owner", "status"]),
+            models.Index(fields=["email", "status"]),
+        ]
+
+    def save(self, *args, **kwargs):
+        if not self.expires_at:
+            self.expires_at = timezone.now() + getattr(
+                settings, "TEAM_INVITE_TOKEN_LIFETIME", timedelta(days=14)
+            )
+        super().save(*args, **kwargs)
+
+    # is_used (from BaseTokenModel) is set True once an invite is accepted,
+    # declined or revoked so the link can never be replayed. is_valid() then
+    # combines that with the expiry check.
+    @property
+    def is_expired(self):
+        return timezone.now() >= self.expires_at
+
+    @property
+    def is_open(self):
+        """A live, acceptable invite: still pending and not expired."""
+        return self.status == self.STATUS_PENDING and not self.is_expired
+
+    def __str__(self):
+        return f"Invite {self.email} → {self.owner.email} ({self.status})"

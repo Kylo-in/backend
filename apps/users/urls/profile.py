@@ -18,6 +18,11 @@ from apps.users.views.profile import (
     SessionRevokeAllView,
     TeamView,
     TeamMemberDetailView,
+    TeamInviteResendView,
+    TeamInviteDetailView,
+    InviteAcceptView,
+    WorkspaceListView,
+    WorkspaceSwitchView,
 )
 
 urlpatterns = [
@@ -53,5 +58,16 @@ urlpatterns = [
 
     # Team (multi-user accounts)
     path("team/",            TeamView.as_view(),             name="team"),
+    # Pending invites. PendingInvite uses a UUID primary key (BaseTokenModel),
+    # so these take a <uuid:pk> — distinct from the integer member routes.
+    path("team/invites/<uuid:pk>/resend/", TeamInviteResendView.as_view(), name="team-invite-resend"),
+    path("team/invites/<uuid:pk>/",        TeamInviteDetailView.as_view(), name="team-invite-detail"),
     path("team/<int:pk>/",   TeamMemberDetailView.as_view(), name="team-member-detail"),
+
+    # Invitee accepting (logged-in existing user, Epic 3.2)
+    path("invite/accept/",   InviteAcceptView.as_view(),     name="invite-accept"),
+
+    # Workspaces (Phase 1, Epic 4) — list + switch active workspace
+    path("workspaces/",        WorkspaceListView.as_view(),   name="workspaces"),
+    path("workspaces/switch/", WorkspaceSwitchView.as_view(), name="workspaces-switch"),
 ]

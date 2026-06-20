@@ -324,6 +324,14 @@ SIMPLE_JWT = {
 
 PASSWORD_RESET_TOKEN_LIFETIME     = timedelta(hours=2)
 EMAIL_VERIFICATION_TOKEN_LIFETIME = timedelta(days=1)
+# Team invites (Epic 2.8): stale invites can't be accepted indefinitely.
+TEAM_INVITE_TOKEN_LIFETIME        = timedelta(days=14)
+
+# Multi-workspace switcher (Phase 1). Now LIVE: membership_for/account_owner
+# resolve data against the user's ACTIVE workspace (User.active_organization),
+# defaulting to their Personal workspace. Set the env var to "false" to fall
+# back to legacy single-membership behaviour if ever needed.
+WORKSPACE_SWITCHER_ENABLED        = str(env("WORKSPACE_SWITCHER_ENABLED", "true")).lower() in ("1", "true", "yes", "on")
 
 # ── Widget conversation sessionisation ────────────────────────
 # A returning visitor whose previous message is older than this many minutes

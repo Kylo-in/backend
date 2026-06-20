@@ -380,7 +380,14 @@ def widget_send_message(request, token):
 
         # Stateless preview reply — no Conversation/Message writes, no metering.
         if is_preview:
-            return _preview_reply(chatbot, user_message, data.get('history') or [])
+            # Bound the client-supplied transcript before processing (a hostile
+            # client could otherwise send a huge list to exhaust memory).
+            raw_history = data.get('history') or []
+            if isinstance(raw_history, list):
+                raw_history = raw_history[:200]
+            else:
+                raw_history = []
+            return _preview_reply(chatbot, user_message, raw_history)
 
         conversation_id = data.get('conversation_id')
         session_id = data.get('session_id', str(uuid.uuid4()))
@@ -497,8 +504,13 @@ def widget_send_message(request, token):
     except Chatbot.DoesNotExist:
         return JsonResponse({'error': 'Invalid chatbot token'}, status=404)
     except Exception as e:
+        # Public, unauthenticated endpoint — log the detail, return a generic
+        # message so internal error text (stack/DB details) never leaks.
         logger.exception(f"Widget message error: {e}")
-        return JsonResponse({'error': str(e)}, status=500)
+        return JsonResponse(
+            {'error': 'Something went wrong handling your message. Please try again.'},
+            status=500,
+        )
 
 
 @csrf_exempt

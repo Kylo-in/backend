@@ -7,7 +7,7 @@ from django.shortcuts import get_object_or_404
 from django.core.exceptions import PermissionDenied as DjangoPermissionDenied
 from apps.chatbots.models import Chatbot
 from apps.chatbots.serializers import ChatbotSerializer
-from apps.billing.services.gates_service import check_can_create_or_edit_chatbot
+from apps.billing.services.gates_service import check_can_create_or_edit_chatbot, has_feature
 
 
 def _guard_edit(user):
@@ -205,6 +205,14 @@ def update_widget_config(request, chatbot_id):
     # stored JSON so the source of truth stays clean.
     current_config = {k: v for k, v in (chatbot.widget_config or {}).items() if k != "welcome_message"}
     current_config.update(incoming)
+
+    # White-label gate: only plans with `white_label` may hide the "Powered by
+    # Kylo" branding. For everyone else we force show_branding back on, so a
+    # client can't strip branding by POSTing show_branding=false. The widget
+    # template also defaults this to True, so branding shows even if the key is
+    # absent.
+    if not has_feature(chatbot.user, "white_label"):
+        current_config["show_branding"] = True
 
     chatbot.widget_config = current_config
     chatbot.save(update_fields=update_fields)

@@ -16,6 +16,9 @@ from apps.users.views.auth import (
     FirstLoginCompleteView,
     TwoFAVerifyView
 )
+# Public invite lookup / decline (Epic 3) live with the other pre-login,
+# token-based flows even though the views are defined in views/profile.py.
+from apps.users.views.profile import InviteInfoView, InviteDeclineView
 
 urlpatterns = [
     # Registration & Login
@@ -43,5 +46,9 @@ urlpatterns = [
 
     # Two-Factor Authentication
     path("2fa/verify/",             TwoFAVerifyView.as_view(),           name="auth-2fa-verify"),
+
+    # Team invites (Epic 3) — public lookup + decline by token
+    path("invite/",                 InviteInfoView.as_view(),            name="auth-invite-info"),
+    path("invite/decline/",         InviteDeclineView.as_view(),         name="auth-invite-decline"),
 
 ]

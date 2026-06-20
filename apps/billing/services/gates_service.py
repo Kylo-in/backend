@@ -713,6 +713,13 @@ def _allowed_models_for_user(user):
     return legacy  # may be None meaning "any model" on the legacy 'all' tier
 
 
+def allowed_models_for_user(user):
+    """Public one-shot accessor for a user's allowed model-id set (or None for
+    'any model'). Resolve ONCE and check membership in-memory to avoid an N+1
+    when rendering the whole model catalog (vs. calling is_model_allowed per row)."""
+    return _allowed_models_for_user(user)
+
+
 def is_model_allowed(user, model) -> bool:
     """True if `model` is permitted for this user."""
     allowed = _allowed_models_for_user(user)
@@ -797,6 +804,55 @@ def _plan_max_tier(user):
     return max(ranked, key=_QUALITY_ORDER.index)
 
 
+def plan_max_quality_tier(user):
+    """Public accessor: highest quality tier the user's plan permits, or None
+    when locked out. Used to clamp per-bot tier bounds so a bot can never be
+    saved with a ceiling/floor above what its plan allows."""
+    return _plan_max_tier(user)
+
+
+def resolve_routed_tier(desired, minimum="auto", maximum="auto"):
+    """Clamp a router-desired quality tier into a per-bot [minimum, maximum]
+    window (architecture §6). Pure function — no DB, no plan logic; the plan
+    ceiling is applied separately by `cheapest_model_in_tier`.
+
+    "auto" on either bound means "unbounded on that side": an "auto" floor
+    imposes no minimum, an "auto" maximum imposes no ceiling. If both bounds
+    are "auto" (the default for every bot), `desired` is returned unchanged —
+    which is why adding the per-bot fields is behaviour-preserving. An unknown
+    `desired` tier is returned as-is for the caller to handle.
+    """
+    if desired not in _QUALITY_ORDER:
+        return desired
+    di = _QUALITY_ORDER.index(desired)
+    if minimum in _QUALITY_ORDER:
+        di = max(di, _QUALITY_ORDER.index(minimum))
+    if maximum in _QUALITY_ORDER:
+        di = min(di, _QUALITY_ORDER.index(maximum))
+    # A floor above the ceiling (the serializer validates min <= max, but be
+    # safe) leaves `di` pinned to the ceiling set just above.
+    return _QUALITY_ORDER[di]
+
+
+def clamp_quality_bound(user, tier):
+    """Clamp a single per-bot tier bound DOWN to the plan's max tier.
+
+    "auto" passes through unchanged (it's unbounded and the plan ceiling is
+    enforced at routing time anyway). A concrete tier above the plan's max is
+    lowered to the plan max so the stored bound never advertises a tier the
+    plan can't actually run; a tier at or below the plan max is kept. Locked-out
+    users (no plan) collapse any concrete bound to the nano floor.
+    """
+    if tier == "auto" or tier not in _QUALITY_ORDER:
+        return tier if tier == "auto" else "auto"
+    max_tier = _plan_max_tier(user)
+    if max_tier is None:
+        return _QUALITY_ORDER[0]  # locked out → nano floor
+    if _QUALITY_ORDER.index(tier) > _QUALITY_ORDER.index(max_tier):
+        return max_tier
+    return tier
+
+
 def cheapest_model_in_tier(user, desired_tier) -> str:
     """Cheapest in-plan model for `desired_tier`, CLAMPED to the plan's ceiling.
 
@@ -850,6 +906,47 @@ def effective_quality_tiers(user):
     }.get(legacy, ["nano"])
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Feature-flag gates (non-limit entitlements)
+#
+# Distinct from the numeric quota gates above: these are capability toggles on
+# the Plan (white_label / team_management / api_access / priority_support).
+# Each is enforced at its feature's entry point via `require_feature`, which
+# raises Django's PermissionDenied — the views translate that to a 402 so the
+# frontend routes the user into the upgrade flow, consistent with every other
+# gate here.
+# ─────────────────────────────────────────────────────────────────────────────
+
+_PLAN_FEATURES = ("white_label", "team_management", "api_access", "priority_support")
+
+
+def plan_features(user) -> dict:
+    """The user's current feature entitlements as {flag: bool}. Locked-out /
+    no effective plan → every feature False."""
+    sub = get_subscription(user)
+    plan = sub.get_effective_plan()
+    if plan is None:
+        return {f: False for f in _PLAN_FEATURES}
+    return {f: bool(getattr(plan, f, False)) for f in _PLAN_FEATURES}
+
+
+def has_feature(user, flag) -> bool:
+    """True if the user's effective plan grants `flag`."""
+    sub = get_subscription(user)
+    plan = sub.get_effective_plan()
+    return bool(plan and getattr(plan, flag, False))
+
+
+def require_feature(user, flag, message=None):
+    """Hard gate: raise PermissionDenied unless the plan grants `flag`. Callers
+    in DRF views catch this and return 402 (upgrade required)."""
+    if not has_feature(user, flag):
+        raise PermissionDenied(
+            message or "This feature isn't included in your current plan. "
+                       "Upgrade to unlock it."
+        )
+
+
 def get_subscription_status(user):
     """
     Returns a dict of the user's current billing state.
@@ -894,6 +991,18 @@ def get_subscription_status(user):
             "max_documents":               plan.max_documents,
             # Characters is the real KB cap the UI gauges against.
             "max_kb_characters":           plan.max_kb_characters,
+            # Team seats (owner + members + pending invites). -1 = unlimited.
+            "max_seats":                   plan.max_seats,
+        }
+
+        # Non-limit feature entitlements — lets the dashboard gate UI (e.g.
+        # disable the "Add team member" button or the branding toggle) to match
+        # the server-side `require_feature` gates.
+        data["features"] = {
+            "white_label":      plan.white_label,
+            "team_management":  plan.team_management,
+            "api_access":       plan.api_access,
+            "priority_support": plan.priority_support,
         }
 
         # On a trial, the conversation allowance is the fixed trial-message

@@ -71,9 +71,14 @@ class ModelCatalogView(APIView):
         user_quality_tiers = gates_service.effective_quality_tiers(request.user)
         quality_labels = dict(AIModel.QUALITY_TIER_CHOICES)
 
+        # Resolve the allowed-model set ONCE (was an N+1: is_model_allowed()
+        # re-queried the subscription for every model in the loop). None = "any
+        # model" on an unrestricted plan.
+        allowed_models = gates_service.allowed_models_for_user(request.user)
+
         models = []
         for m in AIModel.objects.filter(is_active=True):
-            locked = not gates_service.is_model_allowed(request.user, m.api_id)
+            locked = not (allowed_models is None or m.api_id in allowed_models)
             models.append({
                 "value":              m.api_id,
                 "label":              m.label,

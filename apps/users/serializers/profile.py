@@ -16,13 +16,25 @@ User = get_user_model()
 
 class TeamMemberSerializer(serializers.ModelSerializer):
     """One row in the account's team roster."""
-    email     = serializers.EmailField(source="member.email", read_only=True)
-    full_name = serializers.CharField(source="member.full_name", read_only=True, allow_null=True)
+    email       = serializers.EmailField(source="member.email", read_only=True)
+    full_name   = serializers.CharField(source="member.full_name", read_only=True, allow_null=True)
+    is_custom   = serializers.SerializerMethodField()
+    last_active = serializers.SerializerMethodField()
 
     class Meta:
         model = TeamMembership
-        fields = ["id", "email", "full_name", "can_create", "can_edit", "can_delete", "created_at"]
-        read_only_fields = ["id", "email", "full_name", "created_at"]
+        fields = ["id", "email", "full_name", "role",
+                  "can_create", "can_edit", "can_delete",
+                  "is_custom", "last_active", "created_at"]
+        read_only_fields = ["id", "email", "full_name", "is_custom", "last_active", "created_at"]
+
+    def get_is_custom(self, obj):
+        from apps.users.services.team import is_custom
+        return is_custom(obj)
+
+    def get_last_active(self, obj):
+        u = obj.member
+        return u.last_login.isoformat() if getattr(u, "last_login", None) else None
 
 
 class UserSerializer(serializers.ModelSerializer):

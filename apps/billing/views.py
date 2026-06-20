@@ -130,6 +130,13 @@ class PlansListView(APIView):
                 # New quality-tier surface — primary for the rewritten UI.
                 "quality_tiers":               tiers_qt_labels[0],
                 "quality_tier_labels":         tiers_qt_labels[1],
+                # Non-limit feature entitlements — drive the pricing-card
+                # capability bullets (White Label, Team Management, …).
+                "white_label":                 p.white_label,
+                "team_management":             p.team_management,
+                "api_access":                  p.api_access,
+                "priority_support":            p.priority_support,
+                "max_seats":                   p.max_seats,
                 # Legacy — retained during the cutover so older client code
                 # doesn't break. Remove after the frontend rollout settles.
                 "model_tier":                  p.model_tier,

@@ -41,6 +41,9 @@ class ConversationListView(generics.ListAPIView):
         qs = (
             chatbot.conversations
             .exclude(source=Conversation.SOURCE_DASHBOARD)
+            # Avoid per-row chatbot/avatar lookups when the serializer renders
+            # the bot avatar.
+            .select_related("chatbot__avatar")
             # Embedded MessageSerializer reads each message's routing_decision
             # (OneToOne) for the model/tier label — prefetch it so the nested
             # serialization doesn't fan out into an N+1.

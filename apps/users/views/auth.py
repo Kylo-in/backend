@@ -75,10 +75,33 @@ class RegisterView(generics.CreateAPIView):
         except Exception as e:
             logger.warning(f"Failed to send verification email to {user.email}: {e}")
 
+        # New user accepting a team invite (Epic 3.1): if a valid invite token
+        # was carried through signup and it matches this email, turn it into a
+        # membership now. The user still verifies their email as normal; the
+        # membership simply resolves their workspace once they log in.
+        joined_workspace = None
+        invite_token = (request.data.get("invite_token") or "").strip()
+        if invite_token:
+            from apps.users.services import invites as invite_svc
+            invite = invite_svc.find_by_token(invite_token)
+            if invite and invite.is_open and invite.email.lower() == user.email.lower():
+                try:
+                    membership = invite_svc.accept_invite(invite, user)
+                    joined_workspace = invite_svc.workspace_name(invite.owner)
+                    # Every new user goes through onboarding (we do NOT skip it
+                    # for invitees). We still set their active workspace to the
+                    # one they joined, so once onboarding is done they land in
+                    # the invited workspace rather than their empty Personal one.
+                    user.active_organization = membership.organization
+                    user.save(update_fields=["active_organization"])
+                except invite_svc.InviteAcceptError as e:
+                    logger.warning("Invite accept on signup failed for %s: %s", user.email, e)
+
         response = Response(
             {
                 "user": {"email": user.email, "full_name": user.full_name},
                 "message": "Account created. Verification email sent.",
+                "joined_workspace": joined_workspace,
             },
             status=status.HTTP_201_CREATED,
         )

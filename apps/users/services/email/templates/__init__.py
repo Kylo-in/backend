@@ -7,6 +7,7 @@ from .contact_form_admin import ContactFormAdminEmail
 from .contact_form_user import ContactFormUserEmail
 from .two_fa_otp import TwoFAOTPEmail
 from .weekly_digest import WeeklyDigestEmail
+from .team_invite import TeamInviteEmail
 
 __all__ = [
     "EmailVerificationEmail",
@@ -18,4 +19,5 @@ __all__ = [
     "ContactFormUserEmail",
     "TwoFAOTPEmail",
     "WeeklyDigestEmail",
+    "TeamInviteEmail",
 ]

@@ -319,16 +319,26 @@ class MessageAdmin(admin.ModelAdmin):
 # ==========================================================
 @admin.register(AIModel)
 class AIModelAdmin(admin.ModelAdmin):
-    """Catalogue of selectable LLMs. Edit `min_tier` to change which plans may
-    use a model; uncheck `is_active` to retire one from the picker — no deploy
-    needed (billing.gates_service and the model-catalog endpoint read this)."""
+    """Catalogue of selectable LLMs. Edit `quality_tier` to change which plans
+    may use a model; uncheck `is_active` to retire one from the picker — no
+    deploy needed (billing.gates_service and the model-catalog endpoint read
+    this). Prices drive the routing cost/margin logging: confirm a price against
+    a real provider quote, then tick `cost_verified` (and note `cost_source`) so
+    the cost dashboard stops flagging that model's margin as estimated."""
 
     list_display = [
-        "label", "api_id", "provider", "min_tier", "is_reasoning",
-        "input_cost_per_mtok", "output_cost_per_mtok", "is_active", "sort_order",
+        "label", "api_id", "provider", "quality_tier", "routing_priority",
+        "min_tier", "is_reasoning",
+        "input_cost_per_mtok", "output_cost_per_mtok", "cost_verified",
+        "cost_source", "is_active", "sort_order",
     ]
-    list_editable = ["min_tier", "is_reasoning", "is_active", "sort_order"]
-    list_filter = ["min_tier", "provider", "is_active", "is_reasoning"]
+    list_editable = [
+        "quality_tier", "routing_priority", "min_tier", "is_reasoning",
+        "input_cost_per_mtok", "output_cost_per_mtok", "cost_verified",
+        "cost_source", "is_active", "sort_order",
+    ]
+    list_filter = ["quality_tier", "min_tier", "provider", "is_active",
+                   "is_reasoning", "cost_verified"]
     search_fields = ["api_id", "label", "description"]
     ordering = ["sort_order", "label"]
     list_per_page = 50

@@ -5,7 +5,12 @@
 from __future__ import annotations
 
 # ── stdlib ────────────────────────────────────────────────────────────────────
+import ipaddress
 import logging
+import socket
+from urllib.parse import urlparse
+
+from apps.users.services.team import account_owner
 
 # ── Django ────────────────────────────────────────────────────────────────────
 from asgiref.sync import async_to_sync
@@ -27,6 +32,35 @@ from apps.core.tasks import trigger_queue_processing
 from apps.knowledgebase.models import CrawledPage, Embedding, KnowledgeSource, WebsiteCrawl
 
 logger = logging.getLogger(__name__)
+
+
+class UnsafeURLError(ValueError):
+    """The supplied URL resolves to a non-public address (SSRF guard)."""
+
+
+def assert_public_url(url: str) -> None:
+    """Block SSRF: reject URLs whose host resolves to a private/loopback/
+    link-local/reserved address (e.g. 127.0.0.1, 169.254.169.254, 10.x).
+
+    The website-discovery feature fetches arbitrary user-supplied URLs server
+    side, so without this a user could probe internal services or the cloud
+    metadata endpoint. We resolve every A/AAAA record and reject if ANY is
+    non-public.
+    """
+    host = (urlparse(url).hostname or "").strip()
+    if not host:
+        raise UnsafeURLError("Invalid URL.")
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except socket.gaierror:
+        raise UnsafeURLError("Could not resolve that URL's host.")
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if (ip.is_private or ip.is_loopback or ip.is_link_local
+                or ip.is_reserved or ip.is_multicast or ip.is_unspecified):
+            raise UnsafeURLError(
+                "That URL points to a private or internal address and can't be scanned."
+            )
 
 
 def _bot_website_sources(chatbot):
@@ -100,7 +134,7 @@ class ChatbotDiscoverWebsiteView(APIView):
                 status=status.HTTP_402_PAYMENT_REQUIRED,
             )
 
-        chatbot = get_object_or_404(Chatbot, id=chatbot_id, user=request.user, is_deleted=False)
+        chatbot = get_object_or_404(Chatbot, id=chatbot_id, user=account_owner(request.user), is_deleted=False)
 
         url = (request.data.get("url") or request.data.get("base_url") or "").strip()
         if not url:
@@ -108,14 +142,21 @@ class ChatbotDiscoverWebsiteView(APIView):
         if not url.startswith(("http://", "https://")):
             url = f"https://{url}"
 
+        # SSRF guard: refuse URLs that resolve to internal/private addresses.
+        try:
+            assert_public_url(url)
+        except UnsafeURLError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
         max_urls = int(request.data.get("max_urls", 200))
 
         try:
             discovered = async_to_sync(DiscoveryService(url, max_urls=max_urls).discover)()
         except Exception as exc:
             logger.exception("Discovery failed for %s: %s", url, exc)
+            # Don't echo the raw exception to the client (info leak); log it.
             return Response(
-                {"detail": f"Failed to discover URLs: {exc}"},
+                {"detail": "Failed to discover URLs. The site may be unreachable or blocking crawlers."},
                 status=status.HTTP_502_BAD_GATEWAY,
             )
 

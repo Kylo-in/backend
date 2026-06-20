@@ -787,8 +787,20 @@ class ChatbotService:
                 desired_tier = "premium"
             else:
                 desired_tier = "standard"
+            # Per-bot tier window (architecture §6): clamp the retrieval-derived
+            # tier into [minimum_quality_tier, maximum_quality_tier]. Both
+            # default to "auto" (unbounded), so this is a no-op for bots the user
+            # hasn't constrained. cheapest_model_in_tier then applies the PLAN
+            # ceiling on top, so the per-bot ceiling can never exceed the plan.
+            from apps.billing.services.gates_service import (
+                cheapest_model_in_tier, resolve_routed_tier,
+            )
+            desired_tier = resolve_routed_tier(
+                desired_tier,
+                getattr(chatbot, "minimum_quality_tier", "auto"),
+                getattr(chatbot, "maximum_quality_tier", "auto"),
+            )
             try:
-                from apps.billing.services.gates_service import cheapest_model_in_tier
                 routed = await sync_to_async(cheapest_model_in_tier)(chatbot.user, desired_tier)
                 if routed:
                     if routed != model:
@@ -937,7 +949,8 @@ class ChatbotService:
 
         except Exception as e:
             logger.error(f"Streaming error for chatbot {chatbot.id}: {e}")
-            yield f"[Error] {e}"
+            # Generic message to the visitor — never echo internal error text.
+            yield "Sorry, I ran into a problem generating a response. Please try again."
 
     # -----------------------------------------------------
     # ✅ Tool-calling loop (Skills / capabilities)

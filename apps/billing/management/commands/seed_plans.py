@@ -3,11 +3,13 @@
 Seeds local Plan rows + provisions matching Razorpay plans.
 
 Current tier line-up (June 2026):
-    Trial                   — 7 days, internal only
-    Launch  ₹1,499/mo       — solo SMB, 1 chatbot, 1,000 conv/mo, mini only
-    Growth  ₹4,999/mo       — 3 chatbots, 3,000 conv/mo, mini + gpt-4o
-    Scale   ₹14,999/mo      — 10 chatbots, 8,000 conv/mo, all models
-    Enterprise              — custom, sales-led, no Razorpay flow
+    Trial                   — 7 days, internal only (Nano AI, 50 conv)
+    Free                    — 1 bot, 50 conv/mo, 100K chars, Nano AI
+    Launch  ₹1,499/mo       — 2 bots, 1,000 conv/mo, 2M chars, Standard AI
+    Growth  ₹4,999/mo       — 5 bots, 3,000 conv/mo, 10M chars, +Advanced, White Label
+    Scale   ₹14,999/mo      — 15 bots, 8,000 conv/mo, 50M chars, +Premium,
+                              White Label + Team Mgmt + API + Priority Support
+    Enterprise              — custom, sales-led, +Flagship, all features
 
 Annual variants for the three paid tiers are seeded alongside at ~20% off.
 They share the same display_name as their monthly counterpart — the frontend
@@ -62,6 +64,7 @@ PLANS = [
         "razorpay_plan_id":            "",
         "model_tier":                  "trial",
         "allowed_quality_tiers":       ["nano"],
+        "max_seats":                   1,
         "billing_period":              "monthly",
     },
 
@@ -76,12 +79,13 @@ PLANS = [
         "requires_sales_call": False,
         "max_chatbots":                2,
         "max_conversations_per_month": 1000,
-        "max_kb_characters":           25_000_000,  # spec: Launch
+        "max_kb_characters":           2_000_000,   # Launch (2M)
         "max_pages_scraped":           -1,
         "max_documents":               -1,
         "razorpay_plan_id":            "",
         "model_tier":                  "mini",
         "allowed_quality_tiers":       ["standard"],
+        "max_seats":                   2,
         "billing_period":              "monthly",
         "_rp_period":        "monthly",
         "_rp_interval":      1,
@@ -97,12 +101,13 @@ PLANS = [
         "requires_sales_call": False,
         "max_chatbots":                2,
         "max_conversations_per_month": 1000,
-        "max_kb_characters":           25_000_000,  # spec: Launch
+        "max_kb_characters":           2_000_000,   # Launch (2M)
         "max_pages_scraped":           -1,
         "max_documents":               -1,
         "razorpay_plan_id":            "",
         "model_tier":                  "mini",
         "allowed_quality_tiers":       ["standard"],
+        "max_seats":                   2,
         "billing_period":              "yearly",
         "_rp_period":        "yearly",
         "_rp_interval":      1,
@@ -119,12 +124,14 @@ PLANS = [
         "requires_sales_call": False,
         "max_chatbots":                5,
         "max_conversations_per_month": 3000,
-        "max_kb_characters":           50_000_000,  # spec: Growth
+        "max_kb_characters":           10_000_000,  # Growth (10M)
         "max_pages_scraped":           -1,
         "max_documents":               -1,
         "razorpay_plan_id":            "",
         "model_tier":                  "mixed",
         "allowed_quality_tiers":       ["standard", "advanced"],
+        "max_seats":                   7,
+        "white_label":                 True,
         "billing_period":              "monthly",
         "_rp_period":        "monthly",
         "_rp_interval":      1,
@@ -140,12 +147,14 @@ PLANS = [
         "requires_sales_call": False,
         "max_chatbots":                5,
         "max_conversations_per_month": 3000,
-        "max_kb_characters":           50_000_000,  # spec: Growth
+        "max_kb_characters":           10_000_000,  # Growth (10M)
         "max_pages_scraped":           -1,
         "max_documents":               -1,
         "razorpay_plan_id":            "",
         "model_tier":                  "mixed",
         "allowed_quality_tiers":       ["standard", "advanced"],
+        "max_seats":                   7,
+        "white_label":                 True,
         "billing_period":              "yearly",
         "_rp_period":        "yearly",
         "_rp_interval":      1,
@@ -162,12 +171,17 @@ PLANS = [
         "requires_sales_call": False,
         "max_chatbots":                15,
         "max_conversations_per_month": 8000,
-        "max_kb_characters":           100_000_000,  # spec: Scale
+        "max_kb_characters":           50_000_000,  # Scale (50M)
         "max_pages_scraped":           -1,
         "max_documents":               -1,
         "razorpay_plan_id":            "",
         "model_tier":                  "all",
         "allowed_quality_tiers":       ["standard", "advanced", "premium"],
+        "max_seats":                   15,
+        "white_label":                 True,
+        "team_management":             True,
+        "api_access":                  True,
+        "priority_support":            True,
         "billing_period":              "monthly",
         "_rp_period":        "monthly",
         "_rp_interval":      1,
@@ -183,12 +197,17 @@ PLANS = [
         "requires_sales_call": False,
         "max_chatbots":                15,
         "max_conversations_per_month": 8000,
-        "max_kb_characters":           100_000_000,  # spec: Scale
+        "max_kb_characters":           50_000_000,  # Scale (50M)
         "max_pages_scraped":           -1,
         "max_documents":               -1,
         "razorpay_plan_id":            "",
         "model_tier":                  "all",
         "allowed_quality_tiers":       ["standard", "advanced", "premium"],
+        "max_seats":                   15,
+        "white_label":                 True,
+        "team_management":             True,
+        "api_access":                  True,
+        "priority_support":            True,
         "billing_period":              "yearly",
         "_rp_period":        "yearly",
         "_rp_interval":      1,
@@ -211,6 +230,11 @@ PLANS = [
         "razorpay_plan_id":            "",
         "model_tier":                  "all",
         "allowed_quality_tiers":       ["standard", "advanced", "premium", "flagship"],
+        "max_seats":                   -1,
+        "white_label":                 True,
+        "team_management":             True,
+        "api_access":                  True,
+        "priority_support":            True,
         "billing_period":              "monthly",
     },
 ]

@@ -260,6 +260,23 @@ class AIModel(models.Model):
         help_text="USD per 1M output tokens (used for cost logging).",
     )
 
+    # Cost provenance — the prices above drive the routing cost/margin logging
+    # (RoutingDecision.cost). Several seeded rows are ESTIMATES for unreleased
+    # models, so flag which prices are confirmed against a real provider quote.
+    # The routing logger snapshots this onto each RoutingDecision so the cost
+    # dashboard can split confirmed vs estimated margin instead of reporting a
+    # single made-up number. Set True (with a source) once verified in admin.
+    cost_verified = models.BooleanField(
+        default=False,
+        help_text="True only when input/output cost is confirmed against a real "
+                  "provider price. False = estimate; margins built on it are flagged.",
+    )
+    cost_source = models.CharField(
+        max_length=120, blank=True, default="",
+        help_text="Where the price came from, e.g. 'openai.com/pricing 2026-06-19' "
+                  "or 'estimate — unreleased model'.",
+    )
+
     is_active  = models.BooleanField(default=True, help_text="Uncheck to hide from the picker.")
     sort_order = models.PositiveIntegerField(default=0, help_text="Lower sorts first in the picker.")
 
@@ -431,6 +448,47 @@ class Chatbot(models.Model):
         default=DEFAULT_MODEL_API_ID,
         help_text="The AI model this bot runs on. Catalogue lives in the AIModel table.",
     )
+
+    # ── Per-bot quality-tier bounds (architecture §6) ─────────────────────────
+    # Customers buy quality TIERS, not model names. These two fields are the
+    # per-bot routing controls the customer actually sets in the Behaviour tab:
+    # the retrieval-first router (chatbot_service.generate_response) picks a
+    # desired tier from match strength, then clamps it into [minimum, maximum]
+    # before resolving the cheapest in-plan model. "auto" means unbounded on
+    # that side (floor → as low as the router wants; ceiling → up to the plan
+    # max). Defaulting BOTH to "auto" makes the feature additive: existing bots
+    # keep today's behaviour (router clamped only by the plan) until a user
+    # narrows the range. The plan ceiling is always enforced on top of these,
+    # so a per-bot ceiling can never exceed what the plan permits.
+    QUALITY_AUTO     = "auto"
+    QUALITY_NANO     = "nano"
+    QUALITY_STANDARD = "standard"
+    QUALITY_ADVANCED = "advanced"
+    QUALITY_PREMIUM  = "premium"
+    QUALITY_FLAGSHIP = "flagship"
+    QUALITY_BOUND_CHOICES = [
+        (QUALITY_AUTO,     "Automatic"),
+        (QUALITY_NANO,     "Nano AI"),
+        (QUALITY_STANDARD, "Standard AI"),
+        (QUALITY_ADVANCED, "Advanced AI"),
+        (QUALITY_PREMIUM,  "Premium AI"),
+        (QUALITY_FLAGSHIP, "Flagship AI"),
+    ]
+    minimum_quality_tier = models.CharField(
+        max_length=16,
+        choices=QUALITY_BOUND_CHOICES,
+        default=QUALITY_AUTO,
+        help_text="Lowest quality tier the router may use for this bot. "
+                  "'auto' = no floor.",
+    )
+    maximum_quality_tier = models.CharField(
+        max_length=16,
+        choices=QUALITY_BOUND_CHOICES,
+        default=QUALITY_AUTO,
+        help_text="Highest quality tier the router may use for this bot "
+                  "(still capped by the plan). 'auto' = up to the plan max.",
+    )
+
     personality = models.CharField(
         max_length=20,
         choices=PERSONALITY_CHOICES,
@@ -1041,6 +1099,15 @@ class RoutingDecision(models.Model):
     input_tokens  = models.PositiveIntegerField(default=0)
     output_tokens = models.PositiveIntegerField(default=0)
     cost_usd      = models.DecimalField(max_digits=10, decimal_places=6, default=0)
+    # Point-in-time snapshot of whether `cost_usd` was computed from a CONFIRMED
+    # provider price (AIModel.cost_verified) or an estimate. Lets the cost
+    # dashboard split confirmed vs estimated margin instead of reporting a
+    # single number that may be built on guessed unit costs. True ⇒ the unit
+    # price was unverified when this row was written.
+    cost_estimated = models.BooleanField(
+        default=False,
+        help_text="True if cost_usd was derived from an UNVERIFIED model price.",
+    )
 
     created_at = models.DateTimeField(auto_now_add=True, db_index=True)
 

@@ -39,6 +39,7 @@ from apps.billing.services.gates_service import (
     check_chatbot_usage_allowed,
     check_message_limit,
     check_model_allowed,
+    clamp_quality_bound,
     is_model_allowed,
     resolve_allowed_model,
 )
@@ -106,6 +107,16 @@ class ChatbotListCreateView(generics.ListCreateAPIView):
                 # so there's no cost leak. The only 402 from create is now the
                 # genuine chatbot-count limit, so its "limit_reached" code is
                 # finally accurate.
+                # Per-bot tier bounds (architecture §6): never persist a
+                # ceiling/floor above the plan max — clamp DOWN, same spirit as
+                # the model clamp below. Routing enforces the plan cap too, but
+                # storing a clean in-plan value keeps the saved bot honest.
+                for _f in ("minimum_quality_tier", "maximum_quality_tier"):
+                    if _f in serializer.validated_data:
+                        serializer.validated_data[_f] = clamp_quality_bound(
+                            owner, serializer.validated_data[_f]
+                        )
+
                 _m = serializer.validated_data.get("model")
                 requested = _m.api_id if _m else None
                 if requested is None or not is_model_allowed(owner, requested):
@@ -161,6 +172,13 @@ class ChatbotDetailView(generics.RetrieveUpdateDestroyAPIView):
             # keys are left untouched so we don't gate unrelated edits.
             if "model" in serializer.validated_data:
                 check_model_allowed(owner, serializer.validated_data["model"].api_id)
+            # Clamp any per-bot tier bound DOWN to the plan max (never up), so a
+            # saved bound can't advertise a tier the plan can't run.
+            for _f in ("minimum_quality_tier", "maximum_quality_tier"):
+                if _f in serializer.validated_data:
+                    serializer.validated_data[_f] = clamp_quality_bound(
+                        owner, serializer.validated_data[_f]
+                    )
         except DjangoPermissionDenied as e:
             raise PaymentRequired(str(e))
         serializer.save()
@@ -232,8 +250,12 @@ class ChatbotRestoreView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request, pk):
+        # Restore re-occupies an active slot — gate it like creation, and scope
+        # to the account (not the raw user) so team isolation holds.
+        _require_team_permission(request.user, "create")
+        owner = account_owner(request.user)
         bot = get_object_or_404(
-            Chatbot, id=pk, user=request.user, is_deleted=True
+            Chatbot, id=pk, user=owner, is_deleted=True
         )
 
         # 2) Name-collision gate (pre-check for a friendly message). Run before
@@ -241,7 +263,7 @@ class ChatbotRestoreView(APIView):
         #    holding the Subscription lock.
         clash = (
             Chatbot.objects
-            .filter(user=request.user, is_deleted=False, name=bot.name)
+            .filter(user=owner, is_deleted=False, name=bot.name)
             .exclude(pk=bot.pk)
             .exists()
         )
@@ -268,7 +290,7 @@ class ChatbotRestoreView(APIView):
         bot.is_embed_enabled = True
         try:
             with transaction.atomic():
-                check_chatbot_limit(request.user, lock=True)
+                check_chatbot_limit(owner, lock=True)
                 bot.save(update_fields=[
                     "is_deleted", "deleted_at", "is_active",
                     "is_embed_enabled", "updated_at",
@@ -306,12 +328,13 @@ class ChatbotIdentityView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def get(self, request, chatbot_id):
-        chatbot = get_object_or_404(Chatbot, id=chatbot_id, user=request.user, is_deleted=False)
+        owner = account_owner(request.user)
+        chatbot = get_object_or_404(Chatbot, id=chatbot_id, user=owner, is_deleted=False)
 
         avatars = Avatar.objects.filter(
             is_active=True,
         ).filter(
-            django_models.Q(owner__isnull=True) | django_models.Q(owner=request.user)
+            django_models.Q(owner__isnull=True) | django_models.Q(owner=owner)
         ).order_by("created_at")
 
         return Response({
@@ -332,16 +355,20 @@ class ChatbotIdentityView(APIView):
         })
 
     def post(self, request, chatbot_id):
+        # Editing identity is a mutation — gate on the member 'edit' permission
+        # and scope to the account owner (team isolation).
+        _require_team_permission(request.user, "edit")
+        owner = account_owner(request.user)
         # Trial-expired / halted users can READ identity but cannot mutate it.
         try:
-            check_can_create_or_edit_chatbot(request.user)
+            check_can_create_or_edit_chatbot(owner)
         except DjangoPermissionDenied as exc:
             return Response(
                 {"detail": str(exc), "code": "subscription_required"},
                 status=status.HTTP_402_PAYMENT_REQUIRED,
             )
 
-        chatbot = get_object_or_404(Chatbot, id=chatbot_id, user=request.user, is_deleted=False)
+        chatbot = get_object_or_404(Chatbot, id=chatbot_id, user=owner, is_deleted=False)
 
         # All identity fields are PATCH-style: only validate the ones present.
         data = request.data
@@ -479,16 +506,17 @@ class ChatbotPreviewTokenView(APIView):
         # cap. Even though preview itself doesn't increment the counter, we
         # mirror the gate the dashboard ChatbotChatView applies — both LLM
         # call paths cost money, both need the same gating.
+        owner = account_owner(request.user)
         try:
-            check_chatbot_usage_allowed(request.user)
-            check_message_limit(request.user)
+            check_chatbot_usage_allowed(owner)
+            check_message_limit(owner)
         except DjangoPermissionDenied as exc:
             return Response(
                 {"detail": str(exc), "code": "subscription_required"},
                 status=status.HTTP_402_PAYMENT_REQUIRED,
             )
 
-        chatbot = get_object_or_404(Chatbot, id=pk, user=request.user, is_deleted=False)
+        chatbot = get_object_or_404(Chatbot, id=pk, user=owner, is_deleted=False)
         return Response({
             "preview_token": make_preview_token(chatbot),
             "expires_in":    PREVIEW_TOKEN_TTL_SECONDS,

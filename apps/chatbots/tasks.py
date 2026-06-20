@@ -336,12 +336,16 @@ def log_routing_decision(message_id, perf):
         # only if quality_tier somehow isn't populated (e.g. a model row added
         # outside the seed); never errors open.
         selected_tier = ""
+        # Default to "estimated" — if we can't resolve the model row (model
+        # retired/renamed), we can't claim its price is confirmed.
+        cost_estimated = True
         if selected_model:
             ai = AIModel.objects.filter(api_id=selected_model).only(
-                "quality_tier", "min_tier",
+                "quality_tier", "min_tier", "cost_verified",
             ).first()
             if ai is not None:
                 selected_tier = (ai.quality_tier or ai.min_tier or "")
+                cost_estimated = not ai.cost_verified
 
         conv = msg.conversation
         RoutingDecision.objects.create(
@@ -357,6 +361,7 @@ def log_routing_decision(message_id, perf):
             input_tokens=int(perf.get("input_tokens") or 0),
             output_tokens=int(perf.get("output_tokens") or 0),
             cost_usd=perf.get("cost_usd") or 0,
+            cost_estimated=cost_estimated,
         )
     except Exception:
         logger.exception("log_routing_decision failed for message %s", message_id)

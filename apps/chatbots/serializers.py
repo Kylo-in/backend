@@ -147,6 +147,7 @@ class ChatbotDetailSerializer(serializers.ModelSerializer):
             "id", "name", "display_name", "description",
             "personality", "initial_greeting", "system_instructions",
             "temperature", "model", "model_display",
+            "minimum_quality_tier", "maximum_quality_tier",
             "suggested_prompts",
             "enabled_tools", "tool_config",
             "bot_mode",
@@ -221,6 +222,7 @@ class ChatbotWriteSerializer(serializers.ModelSerializer):
             "name", "display_name", "description",
             "personality", "initial_greeting", "system_instructions",
             "temperature", "model", "is_active",
+            "minimum_quality_tier", "maximum_quality_tier",
             "suggested_prompts",
             "enabled_tools", "tool_config",
             "bot_mode",
@@ -232,6 +234,34 @@ class ChatbotWriteSerializer(serializers.ModelSerializer):
         if not 0 <= value <= 1:
             raise serializers.ValidationError("Temperature must be between 0 and 1.")
         return value
+
+    def validate(self, attrs):
+        """Ensure the per-bot quality window is coherent: a concrete floor may
+        not sit above a concrete ceiling. "auto" on either side is unbounded
+        and always valid. We compare against the instance's current values on a
+        PATCH so a one-sided update is checked against the persisted other side.
+        The plan ceiling is enforced separately (clamped in the view)."""
+        from apps.billing.services.gates_service import _QUALITY_ORDER
+
+        inst = getattr(self, "instance", None)
+        floor = attrs.get(
+            "minimum_quality_tier",
+            getattr(inst, "minimum_quality_tier", "auto") if inst else "auto",
+        )
+        ceil = attrs.get(
+            "maximum_quality_tier",
+            getattr(inst, "maximum_quality_tier", "auto") if inst else "auto",
+        )
+        if (
+            floor in _QUALITY_ORDER
+            and ceil in _QUALITY_ORDER
+            and _QUALITY_ORDER.index(floor) > _QUALITY_ORDER.index(ceil)
+        ):
+            raise serializers.ValidationError(
+                {"maximum_quality_tier":
+                    "Maximum quality tier cannot be lower than the minimum."}
+            )
+        return attrs
 
     def validate_enabled_tools(self, value):
         from apps.chatbots.tools import all_tool_keys
@@ -410,7 +440,8 @@ class ChatMessageSerializer(serializers.Serializer):
     # context (preview turns aren't saved server-side). Ignored for
     # non-preview requests, which rebuild history from the DB.
     history = serializers.ListField(
-        child=serializers.DictField(), required=False, default=list
+        child=serializers.DictField(), required=False, default=list,
+        max_length=100,  # bound client-supplied transcript (memory/cost guard)
     )
 
     def validate_message(self, value):

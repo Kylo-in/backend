@@ -22,6 +22,7 @@ from .templates import (
     ContactFormUserEmail,
     TwoFAOTPEmail,
     WeeklyDigestEmail,
+    TeamInviteEmail,
 )
 
 
@@ -80,6 +81,19 @@ def send_two_fa_otp_email(email: str, otp: str, full_name: str = "") -> bool:
     return TwoFAOTPEmail().send(email, otp, full_name)
 
 
+def send_team_invite_email(
+    email: str,
+    accept_url: str,
+    workspace_name: str,
+    inviter_name: str,
+    role_label: str,
+    has_account: bool,
+) -> bool:
+    return TeamInviteEmail().send(
+        email, accept_url, workspace_name, inviter_name, role_label, has_account
+    )
+
+
 def send_weekly_digest_email(
     email: str,
     full_name: str,
@@ -104,4 +118,5 @@ __all__ = [
     "send_contact_form_user_confirmation",
     "send_two_fa_otp_email",
     "send_weekly_digest_email",
+    "send_team_invite_email",
 ]
