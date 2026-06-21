@@ -208,6 +208,7 @@ def create_upgrade_order(subscription: Subscription, target_plan: Plan) -> dict:
         period_end=period_end,
         subtotal_inr=p["subtotal_inr"],
         status=Invoice.STATUS_DRAFT,
+        source=Invoice.SOURCE_UPGRADE,
     )
 
     return {
@@ -389,9 +390,15 @@ def finalize_upgrade(
             status=Invoice.STATUS_DRAFT,
         ).order_by("-created_at").first()
         if draft:
-            draft.payment    = payment
-            draft.status     = Invoice.STATUS_PAID
-            draft.save(update_fields=["payment", "status", "updated_at"])
+            draft.payment             = payment
+            draft.status              = Invoice.STATUS_PAID
+            # Stamp the charge-scoped key + source so the reconciler treats this
+            # proration as already-invoiced and never re-issues it.
+            draft.razorpay_payment_id = razorpay_payment_id
+            draft.source              = Invoice.SOURCE_UPGRADE
+            draft.save(update_fields=[
+                "payment", "status", "razorpay_payment_id", "source", "updated_at",
+            ])
             payment.amount_inr = draft.total_inr
             payment.save(update_fields=["amount_inr"])
 

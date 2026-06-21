@@ -428,6 +428,15 @@ CELERY_BEAT_SCHEDULE = {
         "schedule": crontab(minute=20),
         "options": {"queue": "celery"},
     },
+    # Invoice reconciliation — backfill GST invoices for paid subscription
+    # charges whose `subscription.charged` webhook never arrived. Every 15 min;
+    # a self-lock prevents overlapping sweeps. If this regularly reconciles
+    # anything, the live Razorpay webhook is missing deliveries.
+    "reconcile-invoices-every-15-minutes": {
+        "task": "billing.reconcile_invoices",
+        "schedule": crontab(minute="*/15"),
+        "options": {"queue": "celery"},
+    },
 }
 
 

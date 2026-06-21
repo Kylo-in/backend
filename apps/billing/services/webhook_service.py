@@ -24,23 +24,42 @@ logger = logging.getLogger(__name__)
 # Lifecycle handlers — flip Subscription.status based on Razorpay events
 # ─────────────────────────────────────────────────────────────────────────────
 
-def handle_charged(event: dict) -> bool:
+def apply_subscription_charge(
+    sub_entity: dict,
+    pay_entity: dict,
+    *,
+    event_type: str,
+    source: str,
+    raw_payload: dict | None = None,
+    reset_usage: bool = True,
+) -> bool:
     """
-    subscription.charged — payment captured for a billing period.
+    Shared core for "a subscription charge succeeded": advance the period,
+    activate, record the Payment, (optionally) reset usage, and issue the GST
+    invoice.
 
-    Actions:
-      - Status → active (clears past_due / halted)
-      - Advance current_period_start / _end
-      - Reset usage counter for the new period
-      - Apply any pending plan swap (deferred downgrade)
-      - Reset dunning retry counter
-      - Write Payment row for accounting
+    Called by BOTH the webhook (`handle_charged`) and the reconciliation sweep
+    (`reconcile_service`), so a missed webhook replayed from Razorpay produces
+    the same financial records as the webhook path. Idempotent throughout:
+      - Payment is get_or_create on the unique razorpay_payment_id.
+      - issue_invoice dedupes on that same payment id.
+
+    `reset_usage`: the webhook treats a charge as the start of a fresh billing
+    period and zeroes the usage meter. The reconciler runs LATE (minutes/hours
+    after the charge the webhook missed), by which point the customer has
+    legitimately used this period's quota — so it passes reset_usage=False to
+    avoid wiping a live counter. It only backfills the Payment + Invoice and
+    corrects the period/status, which are idempotent.
+
+    `sub_entity` must carry: id, current_start, current_end.
+    `pay_entity` must carry: id, amount (paise). status is optional.
+    Returns True when it took action. Raises (so the webhook 500s and Razorpay
+    retries) on any hard failure.
     """
+    from decimal import Decimal as D
+
     from apps.billing.models import Payment, Subscription, UsageTracker
-
-    payload    = event["payload"]
-    sub_entity = payload["subscription"]["entity"]
-    pay_entity = payload["payment"]["entity"]
+    from apps.billing.services.invoice_service import issue_invoice, to_ist_date
 
     with transaction.atomic():
         subscription = Subscription.objects.select_for_update().get(
@@ -81,36 +100,84 @@ def handle_charged(event: dict) -> bool:
             "updated_at",
         ])
 
-        payment = Payment.objects.create(
-            subscription=subscription,
+        # get_or_create (not create) so the webhook and the reconciler can't
+        # both insert the same capture — razorpay_payment_id is unique and an
+        # unconditional create would IntegrityError on the second path.
+        payment, _ = Payment.objects.get_or_create(
             razorpay_payment_id=pay_entity["id"],
-            amount_inr=Decimal(pay_entity["amount"]) / Decimal(100),
-            status=pay_entity["status"],
-            event_type=event["event"],
-            raw_payload=event,
-        )
-
-        # Reset monthly usage counter on each new billing period
-        UsageTracker.objects.update_or_create(
-            user=subscription.user,
             defaults={
-                "messages_used": 0,
-                "period_start":  subscription.current_period_start.date(),
+                "subscription": subscription,
+                "amount_inr":   D(pay_entity["amount"]) / D(100),
+                "status":       pay_entity.get("status", "captured"),
+                "event_type":   event_type,
+                "raw_payload":  raw_payload if raw_payload is not None else {
+                    "subscription": sub_entity,
+                    "payment":      pay_entity,
+                    "source":       source,
+                },
             },
         )
 
-        # Issue GST tax invoice for the period that just got paid. Wrapped
-        # in the same transaction so a numbering glitch rolls the whole
-        # event back — Razorpay will retry, WebhookEvent.status flips to
-        # failed for support visibility.
-        from apps.billing.services.invoice_service import issue_invoice
-        issue_invoice(
+        # Reset monthly usage counter on each new billing period. Skipped on
+        # the reconciler path (reset_usage=False) so a late replay doesn't wipe
+        # usage the customer has already accrued this period.
+        if reset_usage:
+            UsageTracker.objects.update_or_create(
+                user=subscription.user,
+                defaults={
+                    "messages_used": 0,
+                    "period_start":  subscription.current_period_start.date(),
+                },
+            )
+
+        # Issue GST tax invoice for the period that just got paid. Wrapped in
+        # the same transaction so a numbering glitch rolls the whole event back
+        # — Razorpay retries, WebhookEvent.status flips to failed for support.
+        # Period dates in IST so fiscal-year allocation is correct at the
+        # Mar/Apr seam.
+        invoice = issue_invoice(
             subscription,
-            period_start=subscription.current_period_start.date(),
-            period_end=subscription.current_period_end.date(),
+            period_start=to_ist_date(subscription.current_period_start),
+            period_end=to_ist_date(subscription.current_period_end),
             payment=payment,
+            razorpay_payment_id=pay_entity["id"],
+            source=source,
         )
+
+        # Soft reconciliation check: the tax invoice total should equal what
+        # Razorpay actually captured. It currently can diverge (plan prices are
+        # GST-exclusive in the UI but the Razorpay plan amount is seeded without
+        # adding GST — see seed_plans). Don't block the charge; surface it for
+        # finance instead of silently mis-stating tax.
+        captured = (D(pay_entity["amount"]) / D(100)).quantize(D("0.01"))
+        if invoice.total_inr != captured:
+            logger.warning(
+                "Invoice %s total ₹%s != captured ₹%s (sub %s, source %s) — "
+                "GST inclusive/exclusive mismatch; finance to reconcile.",
+                invoice.invoice_number, invoice.total_inr, captured,
+                subscription.id, source,
+            )
     return True
+
+
+def handle_charged(event: dict) -> bool:
+    """
+    subscription.charged — payment captured for a billing period.
+
+    Thin wrapper over `apply_subscription_charge` (the reconciler shares that
+    core). Actions: activate, advance period, reset usage, apply any pending
+    downgrade, reset dunning, write Payment + GST invoice.
+    """
+    from apps.billing.models import Invoice
+
+    payload = event["payload"]
+    return apply_subscription_charge(
+        payload["subscription"]["entity"],
+        payload["payment"]["entity"],
+        event_type=event["event"],
+        source=Invoice.SOURCE_WEBHOOK,
+        raw_payload=event,
+    )
 
 
 def handle_pending(event: dict) -> bool:

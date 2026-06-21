@@ -93,6 +93,11 @@ class TrialCounterAdvancesTest(TestCase):
         )
         # Touching the gate auto-creates the Subscription row.
         self.sub = get_subscription(self.user)
+        # get_subscription now lands new users on the active Free plan (the
+        # 7-day trial was retired). This suite exercises the still-live legacy
+        # trial counter, so put the row into trial state explicitly.
+        self.sub.status = Subscription.STATUS_TRIAL
+        self.sub.save(update_fields=["status"])
         # Defensive — confirm we're in the state we expect.
         self.assertEqual(self.sub.status, Subscription.STATUS_TRIAL)
         self.assertEqual(self.sub.trial_messages_used, 0)
@@ -958,6 +963,12 @@ class FinalizeUpgradeTest(TestCase):
         sub, growth = self._arrange()
         mock_client.return_value.subscription.cancel.return_value = {"status": "cancelled"}
         mock_client.return_value.subscription.create.return_value = {"id": "sub_new_abc"}
+        # finalize_upgrade re-fetches the order to bind payment→plan (anti
+        # bait-and-switch). Mock it as paid, with notes matching this upgrade.
+        mock_client.return_value.order.fetch.return_value = {
+            "status": "paid",
+            "notes": {"subscription_id": str(sub.id), "new_plan_id": str(growth.id)},
+        }
 
         finalize_upgrade(
             sub, growth,
@@ -994,6 +1005,10 @@ class FinalizeUpgradeTest(TestCase):
         sub, growth = self._arrange()
         mock_client.return_value.subscription.cancel.return_value = {}
         mock_client.return_value.subscription.create.return_value = {"id": "sub_new_abc"}
+        mock_client.return_value.order.fetch.return_value = {
+            "status": "paid",
+            "notes": {"subscription_id": str(sub.id), "new_plan_id": str(growth.id)},
+        }
 
         finalize_upgrade(
             sub, growth,
@@ -1245,3 +1260,222 @@ class InvoiceEndpointsTest(TestCase):
         anon = APIClient()
         resp = anon.get(reverse("billing-invoice-pdf", args=[self.invoice.id]))
         self.assertIn(resp.status_code, (401, 403))
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Charge-scoped idempotency (R1/R4 fixes)
+# ─────────────────────────────────────────────────────────────────────────────
+
+@override_settings(KYLO_STATE_CODE="MH", INVOICE_NUMBER_PREFIX="KYL")
+class ChargeScopedIdempotencyTest(TestCase):
+    """issue_invoice must dedupe on the Razorpay payment id, not the period."""
+
+    def setUp(self):
+        # get_subscription() needs an active free/trial plan to land new users on.
+        Plan.objects.create(
+            name="free", version=1, display_name="Free",
+            price_inr="0.00", is_free=True,
+        )
+        self.plan = Plan.objects.create(
+            name="growth_v1", version=1, display_name="Growth",
+            price_inr="4999.00", sort_order=2, gst_rate=Decimal("18.00"),
+        )
+        self.user = User.objects.create_user(email="idem@example.com", password="x")
+        self.sub = get_subscription(self.user)
+        self.sub.plan = self.plan
+        self.sub.status = Subscription.STATUS_ACTIVE
+        self.sub.billing_state_code = "MH"
+        self.sub.save()
+
+    def test_same_payment_id_dedupes_across_different_periods(self):
+        a = issue_invoice(
+            self.sub, period_start=date(2026, 6, 1), period_end=date(2026, 6, 30),
+            razorpay_payment_id="pay_X", source=Invoice.SOURCE_WEBHOOK,
+        )
+        # Same capture, different period dates (e.g. verify-defensive vs the
+        # real Razorpay boundaries) must NOT mint a second invoice.
+        b = issue_invoice(
+            self.sub, period_start=date(2026, 7, 1), period_end=date(2026, 7, 31),
+            razorpay_payment_id="pay_X", source=Invoice.SOURCE_RECONCILER,
+        )
+        self.assertEqual(a.id, b.id)
+        self.assertEqual(Invoice.objects.count(), 1)
+        # Only one gapless number was consumed for the FY.
+        self.assertEqual(
+            InvoiceCounter.objects.get(fiscal_year="2026-27").last_number, 1
+        )
+
+    def test_payment_id_derived_from_payment_object(self):
+        p = Payment.objects.create(
+            subscription=self.sub, razorpay_payment_id="pay_Y",
+            amount_inr=Decimal("5898.82"), status="captured",
+            event_type="subscription.charged", raw_payload={},
+        )
+        a = issue_invoice(
+            self.sub, period_start=date(2026, 6, 1), period_end=date(2026, 6, 30),
+            payment=p,
+        )
+        self.assertEqual(a.razorpay_payment_id, "pay_Y")
+        self.assertEqual(a.status, Invoice.STATUS_PAID)
+        # Re-issue for the same payment (different period) is a no-op.
+        b = issue_invoice(
+            self.sub, period_start=date(2026, 8, 1), period_end=date(2026, 8, 31),
+            payment=p,
+        )
+        self.assertEqual(a.id, b.id)
+        self.assertEqual(Invoice.objects.count(), 1)
+
+    def test_distinct_payments_get_distinct_invoices(self):
+        a = issue_invoice(
+            self.sub, period_start=date(2026, 6, 1), period_end=date(2026, 6, 30),
+            razorpay_payment_id="pay_A",
+        )
+        b = issue_invoice(
+            self.sub, period_start=date(2026, 7, 1), period_end=date(2026, 7, 31),
+            razorpay_payment_id="pay_B",
+        )
+        self.assertNotEqual(a.id, b.id)
+        self.assertEqual(Invoice.objects.count(), 2)
+        self.assertEqual(
+            InvoiceCounter.objects.get(fiscal_year="2026-27").last_number, 2
+        )
+
+    def test_unpaid_draft_still_dedupes_on_period(self):
+        a = issue_invoice(
+            self.sub, period_start=date(2026, 6, 1), period_end=date(2026, 6, 30),
+            subtotal_inr=Decimal("100.00"), status=Invoice.STATUS_DRAFT,
+            source=Invoice.SOURCE_UPGRADE,
+        )
+        b = issue_invoice(
+            self.sub, period_start=date(2026, 6, 1), period_end=date(2026, 6, 30),
+            subtotal_inr=Decimal("100.00"), status=Invoice.STATUS_DRAFT,
+            source=Invoice.SOURCE_UPGRADE,
+        )
+        self.assertEqual(a.id, b.id)
+        self.assertEqual(Invoice.objects.count(), 1)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Reconciliation sweep (replay backstop for missed webhooks)
+# ─────────────────────────────────────────────────────────────────────────────
+
+@override_settings(KYLO_STATE_CODE="MH", INVOICE_NUMBER_PREFIX="KYL")
+class ReconcileSweepTest(TestCase):
+    def setUp(self):
+        from datetime import datetime, timedelta, timezone as dt_tz
+
+        # get_subscription() needs an active free plan to land new users on.
+        self.free_plan = Plan.objects.create(
+            name="free", version=1, display_name="Free",
+            price_inr="0.00", is_free=True,
+        )
+        self.paid_plan = Plan.objects.create(
+            name="growth_v1", version=1, display_name="Growth",
+            price_inr="4999.00", sort_order=2, gst_rate=Decimal("18.00"),
+            razorpay_plan_id="plan_growth",
+        )
+        self.user = User.objects.create_user(email="rec@example.com", password="x")
+        self.sub = get_subscription(self.user)
+        self.sub.plan = self.paid_plan
+        self.sub.status = Subscription.STATUS_ACTIVE
+        self.sub.billing_state_code = "MH"
+        self.sub.razorpay_subscription_id = "sub_RP1"
+        self.sub.current_period_start = timezone.now()
+        self.sub.current_period_end = timezone.now() + timedelta(days=30)
+        self.sub.save()
+
+        self.cs = int(datetime(2026, 6, 1, 12, 0, tzinfo=dt_tz.utc).timestamp())
+        self.ce = int(datetime(2026, 7, 1, 12, 0, tzinfo=dt_tz.utc).timestamp())
+
+    def _fake_client(self, payment_id="pay_RP1", amount=589882):
+        client = mock.Mock()
+        client.invoice.all.return_value = {
+            "items": [{"status": "paid", "payment_id": payment_id, "amount": amount}]
+        }
+        client.subscription.fetch.return_value = {
+            "id": "sub_RP1", "current_start": self.cs, "current_end": self.ce,
+        }
+        return client
+
+    def test_reconcile_issues_missing_invoice(self):
+        # The user has accrued usage this period — it must survive reconcile.
+        UsageTracker.objects.create(
+            user=self.user, period_start=date(2026, 6, 1), messages_used=10,
+        )
+        from apps.billing.services import reconcile_service
+
+        with mock.patch.object(reconcile_service, "get_client",
+                               return_value=self._fake_client()):
+            summary = reconcile_service.reconcile_all()
+
+        self.assertEqual(summary["reconciled"], 1)
+        inv = Invoice.objects.get()
+        self.assertEqual(inv.razorpay_payment_id, "pay_RP1")
+        self.assertEqual(inv.source, Invoice.SOURCE_RECONCILER)
+        self.assertTrue(Payment.objects.filter(razorpay_payment_id="pay_RP1").exists())
+        # Usage NOT wiped by the late replay.
+        self.assertEqual(
+            UsageTracker.objects.get(user=self.user).messages_used, 10
+        )
+
+    def test_reconcile_is_idempotent(self):
+        from apps.billing.services import reconcile_service
+
+        with mock.patch.object(reconcile_service, "get_client",
+                               return_value=self._fake_client()):
+            reconcile_service.reconcile_all()
+            second = reconcile_service.reconcile_all()
+
+        self.assertEqual(second["reconciled"], 0)
+        self.assertEqual(Invoice.objects.count(), 1)
+
+    def test_webhook_then_reconcile_no_duplicate(self):
+        from apps.billing.services import reconcile_service
+        from apps.billing.services.webhook_service import apply_subscription_charge
+
+        # Webhook lands first.
+        apply_subscription_charge(
+            {"id": "sub_RP1", "current_start": self.cs, "current_end": self.ce},
+            {"id": "pay_RP1", "amount": 589882, "status": "captured"},
+            event_type="subscription.charged", source=Invoice.SOURCE_WEBHOOK,
+        )
+        self.assertEqual(Invoice.objects.count(), 1)
+
+        # Sweep runs later and must not duplicate.
+        with mock.patch.object(reconcile_service, "get_client",
+                               return_value=self._fake_client()):
+            summary = reconcile_service.reconcile_all()
+
+        self.assertEqual(summary["reconciled"], 0)
+        self.assertEqual(Invoice.objects.count(), 1)
+        self.assertEqual(Invoice.objects.get().source, Invoice.SOURCE_WEBHOOK)
+
+    def test_candidate_subscriptions_excludes_non_billable(self):
+        from apps.billing.services.reconcile_service import candidate_subscriptions
+
+        # self.free_plan already exists from setUp; just add a trial plan.
+        trial_plan = Plan.objects.create(
+            name="trial", version=1, display_name="Trial", price_inr="0.00",
+            is_trial=True,
+        )
+
+        def _mk(email, plan, status, rp_id):
+            u = User.objects.create_user(email=email, password="x")
+            s = get_subscription(u)
+            s.plan = plan
+            s.status = status
+            s.razorpay_subscription_id = rp_id
+            s.save()
+            return s
+
+        free_sub    = _mk("f@e.com", self.free_plan, Subscription.STATUS_ACTIVE, "sub_f")
+        trial_sub   = _mk("t@e.com", trial_plan, Subscription.STATUS_TRIAL, "sub_t")
+        pending_sub = _mk("p@e.com", self.paid_plan, Subscription.STATUS_PENDING, "sub_p")
+        no_rp_sub   = _mk("n@e.com", self.paid_plan, Subscription.STATUS_ACTIVE, "")
+
+        ids = set(candidate_subscriptions().values_list("id", flat=True))
+        self.assertIn(self.sub.id, ids)              # paid + active + rp id
+        self.assertNotIn(free_sub.id, ids)
+        self.assertNotIn(trial_sub.id, ids)
+        self.assertNotIn(pending_sub.id, ids)
+        self.assertNotIn(no_rp_sub.id, ids)

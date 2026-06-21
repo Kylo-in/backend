@@ -170,3 +170,35 @@ def render_invoice_pdf(invoice_id: int) -> str:
     # adds an Invoice signal handler.
     Invoice.objects.filter(id=invoice.id).update(pdf_url=public_url)
     return public_url
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Invoice reconciliation sweep (backstop for missed subscription.charged hooks)
+# ─────────────────────────────────────────────────────────────────────────────
+
+@shared_task(name="billing.reconcile_invoices")
+def reconcile_invoices(limit: int | None = None, dry_run: bool = False) -> dict:
+    """
+    Periodic backstop: issue GST invoices for paid subscription charges whose
+    webhook never landed. Replays the real Razorpay charge through the same
+    handler the webhook uses (see reconcile_service).
+
+    Self-locking via the cache: if a previous sweep is still running we skip,
+    so a slow run can't stack with the next beat tick. The lock auto-expires so
+    a crashed worker can't wedge the schedule. No autoretry — the next 15-min
+    tick is the retry.
+    """
+    from django.core.cache import cache
+
+    from apps.billing.services.reconcile_service import DEFAULT_LIMIT, reconcile_all
+
+    lock_id = "billing:reconcile_invoices:lock"
+    # cache.add is atomic on Redis — returns False if the key already exists.
+    if not cache.add(lock_id, "1", timeout=10 * 60):
+        logger.info("reconcile_invoices: a sweep is already running — skipping this tick")
+        return {"skipped_locked": True}
+
+    try:
+        return reconcile_all(limit=limit or DEFAULT_LIMIT, dry_run=dry_run)
+    finally:
+        cache.delete(lock_id)

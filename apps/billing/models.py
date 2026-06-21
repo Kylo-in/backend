@@ -465,12 +465,37 @@ class Invoice(models.Model):
         (STATUS_REFUNDED, "Refunded"),
     ]
 
+    # Where this invoice was issued from — audit trail so a silently-broken
+    # webhook is detectable (if `reconciler` rows start appearing, the live
+    # webhook isn't landing). Blank for legacy rows issued before this field.
+    SOURCE_WEBHOOK    = "webhook"      # subscription.charged handler (primary)
+    SOURCE_RECONCILER = "reconciler"   # periodic sweep replayed a missed charge
+    SOURCE_BACKFILL   = "backfill"     # one-shot management command
+    SOURCE_UPGRADE    = "upgrade"      # proration draft / finalize
+    SOURCE_CHOICES = [
+        (SOURCE_WEBHOOK,    "Webhook"),
+        (SOURCE_RECONCILER, "Reconciler"),
+        (SOURCE_BACKFILL,   "Backfill"),
+        (SOURCE_UPGRADE,    "Upgrade"),
+    ]
+
     subscription   = models.ForeignKey(
         Subscription, on_delete=models.PROTECT, related_name="invoices",
     )
     payment        = models.ForeignKey(
         "Payment", on_delete=models.SET_NULL, null=True, blank=True,
         related_name="invoices",
+    )
+
+    # Charge-scoped idempotency key. The Razorpay payment id that paid for this
+    # invoice. This is the durable dedupe key (one capture → one tax invoice):
+    # the webhook, the verify path and the reconciler can all race for the same
+    # charge, and the partial-unique constraint below guarantees only one
+    # Invoice wins. Blank for unpaid DRAFT proration holds (which still dedupe
+    # on the period natural key) and for legacy rows.
+    razorpay_payment_id = models.CharField(max_length=100, blank=True, db_index=True)
+    source              = models.CharField(
+        max_length=20, choices=SOURCE_CHOICES, blank=True, default="",
     )
 
     # Numbering. Composite of fiscal year + counter, e.g. "KYL/2026-27/000123".
@@ -508,6 +533,16 @@ class Invoice(models.Model):
         indexes = [
             models.Index(fields=["subscription", "issued_at"]),
             models.Index(fields=["status"]),
+        ]
+        constraints = [
+            # One paid capture maps to exactly one tax invoice. Partial (only
+            # non-blank ids) so the many blank-id rows — unpaid drafts and
+            # legacy invoices — are not forced unique against each other.
+            models.UniqueConstraint(
+                fields=["razorpay_payment_id"],
+                condition=models.Q(razorpay_payment_id__gt=""),
+                name="uniq_invoice_razorpay_payment_id_nonblank",
+            ),
         ]
 
     def __str__(self):
