@@ -26,6 +26,7 @@ class BaseEmailService:
         self.template: KyloEmailTemplate = create_kylo_email_template(
             brand_name="Kylo",
             logo_url=getattr(settings, "EMAIL_LOGO_URL", "") or None,
+            logo_url_dark=getattr(settings, "EMAIL_LOGO_URL_DARK", "") or None,
             support_email=getattr(settings, "SUPPORT_EMAIL", "support@kylo.com"),
             social_links=getattr(settings, "SOCIAL_LINKS", None),
             company_address=getattr(settings, "COMPANY_ADDRESS", None),

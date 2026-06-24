@@ -15,6 +15,12 @@ from pgvector.django import CosineDistance
 
 logger = logging.getLogger(__name__)
 openai.api_key = settings.OPENAI_API_KEY
+# Cap every OpenAI request so a slow or stalled call can't pin a web thread for
+# the SDK's 10-minute default — the #1 way chat exhausts the web tier under
+# load. Applies to all completions calls below (for streaming it's the
+# per-read timeout). Two retries smooth over transient 5xx/timeouts. Tunable.
+openai.timeout = float(getattr(settings, "OPENAI_TIMEOUT", 90))
+openai.max_retries = int(getattr(settings, "OPENAI_MAX_RETRIES", 2))
 
 
 # ----------------------------------------------------------
@@ -726,6 +732,7 @@ class ChatbotService:
         conversation_history: Optional[List[Dict]] = None,
         stream: bool = False,
         conversation=None,
+        on_delta=None,
     ) -> Dict:
         """
         Generate chatbot response using RAG.
@@ -798,15 +805,23 @@ class ChatbotService:
             # ── Retrieval-first tier routing (architecture §5) ──────────────
             # Map match strength → desired tier, then route to the cheapest
             # in-plan model for that tier (clamped to the plan ceiling — a
-            # Standard-only plan never escalates). Nothing relevant ⇒ don't pay
-            # up just to say "I don't know"; stay on Standard.
+            # Standard-only plan never escalates).
+            #
+            # LATENCY-FIRST (2026-06): a strong OR decent match (top_sim ≥ WEAK)
+            # answers on the fast Standard model — escalating these just added
+            # ~5s for no quality gain, and the old [FLOOR, STRONG) escalation band
+            # caught the majority of real queries, so most replies were slow. Only
+            # genuinely borderline retrieval (FLOOR ≤ top_sim < WEAK), where a
+            # stronger reasoner can sometimes bridge a small gap, steps up one
+            # tier to Advanced. We never jump to Premium on weak retrieval (a
+            # smarter model can't invent context that wasn't retrieved) and never
+            # on the no-match floor (fast, graceful "I don't have that"). To make
+            # routing fully flat/fastest, set KYLO_SIM_WEAK == KYLO_SIM_FLOOR.
             low_confidence = (not chunks) or (top_sim < ChatbotService.SIM_FLOOR)
-            if top_sim >= ChatbotService.SIM_STRONG:
+            if top_sim >= ChatbotService.SIM_WEAK:
                 desired_tier = "standard"
-            elif top_sim >= ChatbotService.SIM_WEAK:
-                desired_tier = "advanced"
             elif top_sim >= ChatbotService.SIM_FLOOR:
-                desired_tier = "premium"
+                desired_tier = "advanced"
             else:
                 desired_tier = "standard"
             # Per-bot tier window (architecture §6): clamp the retrieval-derived
@@ -876,28 +891,88 @@ class ChatbotService:
 
             llm_start = time.perf_counter()
 
-            @sync_to_async
-            def _call_openai():
-                return openai.chat.completions.create(
-                    model=model,
-                    messages=messages,
-                    **_completion_params(model, temperature=chatbot.temperature, max_tokens=800),
-                )
+            answer = None
+            usage = None
+            if on_delta is not None:
+                # ── Live-streaming generation (widget typing relay) ───────────
+                # When a caller passes on_delta, generate with stream=True and
+                # push the growing text to the callback as tokens arrive, while
+                # STILL returning the same structured result below. include_usage
+                # asks OpenAI for a final usage chunk so cost/perf stay exact; if
+                # a model omits it we fall back to a token estimate. If anything
+                # in the streaming path fails, we drop to the normal call below —
+                # streaming must never cost the visitor their reply.
+                try:
+                    @sync_to_async
+                    def _call_openai_streaming():
+                        return openai.chat.completions.create(
+                            model=model,
+                            messages=messages,
+                            stream=True,
+                            stream_options={"include_usage": True},
+                            **_completion_params(model, temperature=chatbot.temperature, max_tokens=800),
+                        )
 
-            response = await _call_openai()
+                    stream_resp = await _call_openai_streaming()
+                    parts: List[str] = []
+                    last_emit = 0.0
+                    for event in stream_resp:
+                        if getattr(event, "usage", None):
+                            usage = event.usage
+                        if not getattr(event, "choices", None):
+                            continue
+                        piece = getattr(event.choices[0].delta, "content", None)
+                        if piece:
+                            parts.append(piece)
+                            now = time.perf_counter()
+                            if now - last_emit >= 0.10:   # throttle relay writes
+                                last_emit = now
+                                try:
+                                    on_delta("".join(parts))
+                                except Exception:
+                                    pass
+                    answer = "".join(parts)
+                    try:
+                        on_delta(answer)   # final flush so the last tokens always land
+                    except Exception:
+                        pass
+                except Exception as stream_exc:
+                    logger.warning(
+                        "Streaming generation failed (%s) — falling back to non-streaming.",
+                        stream_exc,
+                    )
+                    answer = None
+                    usage = None
+
+            if answer is None:
+                @sync_to_async
+                def _call_openai():
+                    return openai.chat.completions.create(
+                        model=model,
+                        messages=messages,
+                        **_completion_params(model, temperature=chatbot.temperature, max_tokens=800),
+                    )
+
+                response = await _call_openai()
+                answer = response.choices[0].message.content
+                usage  = response.usage
+
             llm_latency = time.perf_counter() - llm_start
 
             # ── Extract answer ───────────────────────────────────────────────
-            answer  = response.choices[0].message.content
             # Don't attach sources to a low-confidence "I don't have that" reply
             # — the retrieved chunks weren't actually used to answer.
             sources = [] if low_confidence else ChatbotService.extract_citations(chunks)
 
-            # ── Token usage (exact, from OpenAI response) ────────────────────
-            usage            = response.usage
-            prompt_tokens    = usage.prompt_tokens
-            completion_tokens = usage.completion_tokens
-            total_tokens     = usage.total_tokens
+            # ── Token usage (exact when OpenAI returns it; estimate otherwise) ─
+            if usage is not None:
+                prompt_tokens     = usage.prompt_tokens
+                completion_tokens = usage.completion_tokens
+                total_tokens      = usage.total_tokens
+            else:
+                prompt_tokens     = estimated_prompt_tokens
+                completion_tokens = ChatbotService._token_count(answer, model)
+                total_tokens      = prompt_tokens + completion_tokens
             cost             = _estimate_cost(model, prompt_tokens, completion_tokens)
 
             total_latency = time.perf_counter() - start_time

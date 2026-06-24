@@ -989,26 +989,26 @@ class InvoicePdfView(APIView):
 
         filename = invoice.invoice_number.replace("/", "_") + ".pdf"
 
-        # S3 / presigned (absolute) URLs are public + time-limited — send the
-        # client straight there.
-        if invoice.pdf_url.startswith(("http://", "https://")):
-            return HttpResponseRedirect(invoice.pdf_url)
+        # Stream the bytes through this authenticated, same-origin endpoint —
+        # regardless of backend (local disk OR S3). Streaming (rather than
+        # redirecting to a presigned S3 URL) is what makes the frontend's blob
+        # download work: a cross-origin redirect to a private bucket fails CORS
+        # in the browser (Origin: null). It also sidesteps presigned-URL expiry
+        # and the URLField length limit entirely.
+        import io
+        from apps.billing.services.pdf_storage import read_pdf_bytes
 
-        # Local storage: stream the bytes through this authed endpoint. The
-        # object key mirrors how pdf_storage.save_invoice_pdf names files
-        # (invoice number with "/" → "_", under invoices/).
-        object_key = f"invoices/{filename}"
-        if default_storage.exists(object_key):
-            return FileResponse(
-                default_storage.open(object_key, "rb"),
-                as_attachment=True,
-                filename=filename,
-                content_type="application/pdf",
+        data = read_pdf_bytes(invoice.invoice_number)
+        if data is None:
+            return Response(
+                {"detail": "Invoice PDF is not ready yet. Try again in a moment."},
+                status=status.HTTP_202_ACCEPTED,
             )
-
-        return Response(
-            {"detail": "Invoice PDF is not ready yet. Try again in a moment."},
-            status=status.HTTP_202_ACCEPTED,
+        return FileResponse(
+            io.BytesIO(data),
+            as_attachment=True,
+            filename=filename,
+            content_type="application/pdf",
         )
 
 

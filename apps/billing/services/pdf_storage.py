@@ -51,6 +51,51 @@ def save_invoice_pdf(invoice_number: str, pdf_bytes: bytes) -> Tuple[str, str]:
     return _save_local(object_key, pdf_bytes)
 
 
+def read_pdf_bytes(invoice_number: str) -> bytes | None:
+    """
+    Read a stored invoice PDF's bytes from the active backend (S3 or local).
+
+    Used by the download view to STREAM the PDF through the authenticated,
+    same-origin endpoint. A redirect to a private-bucket presigned URL fails
+    CORS in the browser (Origin: null), so we serve the bytes ourselves. Returns
+    None if the object isn't there yet.
+    """
+    safe_name = invoice_number.replace("/", "_") + ".pdf"
+    object_key = f"invoices/{safe_name}"
+    backend = getattr(settings, "INVOICE_STORAGE", "local")
+    if backend == "s3":
+        try:
+            obj = _s3_client().get_object(
+                Bucket=settings.INVOICE_S3_BUCKET, Key=object_key
+            )
+            return obj["Body"].read()
+        except Exception as exc:
+            logger.warning("Could not read invoice %s from S3: %s", invoice_number, exc)
+            return None
+    if default_storage.exists(object_key):
+        with default_storage.open(object_key, "rb") as fh:
+            return fh.read()
+    return None
+
+
+def presigned_url(invoice_number: str, expires: int = 3600) -> str:
+    """
+    Mint a FRESH presigned GET URL for an already-stored invoice PDF on S3.
+
+    The URL saved on Invoice.pdf_url at render time expires after 7 days, so the
+    download view calls this on every request to hand out a fresh, short-lived
+    link instead of redirecting to a stale one. Raises if S3 isn't configured.
+    """
+    safe_name = invoice_number.replace("/", "_") + ".pdf"
+    object_key = f"invoices/{safe_name}"
+    client = _s3_client()
+    return client.generate_presigned_url(
+        "get_object",
+        Params={"Bucket": settings.INVOICE_S3_BUCKET, "Key": object_key},
+        ExpiresIn=expires,
+    )
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Local filesystem backend (dev)
 # ─────────────────────────────────────────────────────────────────────────────
@@ -83,13 +128,15 @@ def _s3_client():
     """
     import boto3
 
-    kwargs = {
-        "region_name":           settings.INVOICE_S3_REGION,
-        "aws_access_key_id":     settings.INVOICE_S3_ACCESS_KEY,
-        "aws_secret_access_key": settings.INVOICE_S3_SECRET_KEY,
-    }
-    # `endpoint_url` is the magic that points boto3 at E2E EOS / R2 / MinIO
-    # instead of real AWS. Empty string falls back to AWS proper.
+    kwargs = {"region_name": settings.INVOICE_S3_REGION}
+    # Use dedicated invoice-S3 credentials if provided; otherwise leave them out
+    # so boto3 falls back to its default chain — which picks up AWS_ACCESS_KEY_ID
+    # / AWS_SECRET_ACCESS_KEY from the env. That means a single AWS user used for
+    # both SES and S3 only needs its key set ONCE (no duplicate INVOICE_S3_* vars).
+    if settings.INVOICE_S3_ACCESS_KEY and settings.INVOICE_S3_SECRET_KEY:
+        kwargs["aws_access_key_id"] = settings.INVOICE_S3_ACCESS_KEY
+        kwargs["aws_secret_access_key"] = settings.INVOICE_S3_SECRET_KEY
+    # `endpoint_url` points boto3 at E2E EOS / R2 / MinIO instead of real AWS.
     if settings.INVOICE_S3_ENDPOINT:
         kwargs["endpoint_url"] = settings.INVOICE_S3_ENDPOINT
     return boto3.client("s3", **kwargs)
@@ -113,13 +160,15 @@ def _save_s3(object_key: str, pdf_bytes: bytes) -> Tuple[str, str]:
         CacheControl="public, max-age=31536000, immutable",
     )
 
-    # 7-day presigned URL. Long enough for a customer to bookmark, short
-    # enough that a leaked link expires before becoming a problem. The view
-    # layer can mint a fresh one on demand if a stale one is hit.
-    public_url = client.generate_presigned_url(
-        "get_object",
-        Params={"Bucket": bucket, "Key": object_key},
-        ExpiresIn=7 * 24 * 3600,
-    )
+    # Store a SHORT, stable object URL (not a presigned one) as Invoice.pdf_url.
+    # A presigned URL is 600+ chars and overflows the 200-char URLField; it also
+    # expires. The bucket is private, so this plain URL isn't directly usable —
+    # it's just a marker ("rendered, on S3"). The download view mints a FRESH
+    # presigned URL from the invoice number on every request (see presigned_url).
+    endpoint = settings.INVOICE_S3_ENDPOINT
+    if endpoint:
+        object_url = f"{endpoint.rstrip('/')}/{bucket}/{object_key}"
+    else:
+        object_url = f"https://{bucket}.s3.{settings.INVOICE_S3_REGION}.amazonaws.com/{object_key}"
     logger.info("Uploaded invoice PDF to S3: s3://%s/%s", bucket, object_key)
-    return object_key, public_url
+    return object_key, object_url

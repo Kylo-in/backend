@@ -369,6 +369,9 @@ SERVER_EMAIL     = DEFAULT_FROM_EMAIL
 # "Kylo" text wordmark instead. Must be defined here for the email service's
 # getattr(settings, "EMAIL_LOGO_URL") to see the .env value.
 EMAIL_LOGO_URL = env("EMAIL_LOGO_URL", "")
+# Optional dark-mode variant (white logo). When set alongside EMAIL_LOGO_URL,
+# the email header swaps to it on dark-theme clients via prefers-color-scheme.
+EMAIL_LOGO_URL_DARK = env("EMAIL_LOGO_URL_DARK", "")
 
 # Invoice PDF logo. If set (e.g. a public S3 URL), WeasyPrint fetches it at
 # render time. If blank, the invoice falls back to the bundled local icon
@@ -398,6 +401,12 @@ CELERY_RESULT_SERIALIZER = "json"
 CELERY_TIMEZONE          = "UTC"
 CELERY_TASK_TRACK_STARTED = True
 CELERY_TASK_TIME_LIMIT   = 30 * 60  # 30 minutes
+
+# Task queue routing (chat / ingest isolation) lives in settings/prod.py — it
+# needs dedicated workers per queue (celery-chat, celery-ingest), which only the
+# production host runs. In dev a SINGLE worker handles everything on the default
+# "celery" queue, so base.py intentionally has NO routing: otherwise widget chat
+# would route to a "chat" queue no local worker consumes and replies would hang.
 
 CELERY_BEAT_SCHEDULE = {
     "process-job-queue-every-10-seconds": {

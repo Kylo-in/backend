@@ -69,7 +69,18 @@ class KyloEmailComponents:
     """Reusable Kylo-branded email components"""
     
     @staticmethod
-    def header(logo_url: Optional[str] = None, brand_name: str = "Kylo") -> str:
+    def header(logo_url: Optional[str] = None, brand_name: str = "Kylo",
+               logo_url_dark: Optional[str] = None) -> str:
+        if logo_url and logo_url_dark:
+            # Light/dark logo swap, toggled by the prefers-color-scheme rule in
+            # build_html's <style>. Dark img is hidden by default; the media
+            # query flips them on dark-mode clients (Apple Mail, iOS, etc.).
+            return f"""
+            <div style="text-align: left; padding: 28px 30px 12px 30px;">
+                <img src="{logo_url}" alt="{brand_name}" width="110" class="kylo-logo-light" style="width: 110px; max-width: 110px; height: auto; display: inline-block;">
+                <img src="{logo_url_dark}" alt="{brand_name}" width="110" class="kylo-logo-dark" style="width: 110px; max-width: 110px; height: auto; display: none; mso-hide: all;">
+            </div>
+            """
         if logo_url:
             return f"""
             <div style="text-align: left; padding: 28px 30px 12px 30px;">
@@ -289,10 +300,12 @@ class KyloEmailTemplate:
         logo_url: Optional[str] = None,
         support_email: Optional[str] = None,
         social_links: Optional[Dict[str, str]] = None,
-        company_address: Optional[str] = None
+        company_address: Optional[str] = None,
+        logo_url_dark: Optional[str] = None
     ):
         self.brand_name = brand_name
         self.logo_url = logo_url
+        self.logo_url_dark = logo_url_dark
         self.support_email = support_email
         self.social_links = social_links
         self.company_address = company_address
@@ -306,7 +319,7 @@ class KyloEmailTemplate:
         show_footer: bool = True,
         preheader: Optional[str] = None
     ) -> str:
-        header = KyloEmailComponents.header(self.logo_url, self.brand_name) if show_header else ""
+        header = KyloEmailComponents.header(self.logo_url, self.brand_name, self.logo_url_dark) if show_header else ""
         footer = KyloEmailComponents.footer(
             self.brand_name, self.support_email, self.social_links, self.company_address
         ) if show_footer else ""
@@ -320,7 +333,15 @@ class KyloEmailTemplate:
             <meta charset="UTF-8">
             <meta name="viewport" content="width=device-width, initial-scale=1.0">
             <meta http-equiv="X-UA-Compatible" content="IE=edge">
+            <meta name="color-scheme" content="light dark">
+            <meta name="supported-color-schemes" content="light dark">
             <title>{title}</title>
+            <style>
+                @media (prefers-color-scheme: dark) {{
+                    .kylo-logo-light {{ display: none !important; }}
+                    .kylo-logo-dark  {{ display: inline-block !important; }}
+                }}
+            </style>
         </head>
         <body style="
             margin: 0; padding: 0; 

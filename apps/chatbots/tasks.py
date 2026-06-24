@@ -155,11 +155,16 @@ def purge_soft_deleted_chatbots(older_than_days: int | None = None) -> dict:
 # called inline as a fallback if the broker is unavailable.
 # ======================================================================
 
-def _build_widget_reply(conversation_id, user_msg_id, user_message, is_new_conversation):
+def _build_widget_reply(conversation_id, user_msg_id, user_message, is_new_conversation, task_id=None):
     """
     Generate + persist the assistant reply for one widget turn. Returns a
     JSON-serializable dict the status endpoint relays to the widget. Mirrors the
     logic that previously ran inline in widget_send_message.
+
+    When `task_id` is set (the Celery path), the growing answer is published to
+    Redis under `widget_stream:<task_id>` as it generates, so the reply-status
+    poll can stream a live typing effect to the widget. Best-effort: a relay
+    failure never affects the final persisted reply.
     """
     from asgiref.sync import async_to_sync
     from apps.chatbots.models import Conversation, Message
@@ -172,6 +177,21 @@ def _build_widget_reply(conversation_id, user_msg_id, user_message, is_new_conve
         .get(id=conversation_id)
     )
     chatbot = conv.chatbot
+
+    # ── Live token relay ────────────────────────────────────────────
+    # On the Celery path we publish the growing answer to Redis so the
+    # reply-status poll can stream it to the widget. Throttling already
+    # happens upstream in generate_response; here we just write. Wrapped so
+    # a cache outage can never break generation.
+    on_delta = None
+    if task_id:
+        from django.core.cache import cache as _cache
+
+        def on_delta(text_so_far):
+            try:
+                _cache.set(f"widget_stream:{task_id}", text_so_far, timeout=180)
+            except Exception:
+                pass
 
     citations = []
     quick_replies = []
@@ -212,6 +232,7 @@ def _build_widget_reply(conversation_id, user_msg_id, user_message, is_new_conve
                 user_message=user_message,
                 conversation_history=conversation_history,
                 conversation=conv,
+                on_delta=on_delta,
             )
             response_text = response_data["answer"]
             citations = response_data["sources"]
@@ -282,10 +303,18 @@ def _build_widget_reply(conversation_id, user_msg_id, user_message, is_new_conve
     }
 
 
-@shared_task(name="apps.chatbots.tasks.generate_widget_reply", max_retries=0)
-def generate_widget_reply(conversation_id, user_msg_id, user_message, is_new_conversation):
-    """Celery entrypoint — thin wrapper around _build_widget_reply."""
-    return _build_widget_reply(conversation_id, user_msg_id, user_message, is_new_conversation)
+@shared_task(name="apps.chatbots.tasks.generate_widget_reply", bind=True, max_retries=0)
+def generate_widget_reply(self, conversation_id, user_msg_id, user_message, is_new_conversation):
+    """Celery entrypoint — thin wrapper around _build_widget_reply.
+
+    Passes the task id so the builder can publish partial text to Redis under
+    `widget_stream:<task_id>`, which the reply-status poll relays to the widget
+    for a live typing effect.
+    """
+    return _build_widget_reply(
+        conversation_id, user_msg_id, user_message, is_new_conversation,
+        task_id=self.request.id,
+    )
 
 
 # ======================================================================

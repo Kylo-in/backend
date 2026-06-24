@@ -1387,6 +1387,7 @@
       var WS_URL = '{{ websocket_url }}';
       var REST_URL = '/api/v1/chatbots/widget/{{ token }}/message/';
       var STATUS_URL = '/api/v1/chatbots/widget/{{ token }}/reply-status/';
+      var PREVIEW_STREAM_URL = '/api/v1/chatbots/widget/{{ token }}/preview-stream/';
       var HISTORY_URL = '/api/v1/chatbots/widget/{{ token }}/history/';
       var SESSION_KEY = 'kylo_session_id';
       var CONV_KEY = 'kylo_conv_' + TOKEN;
@@ -1703,6 +1704,19 @@
         scroll();
       }
 
+      /* ── Render a server partial (live REST streaming) into the bubble ──
+         Called from pollReply as the worker streams text to Redis. We show the
+         accumulated raw text (escaped) so markdown never breaks mid-token; the
+         final markdown parse happens in finalizeStream once the reply is ready. */
+      function renderStreamingPartial(text) {
+        if (!streamingState || !text) return;
+        streamingState.rawText = text;
+        streamingState.bubble.innerHTML = '<span class="streaming-text">' +
+          text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;') +
+          '</span>';
+        scroll();
+      }
+
       /* ── Finalize streaming bubble with full markdown parse ─────── */
       function finalizeStream(fullText, messageId) {
         if (!streamingState) return;
@@ -1828,16 +1842,68 @@
         });
       }
 
+      /* ── Preview streaming (dashboard test chat, SSE) ─────────────
+         POSTs the message to the SSE endpoint and reads tokens as they arrive,
+         calling onPartial(accumulatedText) per update. Resolves with
+         { response, sources } once the stream ends. */
+      function previewStream(text, onPartial) {
+        var body = {
+          message: text,
+          session_id: sessionId,
+          preview: true,
+          history: historyLog.slice(-20)
+        };
+        if (PREVIEW_TOKEN) body.preview_token = PREVIEW_TOKEN;
+
+        return fetch(PREVIEW_STREAM_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body)
+        }).then(function (res) {
+          if (!res.ok || !res.body) throw new Error('preview stream unavailable');
+          var reader = res.body.getReader();
+          var decoder = new TextDecoder();
+          var buf = '';
+          var result = { response: '', sources: [] };
+
+          function pump() {
+            return reader.read().then(function (chunk) {
+              if (chunk.done) return result;
+              buf += decoder.decode(chunk.value, { stream: true });
+              var frames = buf.split('\n\n');
+              buf = frames.pop();   // keep the trailing (incomplete) frame
+              frames.forEach(function (frame) {
+                frame = frame.trim();
+                if (frame.indexOf('data:') !== 0) return;   // skip ": open" comments
+                var msg;
+                try { msg = JSON.parse(frame.slice(5).trim()); } catch (e) { return; }
+                if (msg.type === 'partial') {
+                  result.response = msg.payload;
+                  if (typeof onPartial === 'function') onPartial(msg.payload);
+                } else if (msg.type === 'done') {
+                  result.response = (msg.payload && msg.payload.answer) || result.response;
+                  result.sources  = (msg.payload && msg.payload.sources) || [];
+                } else if (msg.type === 'error') {
+                  result.response = msg.payload || result.response;
+                }
+              });
+              return pump();
+            });
+          }
+          return pump();
+        });
+      }
+
       /* ── Poll for an async (Celery-generated) reply ───────────────
          After the message endpoint returns 202 + task_id, the reply is being
          produced by a worker. Poll the status endpoint until it's ready. */
-      function pollReply(taskId, attempt) {
+      function pollReply(taskId, attempt, onPartial) {
         attempt = attempt || 0;
-        var MAX_ATTEMPTS = 90;   // ~90s ceiling
-        var DELAY_MS = 1000;
+        var MAX_ATTEMPTS = 180;  // ~90s ceiling at 500ms
+        var DELAY_MS = 500;      // tighter poll → smoother live streaming
         function again() {
           return new Promise(function (resolve) {
-            setTimeout(function () { resolve(pollReply(taskId, attempt + 1)); }, DELAY_MS);
+            setTimeout(function () { resolve(pollReply(taskId, attempt + 1, onPartial)); }, DELAY_MS);
           });
         }
         if (attempt > MAX_ATTEMPTS) {
@@ -1849,7 +1915,11 @@
             if (!d) return again();
             if (d.status === 'ready') return d;
             if (d.status === 'error') return { response: d.response || 'Sorry, something went wrong.' };
-            return again();   // still pending
+            // Live partial text from the worker — render it and keep polling.
+            if (d.status === 'streaming' && d.response && typeof onPartial === 'function') {
+              onPartial(d.response);
+            }
+            return again();   // still pending / streaming
           })
           .catch(function () { return again(); });
       }
@@ -2103,10 +2173,39 @@
           }
         }
 
+        // ── Preview streaming (dashboard "Test your bot") ─────────
+        // The preview reply is generated synchronously server-side, so we use a
+        // dedicated SSE endpoint to surface tokens live. Falls back to the plain
+        // REST preview below if SSE is unsupported or errors.
+        if (IS_PREVIEW && window.ReadableStream) {
+          var sawStream = false;
+          previewStream(t, function (partial) {
+            sawStream = true;
+            renderStreamingPartial(partial);
+          }).then(function (data) {
+            setSending(false);
+            var reply = (data && data.response) || '';
+            historyLog.push({ role: 'user', content: t });
+            if (reply) historyLog.push({ role: 'assistant', content: reply });
+            if (reply) {
+              if (sawStream && streamingState) finalizeStream(reply, null);
+              else streamText(reply);
+            } else if (streamingState) {
+              streamingState.row.remove(); streamingState = null;
+            }
+          }).catch(function () {
+            setSending(false);
+            if (streamingState) { streamingState.row.remove(); streamingState = null; }
+            addErrorRetry(t);
+          });
+          return;
+        }
+
         // ── REST path ────────────────────────────────────────────
         // The AI reply is generated off-request: /message/ returns 202 +
         // task_id and we poll /reply-status/. (Preview + the broker-down inline
         // fallback return the reply directly, handled by the same chain.)
+        var sawPartial = false;   // did live streaming already reveal the text?
         restAPI(t).then(function (data) {
           // Agent has taken over: backend ran no AI. Drop the typing
           // indicator and let history polling surface the human's reply.
@@ -2120,7 +2219,10 @@
           // Async reply being generated by a worker — keep the typing
           // indicator and poll until it's ready.
           if (data && data.pending && data.task_id) {
-            return pollReply(data.task_id);
+            return pollReply(data.task_id, 0, function (partial) {
+              sawPartial = true;
+              renderStreamingPartial(partial);
+            });
           }
           // Synchronous reply (preview, or inline fallback).
           return data;
@@ -2139,9 +2241,15 @@
           }
 
           if (reply) {
-            streamText(reply, function () {
-              if (msgId && _stateRow) attachRating(_stateRow, msgId);
-            });
+            if (sawPartial && streamingState) {
+              // Live streaming already revealed the text — finalize in place
+              // (full markdown parse + timestamp + rating), no re-animation.
+              finalizeStream(reply, msgId);
+            } else {
+              streamText(reply, function () {
+                if (msgId && _stateRow) attachRating(_stateRow, msgId);
+              });
+            }
           } else if (streamingState) {
             // No text came back — remove the dangling typing indicator.
             streamingState.row.remove(); streamingState = null;

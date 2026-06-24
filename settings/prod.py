@@ -96,6 +96,26 @@ CELERY_BROKER_TRANSPORT_OPTIONS = {
     "max_retries": 5,
 }
 
+# ── Task queue routing (PROD ONLY) ───────────────────────────────────────────
+# Keep workloads in separate lanes so one can't starve another:
+#   • latency-sensitive widget chat replies → "chat" queue
+#   • heavy KB ingestion (crawl/embed, up to an hour) → "ingest" queue
+#   • everything else (job dispatcher, billing emails, analytics, cleanup) → "celery"
+# REQUIRES a worker per queue on the host:
+#   celery-worker  -Q celery   (or no -Q)
+#   celery-chat    -Q chat
+#   celery-ingest  -Q ingest
+# This is intentionally NOT in base.py: dev runs a single worker on the default
+# queue, so routing chat to "chat" there would strand replies (nothing consumes it).
+CELERY_TASK_DEFAULT_QUEUE = "celery"
+CELERY_TASK_ROUTES = {
+    "apps.chatbots.tasks.generate_widget_reply":     {"queue": "chat"},
+    "apps.chatbots.tasks.log_routing_decision":      {"queue": "chat"},
+    "apps.knowledgebase.tasks.process_build_job":    {"queue": "ingest"},
+    "apps.knowledgebase.tasks.process_document_job": {"queue": "ingest"},
+    "apps.knowledgebase.tasks.process_text_job":     {"queue": "ingest"},
+}
+
 
 # ─────────────────────────────────────────────────────────────
 # 6.  STATIC & MEDIA FILES

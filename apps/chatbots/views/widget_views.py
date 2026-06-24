@@ -66,6 +66,130 @@ def _preview_reply(chatbot, user_message, history):
     })
 
 
+def _preview_stream_response(chatbot, user_message, history):
+    """
+    SSE variant of `_preview_reply`: stream tokens to the dashboard test chat as
+    they generate, so the owner's preview feels as live as the deployed widget.
+
+    Generation runs in a background thread (so this sync WSGI worker can yield as
+    tokens arrive); `on_delta` pushes the growing text onto a queue the SSE
+    generator drains. Owner-only + throttled, so holding a worker thread for the
+    stream's lifetime is acceptable. Nothing is persisted or metered — identical
+    semantics to `_preview_reply`, just streamed.
+    """
+    import queue as _queue
+    import threading
+    from django.db import connection
+    from django.http import StreamingHttpResponse
+
+    conversation_history = [
+        {"role": m.get("role"), "content": m.get("content", "")}
+        for m in history
+        if isinstance(m, dict) and m.get("role") in ("user", "assistant") and m.get("content")
+    ][-20:]
+
+    q = _queue.Queue()
+    _SENTINEL = object()
+
+    def on_delta(text_so_far):
+        # generate_response throttles these to ~10/s and hands us the full
+        # accumulated text each time — the client just re-renders it.
+        q.put(("partial", text_so_far))
+
+    def _run():
+        try:
+            data = async_to_sync(ChatbotService.generate_response)(
+                chatbot=chatbot,
+                user_message=user_message,
+                conversation_history=conversation_history,
+                on_delta=on_delta,
+            )
+            q.put(("done", {
+                "answer": data.get("answer", ""),
+                "sources": data.get("sources", []),
+            }))
+        except Exception as exc:
+            logger.exception("Preview stream error for chatbot %s: %s", chatbot.id, exc)
+            q.put(("error", "I'm sorry, I encountered an error. Please try again."))
+        finally:
+            q.put(_SENTINEL)
+            try:
+                connection.close()   # release this thread's own DB connection
+            except Exception:
+                pass
+
+    threading.Thread(target=_run, daemon=True).start()
+
+    def event_stream():
+        # A leading comment line flushes headers immediately and defeats any
+        # proxy that waits for first output before streaming.
+        yield ": open\n\n"
+        while True:
+            item = q.get()
+            if item is _SENTINEL:
+                break
+            kind, payload = item
+            yield "data: " + json.dumps({"type": kind, "payload": payload}) + "\n\n"
+
+    resp = StreamingHttpResponse(event_stream(), content_type="text/event-stream")
+    resp["Cache-Control"] = "no-cache"
+    resp["X-Accel-Buffering"] = "no"   # tell nginx not to buffer the stream
+    return resp
+
+
+@csrf_exempt
+def widget_preview_stream(request, token):
+    """
+    POST /api/v1/chatbots/widget/<token>/preview-stream/
+
+    SSE endpoint for the dashboard "Test your bot" chat. Requires a valid signed
+    preview token (minted by the authenticated owner), runs the AI statelessly
+    and streams tokens as they generate. Public visitors can't reach it (no
+    preview token), and the same subscription + rate gates as the normal preview
+    apply.
+    """
+    if request.method != 'POST':
+        return JsonResponse({'error': 'Method not allowed'}, status=405)
+
+    try:
+        chatbot = Chatbot.objects.select_related('avatar', 'user').prefetch_related('knowledge_sources').get(
+            embed_token=token, is_active=True, is_deleted=False,
+        )
+        data = json.loads(request.body)
+        user_message = (data.get('message') or '').strip()
+        if not user_message:
+            return JsonResponse({'error': 'Message is required'}, status=400)
+
+        # Streaming preview is owner-only — a valid signed token is mandatory.
+        if not is_valid_preview_token(data.get('preview_token'), chatbot):
+            return JsonResponse({'error': 'Invalid preview token'}, status=403)
+
+        try:
+            check_chatbot_usage_allowed_for_owner(chatbot.user)
+            check_message_limit(chatbot.user)
+        except PermissionDenied as e:
+            return JsonResponse({'error': 'subscription_required', 'message': str(e)}, status=402)
+
+        rate = check_widget_message_rate(
+            token=token, ip=request.META.get('REMOTE_ADDR'), message_length=len(user_message),
+        )
+        if not rate.allowed:
+            resp = JsonResponse({'error': 'rate_limited', 'message': rate.reason}, status=429)
+            if rate.retry_after:
+                resp['Retry-After'] = str(rate.retry_after)
+            return resp
+
+        raw_history = data.get('history') or []
+        raw_history = raw_history[:200] if isinstance(raw_history, list) else []
+        return _preview_stream_response(chatbot, user_message, raw_history)
+
+    except Chatbot.DoesNotExist:
+        return JsonResponse({'error': 'Invalid chatbot token'}, status=404)
+    except Exception as e:
+        logger.exception("Widget preview-stream error: %s", e)
+        return JsonResponse({'error': 'Something went wrong. Please try again.'}, status=500)
+
+
 @xframe_options_exempt
 def serve_widget_js(request):
     """Serve the main widget JavaScript loader file."""
@@ -535,6 +659,17 @@ def widget_reply_status(request, token):
         return JsonResponse({'status': 'pending'})
 
     if state in ('PENDING', 'RECEIVED', 'STARTED', 'RETRY'):
+        # Relay any partial text the worker has streamed to Redis so the widget
+        # can render a live typing effect instead of waiting for the full reply.
+        # Best-effort: if the cache read fails or nothing's there yet, fall back
+        # to a plain "pending" and the widget keeps polling.
+        try:
+            from django.core.cache import cache
+            partial = cache.get(f"widget_stream:{task_id}")
+        except Exception:
+            partial = None
+        if partial:
+            return JsonResponse({'status': 'streaming', 'response': partial})
         return JsonResponse({'status': 'pending'})
 
     if state == 'SUCCESS':

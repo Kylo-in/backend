@@ -181,6 +181,13 @@ urlpatterns = [
         name="widget-message",
     ),
 
+    # Widget preview/test chat — SSE token stream (owner-only)
+    path(
+        "widget/<str:token>/preview-stream/",
+        widget_views.widget_preview_stream,
+        name="widget-preview-stream",
+    ),
+
     # Widget async reply status (poll after a 202 from /message/)
     path(
         "widget/<str:token>/reply-status/",
