@@ -6,6 +6,7 @@ from .views import (
     CreateSubscriptionView,
     VerifyPaymentView,
     CancelSubscriptionView,
+    UncancelSubscriptionView,
     DowngradeView,
     ReactivateSubscriptionView,
     UpgradeQuoteView,
@@ -25,6 +26,7 @@ urlpatterns = [
     path("subscribe/",        CreateSubscriptionView.as_view(), name="billing-subscribe"),
     path("verify-payment/",   VerifyPaymentView.as_view(),      name="billing-verify-payment"),
     path("cancel/",           CancelSubscriptionView.as_view(), name="billing-cancel"),
+    path("uncancel/",         UncancelSubscriptionView.as_view(), name="billing-uncancel"),
     path("downgrade/",        DowngradeView.as_view(),          name="billing-downgrade"),
     path("reactivate/",       ReactivateSubscriptionView.as_view(), name="billing-reactivate"),
 

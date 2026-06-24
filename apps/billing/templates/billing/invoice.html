@@ -1,16 +1,31 @@
-{# apps/billing/templates/billing/invoice.html
-   GST Tax Invoice — rendered by WeasyPrint into a Letter-size PDF.
-   Indian tax-invoice schema per GST § 31 / Rule 46:
-     - Supplier name, address, GSTIN
-     - Invoice number (gapless, per FY), date
-     - Customer name, billing address, GSTIN (if any)
-     - Place of supply (state code) — drives CGST/SGST vs IGST
-     - HSN code, description, taxable value
-     - CGST/SGST or IGST as separate line items
-     - Total in figures + words
-   Keep all colors/fonts CSS-driven so designers can iterate without touching
-   Python. WeasyPrint supports the modern CSS3 print module — flexbox, grid,
-   and CSS variables all work. #}
+{% comment %}
+apps/billing/templates/billing/invoice.html
+Invoice — rendered by WeasyPrint into an A4 PDF.
+
+NOTE: this header uses the block-comment tag, NOT the hash form ({#  #}).
+Django only strips a hash comment on a SINGLE line; a multi-line hash comment
+is emitted verbatim and would print at the top of every PDF.
+
+GST-aware: when a supplier GSTIN is configured (settings.KYLO_GSTIN), this
+renders as a full Indian "Tax Invoice" — supplier/customer GSTIN, place of
+supply, HSN, and CGST/SGST or IGST line items. When KYLO_GSTIN is blank (we are
+NOT GST-registered), it renders as a plain "Invoice": no GSTIN, no HSN, no tax
+lines, no reverse-charge note. Issuing a "Tax Invoice" with a GSTIN while
+unregistered is not permitted, so the GSTIN setting is the single switch that
+flips the whole document.
+
+Indian tax-invoice schema per GST § 31 / Rule 46:
+  - Supplier name, address, GSTIN
+  - Invoice number (gapless, per FY), date
+  - Customer name, billing address, GSTIN (if any)
+  - Place of supply (state code) — drives CGST/SGST vs IGST
+  - HSN code, description, taxable value
+  - CGST/SGST or IGST as separate line items
+  - Total in figures + words
+Keep all colors/fonts CSS-driven so designers can iterate without touching
+Python. WeasyPrint supports the modern CSS3 print module — flexbox, grid, and
+CSS variables all work.
+{% endcomment %}
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -182,7 +197,7 @@
       {% endif %}
     </div>
     <div>
-      <div class="doc-title">Tax Invoice</div>
+      <div class="doc-title">{% if supplier.gstin %}Tax Invoice{% else %}Invoice{% endif %}</div>
       <div class="doc-meta">No.&nbsp;{{ invoice.invoice_number }}</div>
       <div class="doc-meta">Date:&nbsp;{{ invoice.issued_at|date:"d M Y" }}</div>
       <div class="doc-meta">Period:&nbsp;{{ invoice.period_start|date:"d M Y" }} – {{ invoice.period_end|date:"d M Y" }}</div>
@@ -195,10 +210,12 @@
       <div class="label">Billed To</div>
       <div class="name">{{ customer.name }}</div>
       <div class="line">{{ customer.email }}</div>
-      {% if customer.gstin %}
+      {% if supplier.gstin and customer.gstin %}
         <div class="line">GSTIN: {{ customer.gstin }}</div>
       {% endif %}
-      <div class="line">Place of supply: {{ invoice.place_of_supply }}</div>
+      {% if supplier.gstin %}
+        <div class="line">Place of supply: {{ invoice.place_of_supply }}</div>
+      {% endif %}
     </div>
     <div class="party-block right">
       <div class="label">Plan</div>
@@ -213,7 +230,7 @@
     <thead>
       <tr>
         <th>Description</th>
-        <th>HSN</th>
+        {% if supplier.gstin %}<th>HSN</th>{% endif %}
         <th class="num">Qty</th>
         <th class="num">Amount (₹)</th>
       </tr>
@@ -224,7 +241,7 @@
           <div class="bold">{{ plan.display_name }} plan — {{ invoice.period_start|date:"d M Y" }} to {{ invoice.period_end|date:"d M Y" }}</div>
           <div class="small muted">Conversational AI SaaS service</div>
         </td>
-        <td>{{ invoice.hsn_code }}</td>
+        {% if supplier.gstin %}<td>{{ invoice.hsn_code }}</td>{% endif %}
         <td class="num">1</td>
         <td class="num">{{ invoice.subtotal_inr|floatformat:2 }}</td>
       </tr>
@@ -235,23 +252,25 @@
   <div class="totals-wrap">
     <div class="totals">
       <div class="row">
-        <span>Subtotal (ex-GST)</span>
+        <span>{% if supplier.gstin %}Subtotal (ex-GST){% else %}Subtotal{% endif %}</span>
         <span>₹{{ invoice.subtotal_inr|floatformat:2 }}</span>
       </div>
-      {% if invoice.igst_inr > 0 %}
-        <div class="row">
-          <span>IGST&nbsp;@ {{ plan.gst_rate|floatformat:0 }}%</span>
-          <span>₹{{ invoice.igst_inr|floatformat:2 }}</span>
-        </div>
-      {% else %}
-        <div class="row">
-          <span>CGST&nbsp;@ {{ half_rate|floatformat:1 }}%</span>
-          <span>₹{{ invoice.cgst_inr|floatformat:2 }}</span>
-        </div>
-        <div class="row">
-          <span>SGST&nbsp;@ {{ half_rate|floatformat:1 }}%</span>
-          <span>₹{{ invoice.sgst_inr|floatformat:2 }}</span>
-        </div>
+      {% if supplier.gstin %}
+        {% if invoice.igst_inr > 0 %}
+          <div class="row">
+            <span>IGST&nbsp;@ {{ plan.gst_rate|floatformat:0 }}%</span>
+            <span>₹{{ invoice.igst_inr|floatformat:2 }}</span>
+          </div>
+        {% else %}
+          <div class="row">
+            <span>CGST&nbsp;@ {{ half_rate|floatformat:1 }}%</span>
+            <span>₹{{ invoice.cgst_inr|floatformat:2 }}</span>
+          </div>
+          <div class="row">
+            <span>SGST&nbsp;@ {{ half_rate|floatformat:1 }}%</span>
+            <span>₹{{ invoice.sgst_inr|floatformat:2 }}</span>
+          </div>
+        {% endif %}
       {% endif %}
       <div class="row grand">
         <span>Total Due</span>
@@ -280,9 +299,11 @@
       Questions? Email <a href="mailto:{{ supplier.email }}">{{ supplier.email }}</a>.
       This is a system-generated invoice; no signature is required.
     </p>
+    {% if supplier.gstin %}
     <p class="small muted">
       Whether tax is payable on reverse-charge basis: No. · Original for recipient.
     </p>
+    {% endif %}
   </div>
 
 </body>

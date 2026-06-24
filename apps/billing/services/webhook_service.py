@@ -92,18 +92,24 @@ def apply_subscription_charge(
         subscription.retry_count = 0
         subscription.last_payment_attempt_at = timezone.now()
         subscription.next_payment_attempt_at = None
+        # A charge for a new period means the subscription is continuing — clear
+        # any pending cancellation so a cancel-then-keep-paying user isn't stuck
+        # in cancelled-within-period logic forever (get_effective_plan checks
+        # this flag). Without this the flag is never reset on a renewal.
+        subscription.cancel_at_period_end = False
         subscription.save(update_fields=[
             "plan", "pending_plan",
             "status", "current_period_start", "current_period_end",
             "halted_at", "retry_count",
             "last_payment_attempt_at", "next_payment_attempt_at",
+            "cancel_at_period_end",
             "updated_at",
         ])
 
         # get_or_create (not create) so the webhook and the reconciler can't
         # both insert the same capture — razorpay_payment_id is unique and an
         # unconditional create would IntegrityError on the second path.
-        payment, _ = Payment.objects.get_or_create(
+        payment, pay_created = Payment.objects.get_or_create(
             razorpay_payment_id=pay_entity["id"],
             defaults={
                 "subscription": subscription,
@@ -157,6 +163,25 @@ def apply_subscription_charge(
                 invoice.invoice_number, invoice.total_inr, captured,
                 subscription.id, source,
             )
+
+        # Email the receipt + invoice PDF exactly once — only the FIRST path to
+        # record this capture sends it, so a reconciler replay of a missed
+        # webhook doesn't double-send. Enqueued on_commit so it never fires on a
+        # rolled-back transaction and never blocks the webhook ACK.
+        if pay_created:
+            from apps.billing.tasks import (
+                capture_payment_method,
+                send_payment_receipt_email,
+            )
+            transaction.on_commit(
+                lambda inv_id=invoice.id: send_payment_receipt_email.delay(inv_id)
+            )
+            # Capture card metadata (last4 / network / expiry) for emails + the
+            # card-expiry reminder. No-ops for non-card mandates.
+            transaction.on_commit(
+                lambda sid=subscription.id, pid=pay_entity["id"]:
+                capture_payment_method.delay(sid, pid)
+            )
     return True
 
 
@@ -188,22 +213,35 @@ def handle_pending(event: dict) -> bool:
     during this window (see gates_service grace logic).
     """
     from apps.billing.models import Subscription
+    from apps.billing.tasks import send_payment_failed_email
 
     sub_entity = event["payload"]["subscription"]["entity"]
     now = timezone.now()
     # Razorpay typically retries on day 2 and day 4 after the initial failure.
     next_retry = now + timedelta(days=2)
 
-    updated = Subscription.objects.filter(
+    sub = Subscription.objects.filter(
         razorpay_subscription_id=sub_entity["id"],
-    ).update(
-        status=Subscription.STATUS_PAST_DUE,
-        last_payment_attempt_at=now,
-        next_payment_attempt_at=next_retry,
-        retry_count=1,
-        updated_at=now,
+    ).first()
+    if not sub:
+        return False
+
+    sub.status = Subscription.STATUS_PAST_DUE
+    sub.last_payment_attempt_at = now
+    sub.next_payment_attempt_at = next_retry
+    # Accumulate (was hardcoded to 1, so escalation logic could never tell
+    # attempt 1 from attempt 3).
+    sub.retry_count = (sub.retry_count or 0) + 1
+    sub.save(update_fields=[
+        "status", "last_payment_attempt_at", "next_payment_attempt_at",
+        "retry_count", "updated_at",
+    ])
+
+    # Dunning email — "your payment didn't go through, we'll retry".
+    transaction.on_commit(
+        lambda sid=sub.id: send_payment_failed_email.delay(sid, False)
     )
-    return updated > 0
+    return True
 
 
 def handle_halted(event: dict) -> bool:
@@ -214,19 +252,30 @@ def handle_halted(event: dict) -> bool:
     short grace window (see gates_service._require_chatbot_usage_allowed).
     """
     from apps.billing.models import Subscription
+    from apps.billing.tasks import send_payment_failed_email
 
     sub_entity = event["payload"]["subscription"]["entity"]
     now = timezone.now()
-    updated = Subscription.objects.filter(
+    sub = Subscription.objects.filter(
         razorpay_subscription_id=sub_entity["id"]
-    ).update(
-        status=Subscription.STATUS_HALTED,
-        halted_at=now,
-        last_payment_attempt_at=now,
-        next_payment_attempt_at=None,
-        updated_at=now,
+    ).first()
+    if not sub:
+        return False
+
+    sub.status = Subscription.STATUS_HALTED
+    sub.halted_at = now
+    sub.last_payment_attempt_at = now
+    sub.next_payment_attempt_at = None
+    sub.save(update_fields=[
+        "status", "halted_at", "last_payment_attempt_at",
+        "next_payment_attempt_at", "updated_at",
+    ])
+
+    # Final dunning email — retries exhausted, access paused.
+    transaction.on_commit(
+        lambda sid=sub.id: send_payment_failed_email.delay(sid, True)
     )
-    return updated > 0
+    return True
 
 
 def handle_cancelled(event: dict) -> bool:
@@ -347,13 +396,19 @@ def handle_payment_failed(event: dict) -> bool:
         )
         return False
 
-    Payment.objects.create(
-        subscription=subscription,
+    # get_or_create (not create) on the unique razorpay_payment_id. A retried
+    # payment.failed delivery, or a failed-then-captured payment reusing the id,
+    # would otherwise IntegrityError → 500 → Razorpay retries the webhook
+    # forever. Mirrors the idempotency of the charge path.
+    Payment.objects.get_or_create(
         razorpay_payment_id=pay_entity["id"],
-        amount_inr=Decimal(pay_entity["amount"]) / Decimal(100),
-        status=pay_entity.get("status", "failed"),
-        event_type=event["event"],
-        raw_payload=event,
+        defaults={
+            "subscription": subscription,
+            "amount_inr":   Decimal(pay_entity["amount"]) / Decimal(100),
+            "status":       pay_entity.get("status", "failed"),
+            "event_type":   event["event"],
+            "raw_payload":  event,
+        },
     )
     return True
 

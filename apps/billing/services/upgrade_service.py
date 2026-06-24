@@ -259,15 +259,52 @@ def finalize_upgrade(
       5. Record the Payment row.
       6. Attach Payment to the DRAFT Invoice and flip it to PAID.
     """
-    # Idempotency guard — if we already recorded this payment, return early.
-    if Payment.objects.filter(razorpay_payment_id=razorpay_payment_id).exists():
-        logger.info(
-            "Upgrade finalize: payment %s already processed for sub %s",
-            razorpay_payment_id, subscription.id,
-        )
-        return subscription
-
     client = get_client()
+
+    # Serialize concurrent finalizers for THIS subscription — the verify-upgrade
+    # endpoint and the order.paid webhook safety-net can fire at the same time.
+    # Without a lock both pass the idempotency check, then both cancel the old
+    # Razorpay sub and create a NEW one (duplicate live subscriptions) and the
+    # second Payment.create IntegrityErrors → 500 → infinite webhook retries.
+    # We hold the row lock across the Razorpay calls; upgrades are infrequent and
+    # per-user, so the brief external-call-under-lock window is an acceptable
+    # trade for correctness.
+    with transaction.atomic():
+        subscription = (
+            Subscription.objects.select_for_update().get(pk=subscription.id)
+        )
+
+        # Idempotency guard under the lock — if we already recorded this
+        # payment (the other path won the race), return early.
+        if Payment.objects.filter(razorpay_payment_id=razorpay_payment_id).exists():
+            logger.info(
+                "Upgrade finalize: payment %s already processed for sub %s",
+                razorpay_payment_id, subscription.id,
+            )
+            return subscription
+
+        return _finalize_upgrade_locked(
+            client, subscription, target_plan,
+            razorpay_payment_id=razorpay_payment_id,
+            razorpay_order_id=razorpay_order_id,
+        )
+
+
+def _finalize_upgrade_locked(
+    client,
+    subscription: Subscription,
+    target_plan: Plan,
+    *,
+    razorpay_payment_id: str,
+    razorpay_order_id: str,
+) -> Subscription:
+    """
+    Inner body of finalize_upgrade. Runs INSIDE transaction.atomic() with the
+    Subscription row already select_for_update-locked and the payment-idempotency
+    check already passed. Any raise here rolls the whole upgrade back so the
+    webhook retry path can replay it cleanly.
+    """
+    old_plan_id = subscription.plan_id  # captured before the swap, for the email
 
     # ── 1. Re-fetch the order from Razorpay and verify it matches what the
     #    client claims. The signature check that ran upstream only confirms
@@ -408,5 +445,12 @@ def finalize_upgrade(
         subscription.plan_id,  # already the new one
         target_plan.id,
         old_rp_id, new_rp["id"],
+    )
+
+    # "You're on <plan>" confirmation — after the (outer) transaction commits.
+    from apps.billing.tasks import send_upgrade_email
+    transaction.on_commit(
+        lambda sid=subscription.id, opid=old_plan_id:
+        send_upgrade_email.delay(sid, opid)
     )
     return subscription

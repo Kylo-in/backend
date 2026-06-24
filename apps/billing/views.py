@@ -11,7 +11,9 @@ import logging
 
 # ── Django ────────────────────────────────────────────────────────────────────
 from django.conf import settings
-from django.http import HttpResponse
+from django.core.files.storage import default_storage
+from django.db import transaction
+from django.http import FileResponse, HttpResponse, HttpResponseRedirect
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_POST
@@ -321,99 +323,93 @@ class VerifyPaymentView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+        # Fetch the Razorpay payment up front (network, read-only) so the row
+        # lock below isn't held across an external call. The webhook stays
+        # authoritative, so a transient fetch error falls back to optimistic
+        # activation rather than blocking a paying customer.
         try:
-            sub = Subscription.objects.get(
-                razorpay_subscription_id=subscription_id,
-                user=request.user,
+            payment = get_razorpay_client().payment.fetch(payment_id)
+        except Exception as exc:
+            logger.warning(
+                "verify-payment: Razorpay payment fetch failed for %s "
+                "(activating optimistically, webhook will reconcile): %s",
+                payment_id, exc,
             )
+            payment = None
+
+        # 'failed' is the one state that must never activate a plan.
+        if isinstance(payment, dict) and payment.get("status") == "failed":
+            logger.warning(
+                "verify-payment rejected: payment %s status=failed for user %s",
+                payment_id, request.user.email,
+            )
+            return Response(
+                {"detail": "Payment verification failed."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            with transaction.atomic():
+                # Lock the row and re-read under the lock so we don't race the
+                # `subscription.charged` webhook. If the webhook already
+                # activated the sub and wrote the REAL current_period_end, we
+                # see it here and the PENDING branch is skipped — we must never
+                # overwrite the webhook's authoritative period with the estimate
+                # below (the bug: a stale in-memory read clobbering the real end).
+                sub = Subscription.objects.select_for_update().get(
+                    razorpay_subscription_id=subscription_id,
+                    user=request.user,
+                )
+
+                if sub.status == Subscription.STATUS_PENDING:
+                    # Plan being activated — captured before we promote
+                    # pending→plan so the amount check + period use the right tier.
+                    target_plan = sub.pending_plan or sub.plan
+
+                    # Amount sanity check. price_inr is the per-period price and
+                    # the Razorpay plan matches it, so paid == price*100. A
+                    # mismatch is logged for finance, never hard-failed — paise
+                    # edge cases must not lock a real customer out.
+                    if isinstance(payment, dict):
+                        paid_amount = payment.get("amount")
+                        if (target_plan and target_plan.price_inr is not None
+                                and isinstance(paid_amount, int)):
+                            expected_amount = int(round(float(target_plan.price_inr) * 100))
+                            if paid_amount != expected_amount:
+                                logger.warning(
+                                    "verify-payment amount mismatch: paid=%s expected=%s "
+                                    "plan=%s user=%s",
+                                    paid_amount, expected_amount,
+                                    getattr(target_plan, "id", None), request.user.email,
+                                )
+
+                    # Optimistic flip — webhook is still source of truth.
+                    sub.status = Subscription.STATUS_ACTIVE
+                    update_fields = ["status", "updated_at"]
+                    if sub.pending_plan_id:
+                        sub.plan = sub.pending_plan
+                        sub.pending_plan = None
+                        update_fields += ["plan", "pending_plan"]
+
+                    # Defensive period defaults — ONLY when the webhook hasn't
+                    # set them yet (still None). Seed by billing period so an
+                    # annual subscriber isn't cut off after 30 days when the
+                    # webhook is late; the webhook overwrites with real values.
+                    now = timezone.now()
+                    if sub.current_period_start is None:
+                        sub.current_period_start = now
+                        update_fields.append("current_period_start")
+                    if sub.current_period_end is None:
+                        from datetime import timedelta
+                        period_days = 365 if getattr(target_plan, "billing_period", "") == Plan.BILLING_YEARLY else 30
+                        sub.current_period_end = now + timedelta(days=period_days)
+                        update_fields.append("current_period_end")
+                    sub.save(update_fields=update_fields)
         except Subscription.DoesNotExist:
             return Response(
                 {"detail": "Subscription not found."},
                 status=status.HTTP_404_NOT_FOUND,
             )
-
-        if sub.status == Subscription.STATUS_PENDING:
-            # The plan being activated — captured BEFORE we promote pending→plan
-            # so the amount check and period length use the right tier.
-            target_plan = sub.pending_plan or sub.plan
-
-            # ── Confirm the money actually moved ────────────────────────────
-            # The HMAC signature proves the (payment, subscription) pair is
-            # genuine, but NOT that the payment captured or that the amount
-            # matches the plan. Re-fetch the payment and check. The
-            # `subscription.charged` webhook stays authoritative, so a transient
-            # fetch error falls back to optimistic activation rather than
-            # blocking a paying customer.
-            try:
-                payment = get_razorpay_client().payment.fetch(payment_id)
-            except Exception as exc:
-                logger.warning(
-                    "verify-payment: Razorpay payment fetch failed for %s "
-                    "(activating optimistically, webhook will reconcile): %s",
-                    payment_id, exc,
-                )
-                payment = None
-
-            if isinstance(payment, dict):
-                # 'failed' is the one state that must never activate a plan.
-                if payment.get("status") == "failed":
-                    logger.warning(
-                        "verify-payment rejected: payment %s status=failed for user %s",
-                        payment_id, request.user.email,
-                    )
-                    return Response(
-                        {"detail": "Payment verification failed."},
-                        status=status.HTTP_400_BAD_REQUEST,
-                    )
-                # Amount sanity check. price_inr is the per-period price and the
-                # Razorpay plan is configured to match it, so paid == price*100
-                # for both monthly and yearly. A mismatch is logged loudly for
-                # finance to reconcile rather than hard-failing — GST/paise edge
-                # cases must not lock a real customer out of what they paid for.
-                paid_amount = payment.get("amount")
-                if (target_plan and target_plan.price_inr is not None
-                        and isinstance(paid_amount, int)):
-                    expected_amount = int(round(float(target_plan.price_inr) * 100))
-                    if paid_amount != expected_amount:
-                        logger.warning(
-                            "verify-payment amount mismatch: paid=%s expected=%s "
-                            "plan=%s user=%s",
-                            paid_amount, expected_amount,
-                            getattr(target_plan, "id", None), request.user.email,
-                        )
-
-            # Optimistic flip — webhook is still source of truth.
-            sub.status = Subscription.STATUS_ACTIVE
-
-            # Promote the pending target plan to the active plan. CreateSubscriptionView
-            # stashes it on `pending_plan` so we don't strand users on a paid tier they
-            # haven't actually paid for; we apply it here once the signature checks out.
-            # handle_charged also performs this swap when the webhook arrives, so this
-            # is a no-op there if the webhook beats the frontend.
-            update_fields = ["status", "updated_at"]
-            if sub.pending_plan_id:
-                sub.plan_id = sub.pending_plan_id
-                sub.pending_plan = None
-                update_fields += ["plan", "pending_plan"]
-
-            # Defensive period defaults. The authoritative current_period_*
-            # values come from the `subscription.charged` webhook, but if the
-            # webhook is delayed or misrouted (local dev with no tunnel, prod
-            # outage on Razorpay's side), the user's `current_period_end`
-            # stays None forever — usage meter breaks, period rollover never
-            # fires. Seed by BILLING PERIOD (not a flat 30d) so an annual
-            # subscriber isn't locked out after a month when the webhook is
-            # late; the webhook overwrites these with the real boundaries.
-            now = timezone.now()
-            if sub.current_period_start is None:
-                sub.current_period_start = now
-                update_fields.append("current_period_start")
-            if sub.current_period_end is None:
-                from datetime import timedelta
-                period_days = 365 if getattr(target_plan, "billing_period", "") == Plan.BILLING_YEARLY else 30
-                sub.current_period_end = now + timedelta(days=period_days)
-                update_fields.append("current_period_end")
-            sub.save(update_fields=update_fields)
 
         return Response({
             "detail": "Payment verified. Your subscription is now active.",
@@ -659,6 +655,13 @@ class CancelSubscriptionView(APIView):
         sub.cancel_at_period_end = True
         sub.save(update_fields=["cancel_at_period_end", "updated_at"])
 
+        # Confirm the scheduled cancellation by email (access continues until
+        # period end; the expiry sweep sends the final "moved to Free" notice).
+        from apps.billing.tasks import send_subscription_ended_email
+        transaction.on_commit(
+            lambda sid=sub.id: send_subscription_ended_email.delay(sid, "scheduled")
+        )
+
         period_end = (
             sub.current_period_end.strftime("%d %b %Y")
             if sub.current_period_end else "end of period"
@@ -668,6 +671,111 @@ class CancelSubscriptionView(APIView):
             "current_period_end": (
                 sub.current_period_end.isoformat() if sub.current_period_end else None
             ),
+        })
+
+
+# ── Uncancel (undo a pending cancellation while still active) ──────────────────
+
+class UncancelSubscriptionView(APIView):
+    """
+    POST /api/v1/billing/uncancel/
+
+    Undo a pending cancellation: the sub is still ACTIVE but cancel_at_period_end
+    is set, so Razorpay will stop it at cycle end. Razorpay has no "un-cancel"
+    for a cycle-end cancellation, so we create a REPLACEMENT subscription that
+    starts exactly at the current period end (seamless, no double charge), cancel
+    the old one, and clear the flag. Returns a Razorpay Checkout config so the
+    user can authorise the new mandate.
+
+    Safe to abandon: if the user closes the checkout, the old sub is already
+    cancelling and the new mandate is never authorised → they lapse to Free at
+    period end, the same outcome the original cancellation would have produced.
+    """
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        sub = get_subscription(request.user)
+
+        if not (sub.status == Subscription.STATUS_ACTIVE and sub.cancel_at_period_end):
+            raise ValidationError({"detail": "No pending cancellation to undo."})
+        if not sub.current_period_end or sub.current_period_end <= timezone.now():
+            raise ValidationError(
+                {"detail": "Your billing period has already ended — use reactivate instead."}
+            )
+
+        plan = sub.plan
+        if not plan.razorpay_plan_id:
+            raise ValidationError(
+                {"detail": "This plan is not configured for payment. Contact support."}
+            )
+
+        client  = get_razorpay_client()
+        old_rp_id = sub.razorpay_subscription_id
+
+        # New sub picks up exactly where the paid period ends — no charge today.
+        start_at = int(sub.current_period_end.timestamp())
+        try:
+            rp_sub = client.subscription.create({
+                "plan_id":         plan.razorpay_plan_id,
+                "total_count":     120,
+                "quantity":        1,
+                "start_at":        start_at,
+                "customer_notify": 1,
+                "notes": {
+                    "user_id":    str(request.user.id),
+                    "user_email": request.user.email,
+                    "plan_name":  plan.display_name,
+                    "uncancel":   "true",
+                },
+            })
+        except Exception as exc:
+            logger.exception(
+                "Razorpay subscription create (uncancel) failed for user %s: %s",
+                request.user.email, exc,
+            )
+            return Response(
+                {"detail": "Payment service error. Please try again."},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+
+        # Only after the new sub exists do we cancel the old one — so a failed
+        # create never leaves the user with no subscription at all.
+        if old_rp_id:
+            try:
+                client.subscription.cancel(old_rp_id, {"cancel_at_cycle_end": 0})
+            except Exception as exc:
+                logger.warning(
+                    "Razorpay cancel of %s during uncancel failed: %s",
+                    old_rp_id, exc,
+                )
+
+        # Stay ACTIVE — the user keeps access through the paid period and the new
+        # mandate just continues it. pending_plan = same plan, so handle_charged's
+        # deferred-plan swap is a harmless no-op when the first charge lands.
+        sub.razorpay_subscription_id = rp_sub["id"]
+        sub.pending_plan             = plan
+        sub.cancel_at_period_end     = False
+        sub.cancelled_at             = None
+        sub.save(update_fields=[
+            "razorpay_subscription_id", "pending_plan",
+            "cancel_at_period_end", "cancelled_at", "updated_at",
+        ])
+
+        cc  = (getattr(request.user, "phone_country_code", "") or "").strip().lstrip("+")
+        num = (getattr(request.user, "phone_number", "") or "").strip()
+        contact = f"+{cc}{num}" if cc and num else (num or "")
+        return Response({
+            "subscription_id": rp_sub["id"],
+            "key_id":          settings.RAZORPAY_KEY_ID,
+            "amount":          int(round(float(plan.price_inr) * 100)),
+            "currency":        "INR",
+            "plan_name":       plan.display_name,
+            "detail":          "Cancellation reversed — confirm the mandate to keep your plan.",
+            "prefill": {
+                "name":    getattr(request.user, "full_name", "") or "",
+                "email":   request.user.email,
+                "contact": contact,
+            },
         })
 
 
@@ -829,10 +937,16 @@ class InvoicePdfView(APIView):
     """
     GET /api/v1/billing/invoices/<int:invoice_id>/pdf/
 
-    Returns the PDF (or 202 + retry hint if it's still rendering). Ownership-
-    checked: only the subscription owner can fetch their own invoice. The
-    file itself lives at MEDIA_URL/invoices/... or in S3 — this view is the
-    single auth-checked entry point so the URLs in the listing stay stable.
+    Streams the PDF bytes (or 202 + retry hint if it's still rendering).
+    Ownership-checked: only the subscription owner can fetch their own invoice.
+
+    Why stream instead of returning the URL: local-storage PDFs live at a
+    relative MEDIA path ("/media/invoices/...") that Django only serves when
+    DEBUG=True. In prod the browser would resolve that relative path against
+    the *frontend* origin and land on the SPA (which redirects to /chatbots).
+    Streaming the bytes through this authenticated endpoint works in every
+    environment. For S3 the stored URL is already an absolute, time-limited
+    presigned link, so we just redirect the client to it.
 
     Re-renders on demand if `pdf_url` is missing — covers the case where
     Celery was down when the invoice was issued.
@@ -867,10 +981,35 @@ class InvoicePdfView(APIView):
                     status=status.HTTP_202_ACCEPTED,
                 )
 
-        return Response({
-            "invoice_number": invoice.invoice_number,
-            "pdf_url":        invoice.pdf_url,
-        })
+        if not invoice.pdf_url:
+            return Response(
+                {"detail": "Invoice PDF is not ready yet. Try again in a moment."},
+                status=status.HTTP_202_ACCEPTED,
+            )
+
+        filename = invoice.invoice_number.replace("/", "_") + ".pdf"
+
+        # S3 / presigned (absolute) URLs are public + time-limited — send the
+        # client straight there.
+        if invoice.pdf_url.startswith(("http://", "https://")):
+            return HttpResponseRedirect(invoice.pdf_url)
+
+        # Local storage: stream the bytes through this authed endpoint. The
+        # object key mirrors how pdf_storage.save_invoice_pdf names files
+        # (invoice number with "/" → "_", under invoices/).
+        object_key = f"invoices/{filename}"
+        if default_storage.exists(object_key):
+            return FileResponse(
+                default_storage.open(object_key, "rb"),
+                as_attachment=True,
+                filename=filename,
+                content_type="application/pdf",
+            )
+
+        return Response(
+            {"detail": "Invoice PDF is not ready yet. Try again in a moment."},
+            status=status.HTTP_202_ACCEPTED,
+        )
 
 
 # ── Webhook ───────────────────────────────────────────────────────────────────

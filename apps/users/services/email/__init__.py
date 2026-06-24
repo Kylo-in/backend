@@ -23,11 +23,17 @@ from .templates import (
     TwoFAOTPEmail,
     WeeklyDigestEmail,
     TeamInviteEmail,
+    BillingReceiptEmail,
+    BillingPaymentFailedEmail,
+    BillingSubscriptionEndedEmail,
+    BillingUpgradeEmail,
+    BillingRenewalReminderEmail,
+    BillingCardExpiryEmail,
 )
 
 
-def send_email_verification(email: str, verification_url: str) -> bool:
-    return EmailVerificationEmail().send(email, verification_url)
+def send_email_verification(email: str, verification_url: str, full_name: str = "") -> bool:
+    return EmailVerificationEmail().send(email, verification_url, full_name)
 
 
 def send_password_reset_email(email: str, reset_url: str) -> bool:
@@ -108,6 +114,34 @@ def send_weekly_digest_email(
     return WeeklyDigestEmail().send(email, full_name, stats, dashboard_url)
 
 
+# ── Billing emails ───────────────────────────────────────────
+# Thin convenience wrappers. The billing Celery tasks assemble the context
+# (amounts, GST rows, URLs) and call these; the email classes just format it.
+
+def send_billing_receipt_email(email, **kwargs) -> bool:
+    return BillingReceiptEmail().send(email, **kwargs)
+
+
+def send_billing_payment_failed_email(email, **kwargs) -> bool:
+    return BillingPaymentFailedEmail().send(email, **kwargs)
+
+
+def send_billing_subscription_ended_email(email, **kwargs) -> bool:
+    return BillingSubscriptionEndedEmail().send(email, **kwargs)
+
+
+def send_billing_upgrade_email(email, **kwargs) -> bool:
+    return BillingUpgradeEmail().send(email, **kwargs)
+
+
+def send_billing_renewal_reminder_email(email, **kwargs) -> bool:
+    return BillingRenewalReminderEmail().send(email, **kwargs)
+
+
+def send_billing_card_expiry_email(email, **kwargs) -> bool:
+    return BillingCardExpiryEmail().send(email, **kwargs)
+
+
 __all__ = [
     "send_email_verification",
     "send_password_reset_email",
@@ -119,4 +153,10 @@ __all__ = [
     "send_two_fa_otp_email",
     "send_weekly_digest_email",
     "send_team_invite_email",
+    "send_billing_receipt_email",
+    "send_billing_payment_failed_email",
+    "send_billing_subscription_ended_email",
+    "send_billing_upgrade_email",
+    "send_billing_renewal_reminder_email",
+    "send_billing_card_expiry_email",
 ]

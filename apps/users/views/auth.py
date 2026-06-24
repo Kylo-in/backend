@@ -72,7 +72,7 @@ class RegisterView(generics.CreateAPIView):
         verification_url = f"{frontend_url}/verify-email?token={token}"
 
         try:
-            send_email_verification(user.email, verification_url)
+            send_email_verification(user.email, verification_url, user.full_name)
         except Exception as e:
             logger.warning(f"Failed to send verification email to {user.email}: {e}")
 

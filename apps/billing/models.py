@@ -71,9 +71,13 @@ class Plan(models.Model):
     max_pages_scraped           = models.IntegerField(default=25)    # -1 = unlimited
     max_documents               = models.IntegerField(default=0)     # -1 = unlimited
 
-    # India tax fields. SaaS HSN is 998314; CGST/SGST/IGST all roll up to 18%.
-    # Kept per-plan in case ever needs a special rate (e.g. an OPC scheme).
-    gst_rate   = models.DecimalField(max_digits=5, decimal_places=2, default=18.00)
+    # India tax fields. SaaS HSN is 998314. GST defaults to 0 because Kylo is
+    # NOT GST-registered yet — we must not add tax on top of the plan price, or
+    # the invoice total (price * 1.18) would diverge from what Razorpay actually
+    # charges (the bare price). Kept per-plan so that, once registration is
+    # done, the rate can be raised back to 18.00 and CGST/SGST/IGST math resumes
+    # automatically everywhere it reads plan.gst_rate.
+    gst_rate   = models.DecimalField(max_digits=5, decimal_places=2, default=0.00)
     hsn_code   = models.CharField(max_length=10, default="998314")
     model_tier = models.CharField(
         max_length=10, choices=MODEL_TIER_CHOICES, default=MODEL_TIER_MINI,
@@ -229,6 +233,18 @@ class Subscription(models.Model):
     last_payment_attempt_at = models.DateTimeField(null=True, blank=True)
     next_payment_attempt_at = models.DateTimeField(null=True, blank=True)
     retry_count             = models.PositiveSmallIntegerField(default=0)
+
+    # ── Saved payment-method metadata — captured from Razorpay on each charge
+    # (apps.billing.tasks.capture_payment_method). Drives the "Visa ending 4242"
+    # line on receipt/dunning emails and the card-expiry reminder job. Only
+    # populated for card mandates (UPI/netbanking leave these blank).
+    card_last4         = models.CharField(max_length=4, blank=True)
+    card_network       = models.CharField(max_length=20, blank=True)  # Visa / Mastercard / RuPay …
+    card_expiry_month  = models.PositiveSmallIntegerField(null=True, blank=True)
+    card_expiry_year   = models.PositiveSmallIntegerField(null=True, blank=True)
+    # Set when a card-expiry reminder has been sent for the CURRENT card; reset
+    # whenever a different card is captured so a replacement card can re-remind.
+    card_expiry_reminded_at = models.DateTimeField(null=True, blank=True)
 
     # ── India GST fields ──────────────────────────────────────────────────
     # Optional GSTIN (15-char). If present, the customer can claim input tax

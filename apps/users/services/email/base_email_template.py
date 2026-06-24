@@ -72,12 +72,12 @@ class KyloEmailComponents:
     def header(logo_url: Optional[str] = None, brand_name: str = "Kylo") -> str:
         if logo_url:
             return f"""
-            <div style="text-align: center; padding: 30px 0 20px 0;">
-                <img src="{logo_url}" alt="{brand_name}" style="max-width: 180px; height: auto;">
+            <div style="text-align: left; padding: 28px 30px 12px 30px;">
+                <img src="{logo_url}" alt="{brand_name}" width="110" style="width: 110px; max-width: 110px; height: auto; display: inline-block;">
             </div>
             """
         return f"""
-        <div style="text-align: center; padding: 30px 0 20px 0;">
+        <div style="text-align: left; padding: 28px 30px 12px 30px;">
             <h1 style="
                 color: {KyloEmailStyles.KYLO_BLUE}; 
                 margin: 0; 
@@ -151,6 +151,34 @@ class KyloEmailComponents:
         </div>
         """
     
+    @staticmethod
+    def kylo_footer(
+        prefs_url: str = "#",
+        help_url: str = "#",
+        privacy_url: str = "#",
+        legal_name: str = "Kylo Technologies Pvt Ltd",
+        address: str = "91springboard, Koramangala, Bengaluru 560034, India",
+    ) -> str:
+        """Compact sign-off footer (company • address • prefs/help/privacy).
+
+        Used by emails that pass show_footer=False to build_html so they can
+        render this in-body instead of the default 'automated email' footer."""
+        S = KyloEmailStyles
+        return f"""
+        <div style="border-top: 1px solid {S.BORDER_COLOR}; margin-top: 28px; padding-top: 18px;">
+            <p style="font-size: 13px; font-weight: 700; color: {S.TEXT_PRIMARY}; margin: 0 0 4px 0;">{legal_name}</p>
+            <p style="font-size: 12px; color: {S.TEXT_MUTED}; margin: 0 0 10px 0;">{address}</p>
+            <p style="font-size: 12px; margin: 0 0 6px 0;">
+                <a href="{prefs_url}" style="color: {S.TEXT_SECONDARY}; text-decoration: underline;">Manage email preferences</a>
+                &nbsp;·&nbsp;
+                <a href="{help_url}" style="color: {S.TEXT_SECONDARY}; text-decoration: underline;">Help center</a>
+                &nbsp;·&nbsp;
+                <a href="{privacy_url}" style="color: {S.TEXT_SECONDARY}; text-decoration: underline;">Privacy</a>
+            </p>
+            <p style="font-size: 12px; color: {S.TEXT_MUTED}; margin: 0;">You're receiving this because you have a Kylo account.</p>
+        </div>
+        """
+
     @staticmethod
     def button(text: str, url: str, style: str = "primary") -> str:
         button_styles = {

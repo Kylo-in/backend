@@ -98,6 +98,12 @@ KYLO_SUPPORT_EMAIL  = env("KYLO_SUPPORT_EMAIL", "support@kylo.in")
 # Prefix shown in invoice numbers, e.g. "KYL/2026-27/000123".
 INVOICE_NUMBER_PREFIX = env("INVOICE_NUMBER_PREFIX", "KYL")
 
+# Grace window for the expiry backstop (billing.expire_lapsed_subscriptions):
+# how long PAST current_period_end before a lapsed sub is dropped to Free. A
+# small buffer avoids racing a renewal charge whose webhook is still in flight.
+# Set to 0 for strict "access ends exactly at the last paid period end".
+BILLING_EXPIRY_GRACE_HOURS = int(env("BILLING_EXPIRY_GRACE_HOURS", "24"))
+
 # ── Invoice PDF storage ──────────────────────────────────────────
 # Dev default: local filesystem under MEDIA_ROOT/invoices/. In prod set
 # INVOICE_STORAGE=s3 and the S3_* vars to push to E2E EOS / S3 / R2.
@@ -358,6 +364,11 @@ EMAIL_BACKEND    = "django_ses.SESBackend"
 DEFAULT_FROM_EMAIL = env("DEFAULT_FROM_EMAIL", "support@kylo.in")
 SERVER_EMAIL     = DEFAULT_FROM_EMAIL
 
+# Public https image for the email header logo. Blank → the header renders a
+# "Kylo" text wordmark instead. Must be defined here for the email service's
+# getattr(settings, "EMAIL_LOGO_URL") to see the .env value.
+EMAIL_LOGO_URL = env("EMAIL_LOGO_URL", "")
+
 
 # ─────────────────────────────────────────────────────────────
 # 12.  FRONTEND URL
@@ -435,6 +446,29 @@ CELERY_BEAT_SCHEDULE = {
     "reconcile-invoices-every-15-minutes": {
         "task": "billing.reconcile_invoices",
         "schedule": crontab(minute="*/15"),
+        "options": {"queue": "celery"},
+    },
+    # Expiry backstop — once the last paid period ends, drop the subscription to
+    # Free (covers cancel/halt/past_due whose webhook was missed). Hourly at :05
+    # so loss-of-access is timely; a grace window (BILLING_EXPIRY_GRACE_HOURS)
+    # keeps it from racing an in-flight renewal charge.
+    "expire-lapsed-subscriptions-hourly": {
+        "task": "billing.expire_lapsed_subscriptions",
+        "schedule": crontab(minute=5),
+        "options": {"queue": "celery"},
+    },
+    # Renewal reminders — daily 09:00 UTC; emails active paid subs renewing in
+    # ~3 days. The 1-day window means each sub is reminded exactly once.
+    "send-renewal-reminders-daily": {
+        "task": "billing.send_renewal_reminders",
+        "schedule": crontab(hour=9, minute=0),
+        "options": {"queue": "celery"},
+    },
+    # Card-expiry reminders — daily 09:30 UTC; emails subs whose saved card
+    # expires this month / next month (once per card).
+    "send-card-expiry-reminders-daily": {
+        "task": "billing.send_card_expiry_reminders",
+        "schedule": crontab(hour=9, minute=30),
         "options": {"queue": "celery"},
     },
 }

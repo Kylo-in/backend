@@ -8,6 +8,14 @@ from .contact_form_user import ContactFormUserEmail
 from .two_fa_otp import TwoFAOTPEmail
 from .weekly_digest import WeeklyDigestEmail
 from .team_invite import TeamInviteEmail
+from .billing import (
+    BillingReceiptEmail,
+    BillingPaymentFailedEmail,
+    BillingSubscriptionEndedEmail,
+    BillingUpgradeEmail,
+    BillingRenewalReminderEmail,
+    BillingCardExpiryEmail,
+)
 
 __all__ = [
     "EmailVerificationEmail",
@@ -20,4 +28,10 @@ __all__ = [
     "TwoFAOTPEmail",
     "WeeklyDigestEmail",
     "TeamInviteEmail",
+    "BillingReceiptEmail",
+    "BillingPaymentFailedEmail",
+    "BillingSubscriptionEndedEmail",
+    "BillingUpgradeEmail",
+    "BillingRenewalReminderEmail",
+    "BillingCardExpiryEmail",
 ]

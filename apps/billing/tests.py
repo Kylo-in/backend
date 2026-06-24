@@ -216,7 +216,9 @@ class PlanDefaultsTest(TestCase):
             max_chatbots=1,
             max_conversations_per_month=1000,
         )
-        self.assertEqual(plan.gst_rate, 18)
+        # GST defaults to 0 — Kylo is not GST-registered yet, so invoices are
+        # issued at the plan price with no tax added (total == subtotal).
+        self.assertEqual(plan.gst_rate, 0)
         self.assertEqual(plan.hsn_code, "998314")
         self.assertEqual(plan.model_tier, Plan.MODEL_TIER_MINI)
 
@@ -829,15 +831,18 @@ def _upgrade_fixtures(state="MH"):
             "max_pages_scraped": 10,
         },
     )
+    # Explicit gst_rate=18 so these exercise the GST-registered proration path
+    # (the model default is now 0 — Kylo is unregistered — which PlanDefaultsTest
+    # covers separately).
     launch = Plan.objects.create(
         name="launch_v1", version=1, display_name="Launch",
-        price_inr="1499.00", sort_order=1,
+        price_inr="1499.00", sort_order=1, gst_rate=Decimal("18.00"),
         max_chatbots=1, max_conversations_per_month=1000,
         razorpay_plan_id="plan_test_launch",
     )
     growth = Plan.objects.create(
         name="growth_v1", version=1, display_name="Growth",
-        price_inr="4999.00", sort_order=2,
+        price_inr="4999.00", sort_order=2, gst_rate=Decimal("18.00"),
         max_chatbots=3, max_conversations_per_month=3000,
         razorpay_plan_id="plan_test_growth",
     )
@@ -1237,14 +1242,17 @@ class InvoiceEndpointsTest(TestCase):
         self.assertEqual(resp.json(), [])
 
     def test_pdf_endpoint_renders_on_demand(self):
-        """If pdf_url is missing, hitting /pdf/ renders synchronously."""
+        """If pdf_url is missing, hitting /pdf/ renders synchronously and then
+        streams the PDF bytes back as an attachment (auth-protected, so it works
+        even in prod where Django doesn't serve /media/)."""
         Invoice.objects.filter(id=self.invoice.id).update(pdf_url="")
 
         resp = self.owner_client.get(
             reverse("billing-invoice-pdf", args=[self.invoice.id])
         )
         self.assertEqual(resp.status_code, 200)
-        self.assertTrue(resp.json()["pdf_url"])
+        self.assertEqual(resp["Content-Type"], "application/pdf")
+        self.assertIn("attachment", resp["Content-Disposition"])
 
         self.invoice.refresh_from_db()
         self.assertTrue(self.invoice.pdf_url)
@@ -1479,3 +1487,107 @@ class ReconcileSweepTest(TestCase):
         self.assertNotIn(trial_sub.id, ids)
         self.assertNotIn(pending_sub.id, ids)
         self.assertNotIn(no_rp_sub.id, ids)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Follow-ups: uncancel endpoint, card capture, card-expiry reminders
+# ─────────────────────────────────────────────────────────────────────────────
+
+class UncancelEndpointTest(TestCase):
+    """POST /uncancel/ creates a replacement mandate and clears the flag."""
+
+    def setUp(self):
+        self.sub, self.launch, _ = _upgrade_fixtures(state="MH")
+        self.sub.cancel_at_period_end = True
+        self.sub.save(update_fields=["cancel_at_period_end"])
+        self.api = APIClient()
+        self.api.force_authenticate(user=self.sub.user)
+
+    @mock.patch("apps.billing.views.get_razorpay_client")
+    def test_uncancel_replaces_and_clears_flag(self, mock_client):
+        mock_client.return_value.subscription.create.return_value = {"id": "sub_new_uc"}
+        mock_client.return_value.subscription.cancel.return_value = {"status": "cancelled"}
+
+        expected_start = int(self.sub.current_period_end.timestamp())
+        resp = self.api.post(reverse("billing-uncancel"))
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()["subscription_id"], "sub_new_uc")
+
+        self.sub.refresh_from_db()
+        self.assertFalse(self.sub.cancel_at_period_end)
+        self.assertEqual(self.sub.razorpay_subscription_id, "sub_new_uc")
+
+        # New Razorpay sub starts at the existing period end (no double charge).
+        args = mock_client.return_value.subscription.create.call_args[0][0]
+        self.assertEqual(args["start_at"], expected_start)
+
+    def test_uncancel_rejected_when_not_scheduled(self):
+        self.sub.cancel_at_period_end = False
+        self.sub.save(update_fields=["cancel_at_period_end"])
+        resp = self.api.post(reverse("billing-uncancel"))
+        self.assertEqual(resp.status_code, 400)
+
+
+class CapturePaymentMethodTest(TestCase):
+    """capture_payment_method stores card metadata; no-ops for non-card."""
+
+    def setUp(self):
+        self.sub, _, _ = _upgrade_fixtures(state="MH")
+
+    @mock.patch("apps.billing.services.razorpay_service.get_client")
+    def test_captures_card_and_expiry(self, mock_client):
+        from apps.billing.tasks import capture_payment_method
+        mock_client.return_value.payment.fetch.return_value = {
+            "method": "card", "card_id": "card_1",
+            "card": {"last4": "4242", "network": "Visa"},  # no expiry → triggers card.fetch
+        }
+        mock_client.return_value.card.fetch.return_value = {
+            "last4": "4242", "network": "Visa", "expiry_month": 8, "expiry_year": 2030,
+        }
+        capture_payment_method(self.sub.id, "pay_1")
+
+        self.sub.refresh_from_db()
+        self.assertEqual(self.sub.card_last4, "4242")
+        self.assertEqual(self.sub.card_network, "Visa")
+        self.assertEqual(self.sub.card_expiry_month, 8)
+        self.assertEqual(self.sub.card_expiry_year, 2030)
+
+    @mock.patch("apps.billing.services.razorpay_service.get_client")
+    def test_non_card_is_noop(self, mock_client):
+        from apps.billing.tasks import capture_payment_method
+        mock_client.return_value.payment.fetch.return_value = {"method": "upi"}
+        capture_payment_method(self.sub.id, "pay_2")
+        self.sub.refresh_from_db()
+        self.assertEqual(self.sub.card_last4, "")
+
+
+@override_settings(EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend",
+                   DEFAULT_FROM_EMAIL="support@kylo.in")
+class CardExpiryReminderTest(TestCase):
+    """send_card_expiry_reminders nudges soon-expiring cards exactly once."""
+
+    def setUp(self):
+        self.sub, _, _ = _upgrade_fixtures(state="MH")
+        self.sub.card_last4 = "4242"
+        self.sub.card_network = "Visa"
+
+    def test_reminds_card_expiring_this_month_once(self):
+        from apps.billing.tasks import send_card_expiry_reminders
+        now = timezone.now()
+        self.sub.card_expiry_month = now.month
+        self.sub.card_expiry_year = now.year
+        self.sub.save()
+
+        self.assertEqual(send_card_expiry_reminders()["sent"], 1)
+        self.sub.refresh_from_db()
+        self.assertIsNotNone(self.sub.card_expiry_reminded_at)
+        # Idempotent — already reminded for this card.
+        self.assertEqual(send_card_expiry_reminders()["sent"], 0)
+
+    def test_skips_card_far_in_future(self):
+        from apps.billing.tasks import send_card_expiry_reminders
+        self.sub.card_expiry_month = 1
+        self.sub.card_expiry_year = timezone.now().year + 5
+        self.sub.save()
+        self.assertEqual(send_card_expiry_reminders()["sent"], 0)
