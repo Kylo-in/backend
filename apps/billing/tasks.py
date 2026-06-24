@@ -136,10 +136,25 @@ def render_invoice_pdf(invoice_id: int) -> str:
     from decimal import Decimal as D
     half_rate = (D(plan.gst_rate) / D(2)).quantize(D("0.01"))
 
+    # Brand logo: prefer a configured remote URL (INVOICE_LOGO_URL, e.g. S3) so
+    # the logo is managed in one place; WeasyPrint fetches it at render time.
+    # If unset, fall back to the bundled icon embedded as a data URI — fully
+    # self-contained, no network dependency (the more reliable default).
+    logo_url = getattr(settings, "INVOICE_LOGO_URL", "") or ""
+    if not logo_url:
+        import base64
+        _logo_path = settings.BASE_DIR / "apps" / "billing" / "branding" / "kylo-logo.png"
+        try:
+            with open(_logo_path, "rb") as _lf:
+                logo_url = "data:image/png;base64," + base64.b64encode(_lf.read()).decode("ascii")
+        except Exception as exc:
+            logger.warning("Invoice logo not embedded (%s): %s", _logo_path, exc)
+
     context = {
         "invoice":   invoice,
         "plan":      plan,
         "half_rate": half_rate,
+        "logo_url":  logo_url,
         "amount_words": amount_to_indian_words(invoice.total_inr),
         "supplier": {
             "legal_name": settings.KYLO_LEGAL_NAME,

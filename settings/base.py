@@ -89,11 +89,11 @@ KYLO_GSTIN          = env("KYLO_GSTIN", "")
 # 2-char state code of the Kylo place of business (MH = Maharashtra by default).
 # Determines whether each invoice splits as CGST+SGST (intra-state)
 # or IGST (inter-state) — controlled per customer billing_state_code.
-KYLO_STATE_CODE     = env("KYLO_STATE_CODE", "MH")
+KYLO_STATE_CODE     = env("KYLO_STATE_CODE", "UP")   # Uttar Pradesh (Noida office)
 KYLO_LEGAL_NAME     = env("KYLO_LEGAL_NAME", "Kylo Technologies Pvt Ltd")
 # Postal address printed on every invoice. Keep on one line if possible so
 # the PDF template doesn't have to re-flow.
-KYLO_ADDRESS        = env("KYLO_ADDRESS", "Mumbai, Maharashtra, India")
+KYLO_ADDRESS        = env("KYLO_ADDRESS", "Noida, Uttar Pradesh, India")
 KYLO_SUPPORT_EMAIL  = env("KYLO_SUPPORT_EMAIL", "support@kylo.in")
 # Prefix shown in invoice numbers, e.g. "KYL/2026-27/000123".
 INVOICE_NUMBER_PREFIX = env("INVOICE_NUMBER_PREFIX", "KYL")
@@ -195,6 +195,7 @@ INSTALLED_APPS = [
     "django.contrib.sessions",
     "django.contrib.messages",
     "django.contrib.staticfiles",
+    "django.contrib.humanize",   # intcomma for invoice amounts
 
     # Third-party
     "corsheaders",
@@ -368,6 +369,12 @@ SERVER_EMAIL     = DEFAULT_FROM_EMAIL
 # "Kylo" text wordmark instead. Must be defined here for the email service's
 # getattr(settings, "EMAIL_LOGO_URL") to see the .env value.
 EMAIL_LOGO_URL = env("EMAIL_LOGO_URL", "")
+
+# Invoice PDF logo. If set (e.g. a public S3 URL), WeasyPrint fetches it at
+# render time. If blank, the invoice falls back to the bundled local icon
+# embedded as a data URI (self-contained, no network). Keep this image SMALL —
+# the receipt email attaches the invoice PDF, so a heavy logo bloats every send.
+INVOICE_LOGO_URL = env("INVOICE_LOGO_URL", "")
 
 
 # ─────────────────────────────────────────────────────────────

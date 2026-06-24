@@ -157,7 +157,7 @@ class KyloEmailComponents:
         help_url: str = "#",
         privacy_url: str = "#",
         legal_name: str = "Kylo Technologies Pvt Ltd",
-        address: str = "91springboard, Koramangala, Bengaluru 560034, India",
+        address: str = "Noida, Uttar Pradesh, India",
     ) -> str:
         """Compact sign-off footer (company • address • prefs/help/privacy).
 
