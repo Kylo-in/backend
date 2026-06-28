@@ -375,10 +375,24 @@ class VerifyPaymentView(APIView):
                         if (target_plan and target_plan.price_inr is not None
                                 and isinstance(paid_amount, int)):
                             expected_amount = int(round(float(target_plan.price_inr) * 100))
+                            if paid_amount < expected_amount:
+                                # Confirmed underpayment — the signature proves
+                                # authenticity, NOT amount. Never activate a plan
+                                # that wasn't fully paid; let the webhook reconcile.
+                                logger.warning(
+                                    "verify-payment REJECTED (underpaid): paid=%s expected=%s "
+                                    "plan=%s user=%s",
+                                    paid_amount, expected_amount,
+                                    getattr(target_plan, "id", None), request.user.email,
+                                )
+                                return Response(
+                                    {"detail": "Payment amount doesn't match the plan price."},
+                                    status=status.HTTP_400_BAD_REQUEST,
+                                )
                             if paid_amount != expected_amount:
                                 logger.warning(
-                                    "verify-payment amount mismatch: paid=%s expected=%s "
-                                    "plan=%s user=%s",
+                                    "verify-payment amount mismatch (overpaid/rounding): "
+                                    "paid=%s expected=%s plan=%s user=%s",
                                     paid_amount, expected_amount,
                                     getattr(target_plan, "id", None), request.user.email,
                                 )

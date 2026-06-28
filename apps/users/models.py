@@ -148,6 +148,8 @@ class User(AbstractBaseUser, PermissionsMixin):
     notif_marketing = models.BooleanField(default=False)
     # Invoices, renewals and failed-payment alerts (Billing card in the UI).
     notif_billing_alerts = models.BooleanField(default=True)
+    # Email me when one of my agents captures a new lead (Leads page).
+    notif_new_leads = models.BooleanField(default=True)
 
     # Tracking
     last_login_ip = models.GenericIPAddressField(null=True, blank=True)

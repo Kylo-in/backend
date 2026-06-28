@@ -1,10 +1,17 @@
 # apps/flows/views.py
+import csv
 import logging
-from rest_framework import status
+from datetime import timedelta
+
+from rest_framework import status, generics
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
+from rest_framework.pagination import PageNumberPagination
+from django.db.models import Count, Q
+from django.http import HttpResponse
 from django.shortcuts import get_object_or_404
+from django.utils import timezone
 
 from apps.chatbots.models import Chatbot
 from .models import FlowDefinition, WebhookConfig, LeadCapture, WebhookLog
@@ -13,6 +20,7 @@ from .serializers import (
     FlowDefinitionWriteSerializer,
     WebhookConfigSerializer,
     LeadCaptureSerializer,
+    AccountLeadSerializer,
     WebhookLogSerializer,
 )
 
@@ -297,6 +305,165 @@ class LeadDeleteView(APIView):
         lead = get_object_or_404(LeadCapture, id=lead_id, chatbot__user=_owner(request))
         lead.delete()
         return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+# ----------------------------------------------------------
+# Account-wide leads — the Leads page (across every bot the owner has)
+# ----------------------------------------------------------
+_LEAD_WINDOWS = {
+    "d1":  timedelta(days=1),
+    "d7":  timedelta(days=7),
+    "d30": timedelta(days=30),
+}
+
+
+def _account_leads_qs(request):
+    """Every real lead in the requester's account, newest first.
+
+    Excludes only 'other' (dashboard 'Test your bot' captures). We intentionally
+    do NOT filter out soft-deleted bots: a captured lead is a business asset and
+    must not disappear from the owner's Leads if the agent is later deleted."""
+    return (
+        LeadCapture.objects
+        .filter(chatbot__user=_owner(request))
+        .exclude(source=LeadCapture.SOURCE_OTHER)
+        .select_related("chatbot", "conversation")
+    )
+
+
+def _apply_lead_filters(request, qs):
+    """Shared source / agent / search / time / sort filtering (list + export)."""
+    p = request.query_params
+
+    source = (p.get("source") or "").strip()
+    if source and source != "all":
+        qs = qs.filter(source=source)
+
+    agent = (p.get("agent") or "").strip()
+    if agent and agent != "all":
+        qs = qs.filter(chatbot_id=agent)
+
+    search = (p.get("search") or "").strip()
+    if search:
+        qs = qs.filter(
+            Q(name__icontains=search)
+            | Q(email__icontains=search)
+            | Q(company__icontains=search)
+        )
+
+    window = (p.get("window") or "").strip()
+    if window in _LEAD_WINDOWS:
+        qs = qs.filter(created_at__gte=timezone.now() - _LEAD_WINDOWS[window])
+
+    ordering = (p.get("ordering") or "").strip().lower()
+    if ordering in ("oldest", "captured_at", "asc"):
+        return qs.order_by("created_at")
+    return qs.order_by("-created_at")
+
+
+class LeadsPagination(PageNumberPagination):
+    page_size = 50
+    page_size_query_param = "page_size"
+    max_page_size = 200
+
+
+class AccountLeadListView(generics.ListAPIView):
+    """GET /api/v1/flows/leads/ — account-wide leads, filtered + paginated."""
+    serializer_class = AccountLeadSerializer
+    permission_classes = [IsAuthenticated]
+    pagination_class = LeadsPagination
+
+    def get_queryset(self):
+        return _apply_lead_filters(self.request, _account_leads_qs(self.request))
+
+
+def _pct_change(cur, prev):
+    if prev:
+        return round((cur - prev) / prev * 100)
+    return 100 if cur else 0
+
+
+class LeadStatsView(APIView):
+    """GET /api/v1/flows/leads/stats/ — headline counts, deltas, top source, agents."""
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        qs = _account_leads_qs(request)
+        now = timezone.now()
+
+        total = qs.count()
+
+        # Rolling 30-day window powers the "all-time" card's delta (vs prior 30d).
+        last30 = qs.filter(created_at__gte=now - timedelta(days=30)).count()
+        prev30 = qs.filter(
+            created_at__gte=now - timedelta(days=60),
+            created_at__lt=now - timedelta(days=30),
+        ).count()
+
+        # "This month" = current calendar month (matches the card copy).
+        month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        this_month = qs.filter(created_at__gte=month_start).count()
+        prev_month_start = (month_start - timedelta(days=1)).replace(day=1)
+        last_month = qs.filter(
+            created_at__gte=prev_month_start, created_at__lt=month_start
+        ).count()
+
+        this_week = qs.filter(created_at__gte=now - timedelta(days=7)).count()
+        prev_week = qs.filter(
+            created_at__gte=now - timedelta(days=14),
+            created_at__lt=now - timedelta(days=7),
+        ).count()
+
+        by_source = list(qs.values("source").annotate(c=Count("id")).order_by("-c"))
+        top_source = None
+        if by_source:
+            top = by_source[0]
+            top_source = {
+                "key": top["source"],
+                "label": dict(LeadCapture.SOURCE_CHOICES).get(top["source"], top["source"]),
+                "pct": round(top["c"] / total * 100) if total else 0,
+            }
+
+        agents = [
+            {"id": str(a["chatbot_id"]), "name": a["chatbot__name"]}
+            for a in qs.values("chatbot_id", "chatbot__name")
+                       .distinct().order_by("chatbot__name")
+        ]
+
+        return Response({
+            "total": total,
+            "total_delta_pct": _pct_change(last30, prev30),
+            "this_month": this_month,
+            "month_delta_pct": _pct_change(this_month, last_month),
+            "this_week": this_week,
+            "week_delta_pct": _pct_change(this_week, prev_week),
+            "top_source": top_source,
+            "agents": agents,
+        })
+
+
+class LeadExportView(APIView):
+    """GET /api/v1/flows/leads/export/ — CSV of all matching leads (same filters)."""
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        qs = _apply_lead_filters(request, _account_leads_qs(request))
+
+        resp = HttpResponse(content_type="text/csv")
+        resp["Content-Disposition"] = 'attachment; filename="kylo-leads.csv"'
+        writer = csv.writer(resp)
+        writer.writerow(["Name", "Email", "Phone", "Company", "Source", "Agent", "Captured", "Notes"])
+        labels = dict(LeadCapture.SOURCE_CHOICES)
+        for lead in qs.iterator():
+            data = lead.data if isinstance(lead.data, dict) else {}
+            writer.writerow([
+                lead.name, lead.email, lead.phone, lead.company,
+                labels.get(lead.source, lead.source),
+                lead.chatbot.name,
+                lead.created_at.isoformat(),
+                data.get("notes", ""),
+            ])
+        return resp
 
 
 # ----------------------------------------------------------

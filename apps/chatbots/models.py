@@ -3,6 +3,7 @@ from django.db import models, transaction
 from django.conf import settings
 from apps.knowledgebase.models import KnowledgeSource
 from apps.chatbots.managers import ChatbotManager, ConversationManager
+from apps.core.encryption import EncryptedTextField
 import uuid
 import secrets
 
@@ -344,22 +345,6 @@ class Chatbot(models.Model):
         (PERSONALITY_CONCISE, "Concise"),
     ]
 
-    # Bot mode — chosen once in the wizard, decides whether a human can ever
-    # step in. Drives:
-    #   - Whether the Inbox tab + live-chat consumer are surfaced for this bot
-    #   - Whether the `transfer_to_human` tool is auto-enabled
-    #   - Whether the widget shows "An agent will reach out" handoff state
-    #
-    # ai_only            — pure AI; no live takeover. Hides the inbox.
-    # ai_with_live_chat  — AI handles by default, human can join the conversation.
-    MODE_AI_ONLY           = "ai_only"
-    MODE_AI_WITH_LIVE_CHAT = "ai_with_live_chat"
-
-    MODE_CHOICES = [
-        (MODE_AI_ONLY,           "AI only"),
-        (MODE_AI_WITH_LIVE_CHAT, "AI + Live chat"),
-    ]
-
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     user = models.ForeignKey(
         settings.AUTH_USER_MODEL,
@@ -542,18 +527,6 @@ class Chatbot(models.Model):
         ),
     )
 
-    # Bot mode — see MODE_CHOICES above for behavioural implications.
-    bot_mode = models.CharField(
-        max_length=20,
-        choices=MODE_CHOICES,
-        default=MODE_AI_ONLY,
-        db_index=True,
-        help_text=(
-            "Whether a human can step into conversations. "
-            "ai_only = pure AI. ai_with_live_chat = AI + agent inbox + handoff."
-        ),
-    )
-
     # ── Capabilities / tools (the "Skills" toggles) ──────────────────────────
     # Which tools the model may call at runtime. Each key resolves to a Tool
     # class in apps.chatbots.tools. Behaviour changes = edit this list, no
@@ -732,11 +705,15 @@ class Conversation(models.Model):
     SOURCE_DASHBOARD = "dashboard"
     SOURCE_WIDGET = "widget"
     SOURCE_API = "api"
-    
+    SOURCE_MESSENGER = "messenger"
+    SOURCE_INSTAGRAM = "instagram"
+
     SOURCE_CHOICES = [
         (SOURCE_DASHBOARD, "Dashboard"),
         (SOURCE_WIDGET, "Embedded Widget"),
         (SOURCE_API, "API"),
+        (SOURCE_MESSENGER, "Facebook Messenger"),
+        (SOURCE_INSTAGRAM, "Instagram"),
     ]
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
@@ -1140,3 +1117,57 @@ class RoutingDecision(models.Model):
 
     def __str__(self):
         return f"RoutingDecision({self.selected_tier}/{self.selected_model} for msg {self.message_id})"
+
+
+class ChannelConnection(models.Model):
+    """
+    Links a Kylo agent to an external messaging channel (Meta Messenger /
+    Instagram). One row per connected Page / IG account. The agent answering is
+    `chatbot`; `access_token` is the page/IG Send-API token.
+
+    SECURITY TODO: encrypt `access_token` at rest before production — it's a
+    bearer credential to the customer's Page/IG account.
+    """
+    PLATFORM_MESSENGER = "messenger"
+    PLATFORM_INSTAGRAM = "instagram"
+    PLATFORM_CHOICES = [
+        (PLATFORM_MESSENGER, "Messenger"),
+        (PLATFORM_INSTAGRAM, "Instagram"),
+    ]
+
+    STATUS_CONNECTED = "connected"
+    STATUS_NEEDS_REAUTH = "needs_reauth"
+    STATUS_DISABLED = "disabled"
+    STATUS_CHOICES = [
+        (STATUS_CONNECTED, "Connected"),
+        (STATUS_NEEDS_REAUTH, "Needs reconnect"),
+        (STATUS_DISABLED, "Disabled"),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    chatbot = models.ForeignKey(
+        "chatbots.Chatbot", on_delete=models.CASCADE, related_name="channels",
+    )
+    platform = models.CharField(max_length=20, choices=PLATFORM_CHOICES)
+    external_id = models.CharField(
+        max_length=128,
+        help_text="Page ID (Messenger) or Instagram business/user ID — the webhook recipient id.",
+    )
+    external_name = models.CharField(max_length=200, blank=True, default="")
+    access_token = EncryptedTextField(help_text="Page/IG Send-API token (encrypted at rest).")
+    token_expires_at = models.DateTimeField(null=True, blank=True)
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default=STATUS_CONNECTED)
+    connected_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="channel_connections",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "channel_connections"
+        unique_together = ("platform", "external_id")
+        indexes = [models.Index(fields=["platform", "external_id"])]
+
+    def __str__(self):
+        return f"{self.get_platform_display()}: {self.external_name or self.external_id} → {self.chatbot_id}"

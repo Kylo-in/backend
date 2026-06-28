@@ -18,6 +18,7 @@ from .templates import (
     PasswordChangedEmail,
     WelcomeEmail,
     ChatbotCreatedEmail,
+    NewLeadEmail,
     ContactFormAdminEmail,
     ContactFormUserEmail,
     TwoFAOTPEmail,
@@ -52,6 +53,16 @@ def send_welcome_email(email: str, full_name: str, dashboard_url: str = None) ->
 
 def send_chatbot_created_notification(email: str, full_name: str, chatbot_name: str, chatbot_url: str) -> bool:
     return ChatbotCreatedEmail().send(email, full_name, chatbot_name, chatbot_url)
+
+
+def send_new_lead_notification(
+    email: str, full_name: str, lead_name: str, lead_email: str, lead_phone: str,
+    source_label: str, agent_name: str, notes: str, leads_url: str,
+) -> bool:
+    return NewLeadEmail().send(
+        email, full_name, lead_name, lead_email, lead_phone,
+        source_label, agent_name, notes, leads_url,
+    )
 
 
 def send_contact_form_admin_notification(

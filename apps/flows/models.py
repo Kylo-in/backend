@@ -216,8 +216,50 @@ class LeadCapture(models.Model):
         related_name="leads",
     )
 
-    # All collected slot data (name, email, phone, etc.)
+    # All collected slot data (name, email, phone, etc.) — raw source of truth.
     data = models.JSONField(default=dict)
+
+    # ── Denormalized, queryable copies of the most-used `data` keys ─────────
+    # `data` stays the raw bag; these mirror the common contact fields as real
+    # indexed columns so the account-wide Leads page can filter / search / sort
+    # without scanning JSON. Populated at capture time (capture_lead tool) and
+    # backfilled for historical rows (migration 0004).
+    name    = models.CharField(max_length=200, blank=True, default="")
+    email   = models.CharField(max_length=320, blank=True, default="", db_index=True)
+    phone   = models.CharField(max_length=40,  blank=True, default="")
+    company = models.CharField(max_length=200, blank=True, default="")
+
+    # Channel the lead arrived on. Denormalized from conversation.source at
+    # capture time so it stays filterable without a join and survives even if
+    # the conversation is later pruned.
+    SOURCE_WIDGET    = "widget"
+    SOURCE_MESSENGER = "messenger"
+    SOURCE_INSTAGRAM = "instagram"
+    SOURCE_API       = "api"
+    SOURCE_OTHER     = "other"
+    SOURCE_CHOICES = [
+        (SOURCE_WIDGET,    "Website widget"),
+        (SOURCE_MESSENGER, "Messenger"),
+        (SOURCE_INSTAGRAM, "Instagram"),
+        (SOURCE_API,       "API"),
+        (SOURCE_OTHER,     "Other"),
+    ]
+    source = models.CharField(
+        max_length=20, choices=SOURCE_CHOICES,
+        default=SOURCE_WIDGET, db_index=True,
+    )
+
+    # ── Dedup / touchpoint tracking ─────────────────────────────────────────
+    # A lead is one CONTACT, deduped by email within the account (market
+    # standard). `source` is the first/primary channel; `sources` is the full
+    # set they came in on; `capture_count` is how many times we captured them;
+    # `last_seen_at` is the most recent capture (created_at stays first-seen).
+    sources       = models.JSONField(default=list, blank=True)
+    capture_count = models.PositiveIntegerField(default=1)
+    last_seen_at  = models.DateTimeField(auto_now=True)
+    # One entry per capture: [{"source": ..., "at": ISO8601}] — the contact's
+    # touchpoint timeline shown in the lead drawer.
+    touchpoints   = models.JSONField(default=list, blank=True)
 
     # Webhook execution result
     webhook_fired    = models.BooleanField(default=False)
@@ -231,11 +273,80 @@ class LeadCapture(models.Model):
         ordering  = ["-created_at"]
         indexes   = [
             models.Index(fields=["chatbot", "-created_at"]),
+            models.Index(fields=["source", "-created_at"]),
         ]
 
     def __str__(self):
         email = self.data.get("email") or self.data.get("user_email", "unknown")
         return f"Lead: {email} — {self.chatbot.name}"
+
+    @classmethod
+    def record_capture(cls, *, chatbot, conversation, data, source):
+        """Upsert a lead, deduped by email (then phone) within the account.
+
+        Market-standard 'one contact, many touchpoints': a repeat contact updates
+        the existing lead — fills blank fields, merges the raw data, records the
+        new source, bumps the count and points at the latest conversation —
+        instead of creating a duplicate row. Returns (lead, created).
+        """
+        from django.utils import timezone
+
+        data = data or {}
+        email = (data.get("email") or "").strip()
+        phone = (data.get("phone") or "").strip()
+        owner_id = chatbot.user_id
+        # One timeline entry per capture: which channel, which agent, when, and
+        # a link back to that specific conversation.
+        touchpoint = {
+            "source": source or "",
+            "at": timezone.now().isoformat(),
+            "agent": getattr(chatbot, "name", "") or "",
+            "conversation_id": str(conversation.id) if conversation is not None else None,
+        }
+
+        existing = None
+        if email:
+            existing = (cls.objects
+                        .filter(chatbot__user_id=owner_id, email__iexact=email)
+                        .order_by("created_at").first())
+        elif phone:
+            existing = (cls.objects
+                        .filter(chatbot__user_id=owner_id, phone=phone)
+                        .order_by("created_at").first())
+
+        def _t(key, limit):
+            return str(data.get(key) or "")[:limit]
+
+        if existing is not None:
+            merged = dict(existing.data or {})
+            for k, v in data.items():
+                if v:
+                    merged[k] = v
+            existing.data = merged
+            existing.name = existing.name or _t("name", 200)
+            existing.email = existing.email or _t("email", 320)
+            existing.phone = existing.phone or _t("phone", 40)
+            existing.company = existing.company or _t("company", 200)
+            srcs = list(existing.sources or [])
+            for s in (existing.source, source):
+                if s and s not in srcs:
+                    srcs.append(s)
+            existing.sources = srcs
+            existing.capture_count = (existing.capture_count or 1) + 1
+            existing.touchpoints = list(existing.touchpoints or []) + [touchpoint]
+            if conversation is not None:
+                existing.conversation = conversation
+            existing.save()
+            return existing, False
+
+        lead = cls.objects.create(
+            chatbot=chatbot, conversation=conversation, data=data,
+            name=_t("name", 200), email=_t("email", 320),
+            phone=_t("phone", 40), company=_t("company", 200),
+            source=source, sources=[source] if source else [],
+            touchpoints=[touchpoint],
+        )
+        return lead, True
 
 
 class WebhookLog(models.Model):

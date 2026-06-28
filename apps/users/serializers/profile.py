@@ -93,6 +93,7 @@ class UserSerializer(serializers.ModelSerializer):
             "notif_weekly_digest",
             "notif_marketing",
             "notif_billing_alerts",
+            "notif_new_leads",
             # Team role + chatbot permissions (owner | member).
             "team",
         ]
@@ -116,6 +117,7 @@ class NotificationPreferencesSerializer(serializers.ModelSerializer):
             "notif_weekly_digest",
             "notif_marketing",
             "notif_billing_alerts",
+            "notif_new_leads",
         ]
 
 

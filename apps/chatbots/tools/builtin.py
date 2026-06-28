@@ -1,16 +1,16 @@
 # apps/chatbots/tools/builtin.py
 """
-Built-in tools shipped with Kylo. Each maps to a "Skill" toggle in the UI.
+Built-in tools shipped with Kylo. Each maps to a "Skill" in the UI.
 
-Capability sets (templates just preset which of these are enabled):
-  FAQ              -> [knowledge_search]
-  Lead generation  -> [knowledge_search, capture_lead]
-  Ecommerce        -> [knowledge_search, lookup_order, recommend_products]
-  + transfer_to_human is useful on almost any bot.
+Current capabilities:
+  knowledge_search  -> always-on baseline (RAG over the agent's knowledge)
+  capture_lead      -> optional; save a lead (+ optional webhook)
+
+To add a capability: write a Tool subclass here and register it in
+apps/chatbots/tools/__init__.py. Nothing else is required.
 """
 from __future__ import annotations
 
-import json
 import logging
 from typing import Any, Dict
 
@@ -21,9 +21,20 @@ from .base import Tool, ToolContext
 
 logger = logging.getLogger(__name__)
 
+# Conversation channel → LeadCapture.source. Unknown/None collapses to the
+# widget (the dominant origin); non-channel sources (e.g. dashboard test chats)
+# become "other".
+_LEAD_SOURCES = {"widget", "messenger", "instagram", "api"}
+
+
+def _lead_source(channel) -> str:
+    if channel in _LEAD_SOURCES:
+        return channel
+    return "widget" if not channel else "other"
+
 
 class KnowledgeSearchTool(Tool):
-    """RAG over the chatbot's own knowledge source. The bridge to Knowledge."""
+    """RAG over the agent's own knowledge source. The bridge to Knowledge."""
 
     key = "knowledge_search"
     name = "search_knowledge_base"
@@ -53,8 +64,8 @@ class KnowledgeSearchTool(Tool):
         chatbot = ctx.chatbot
         query = (args.get("query") or ctx.user_message or "").strip()
 
-        # Bot ↔ KnowledgeSource is now FK (one bot → many sources). Search
-        # spans every attached source.
+        # Bot ↔ KnowledgeSource is FK (one bot → many sources). Search spans
+        # every attached source.
         has = await ChatbotService._check_embeddings_exist(chatbot)
         if not has:
             return {"found": False, "reason": "no_embeddings", "chunks": []}
@@ -98,9 +109,14 @@ class CaptureLeadTool(Tool):
     key = "capture_lead"
     name = "capture_lead"
     description = (
-        "Save the visitor's contact details as a lead. Call this once you have "
-        "collected at least an email or phone number from a user who is "
-        "interested, wants a follow-up, a demo, a quote, or to be contacted."
+        "Collect the visitor's contact details (name, email, phone) so a human "
+        "can follow up. Call this IMMEDIATELY, without asking permission, "
+        "whenever the visitor wants to get in touch, reach a person / "
+        "representative / the team / the founder, request a callback, demo or "
+        "quote, or asks for something a human should follow up on. On the first "
+        "call pass NO arguments. Then, as the visitor provides their email or "
+        "phone, call it again passing each value you receive. NEVER ask 'would "
+        "you like me to capture your details?'."
     )
     parameters = {
         "type": "object",
@@ -117,27 +133,118 @@ class CaptureLeadTool(Tool):
         "required": [],
     }
 
+    # Fields that must be collected before a lead is saved on conversational
+    # channels. The widget enforces required fields in its own inline form.
+    DEFAULT_REQUIRED = ("email", "phone")
+
+    def _required_fields(self):
+        cfg = self.config or {}
+        req = cfg.get("required_fields")
+        if isinstance(req, (list, tuple)) and req:
+            return [str(f) for f in req]
+        return list(self.DEFAULT_REQUIRED)
+
     async def execute(self, args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
         from apps.flows.models import LeadCapture
+        from apps.chatbots.channels.adapters import get_adapter
 
-        data = {k: v for k, v in args.items() if v}
-        if not (data.get("email") or data.get("phone")):
-            return {"saved": False, "reason": "need_email_or_phone"}
+        new_data = {k: v for k, v in args.items() if v}
+
+        # Already captured this conversation — don't re-collect.
+        conv = ctx.conversation
+        meta = (getattr(conv, "visitor_metadata", None) or {}) if conv is not None else {}
+        if meta.get("lead_captured"):
+            return {
+                "already_captured": True,
+                "note": "The visitor already submitted their details; thank them and do not ask again.",
+            }
+
+        # The adapter decides HOW this channel collects + presents the request;
+        # the tool stays channel-agnostic and only records an abstract
+        # ctx.lead_request (rendered after the loop by the same adapter).
+        adapter = get_adapter(getattr(ctx, "channel", "widget"))
+        cfg = self.config or {}
+        required = self._required_fields()
+
+        # ── Form channels (widget): trigger the form once. It collects + saves
+        # out of band (widget_submit_lead endpoint), so the tool just records the
+        # request and the adapter renders the form.
+        if adapter.collection_mode == "form" and not (new_data.get("email") or new_data.get("phone")):
+            ctx.lead_request = {"required": required, "missing": list(required), "have": {}, "config": cfg}
+            return {"form_shown": True, "note": adapter.lead_prompt_note(list(required))}
+
+        # ── Conversational channels: accumulate the fields the visitor gives
+        # across turns; only save once everything required is present, letting the
+        # adapter word the prompt for whatever is still missing.
+        partial = dict(meta.get("lead_partial") or {})
+        partial.update(new_data)
+        missing = [f for f in required if not partial.get(f)]
+
+        if adapter.collection_mode == "conversational" and missing:
+            await _persist_meta(conv, {"lead_partial": partial})
+            ctx.lead_request = {"required": required, "missing": missing, "have": partial, "config": cfg}
+            return {
+                "need_details": True,
+                "missing": missing,
+                "note": adapter.lead_prompt_note(missing),
+            }
+
+        # All required fields collected — save the merged set.
+        data = partial or new_data
 
         @sync_to_async
         def _save():
-            return LeadCapture.objects.create(
-                chatbot=ctx.chatbot,
-                conversation=ctx.conversation,
-                data=data,
-            )
+            # On the Meta/async path Postgres often drops this thread's idle
+            # connection during the few-second gap between turns. A stale
+            # connection only fails *on use*, and close_old_connections() won't
+            # drop one that isn't already flagged as errored — so we force-close
+            # before each attempt to guarantee a fresh reconnect, then retry.
+            import time as _time
+            from django.db import connection, close_old_connections
+
+            last_err = None
+            for _attempt in range(4):
+                try:
+                    if not connection.in_atomic_block:
+                        connection.close()  # force a fresh connection on next query
+                except Exception:
+                    pass
+                try:
+                    # Upsert: dedupe by email/phone within the account so one
+                    # person is one lead, enriched across touchpoints.
+                    return LeadCapture.record_capture(
+                        chatbot=ctx.chatbot,
+                        conversation=ctx.conversation,
+                        data=data,
+                        source=_lead_source(getattr(ctx, "channel", None)),
+                    )
+                except Exception as e:
+                    last_err = e
+                    close_old_connections()
+                    _time.sleep(0.3)
+            raise last_err
 
         try:
-            lead = await _save()
+            lead, created = await _save()
             ctx.lead = lead
         except Exception as e:
             logger.exception("capture_lead failed: %s", e)
+            # Don't lose what the visitor gave us — persist the collected fields
+            # so a follow-up turn retries the save instead of re-asking for them.
+            await _persist_meta(conv, {"lead_partial": data})
             return {"saved": False, "reason": "error"}
+
+        # Notify the owner only on a brand-NEW contact — best-effort, off the
+        # reply path (Celery). Re-captures of a known contact don't re-email.
+        if created:
+            try:
+                from apps.flows.tasks import notify_new_lead
+                await sync_to_async(notify_new_lead.delay)(str(lead.id))
+            except Exception:
+                logger.warning("capture_lead: could not enqueue new-lead notification", exc_info=True)
+
+        # Mark captured + clear the partial so we never collect twice.
+        await _persist_meta(conv, {"lead_captured": True}, clear_partial=True)
 
         # Optional outbound webhook (tool_config["capture_lead"]["webhook_url"]).
         webhook_url = (self.config or {}).get("webhook_url")
@@ -161,133 +268,35 @@ def _mark_webhook(lead, fired, status):
     lead.save(update_fields=["webhook_fired", "webhook_response"])
 
 
-class TransferToHumanTool(Tool):
-    """Signal that the conversation should be handed to a human agent."""
+@sync_to_async
+def _persist_meta(conv, updates, clear_partial=False):
+    """Merge keys into conversation.visitor_metadata and persist.
 
-    key = "transfer_to_human"
-    name = "transfer_to_human"
-    description = (
-        "Hand the conversation to a human agent. Call this when the user "
-        "explicitly asks for a person, is frustrated, or asks something you "
-        "cannot resolve with the available tools and knowledge."
-    )
-    parameters = {
-        "type": "object",
-        "properties": {
-            "reason": {
-                "type": "string",
-                "description": "Brief reason for the handoff (shown to the agent).",
-            }
-        },
-        "required": [],
-    }
-
-    async def execute(self, args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
-        ctx.handoff = True
-        ctx.events.append({"type": "handoff", "reason": args.get("reason", "")})
-        return {
-            "transferred": True,
-            "message": "A team member will join this conversation shortly.",
-        }
-
-
-class LookupOrderTool(Tool):
+    Best-effort: refreshes the DB connection (the local pgvector issue can drop
+    it mid-turn) and never raises, so a metadata write can't break the reply.
     """
-    Fetch live order status from an external endpoint configured per-bot.
+    if conv is None:
+        return
+    import time as _time
+    from django.db import connection, close_old_connections
 
-    tool_config["lookup_order"] = {"endpoint": "https://.../orders/{order_id}",
-                                   "api_key": "..."}  # optional bearer
-    NOTE: never let the model touch the DB directly — this calls a controlled,
-    parameterised endpoint the bot owner configures.
-    """
-
-    key = "lookup_order"
-    name = "lookup_order"
-    description = (
-        "Look up the live status of a customer's order by order ID or email. "
-        "Use for questions about order status, shipping, tracking, or delivery."
-    )
-    requires_config = True
-    parameters = {
-        "type": "object",
-        "properties": {
-            "order_id": {"type": "string", "description": "The order number/ID."},
-            "email": {"type": "string", "description": "Email the order was placed with."},
-        },
-        "required": [],
-    }
-
-    async def execute(self, args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
-        endpoint = (self.config or {}).get("endpoint")
-        if not endpoint:
-            return {"error": "order_lookup_not_configured"}
-
-        order_id = (args.get("order_id") or "").strip()
-        email = (args.get("email") or "").strip()
-        if not (order_id or email):
-            return {"error": "need_order_id_or_email"}
-
-        url = endpoint.replace("{order_id}", order_id)
-        headers = {}
-        if self.config.get("api_key"):
-            headers["Authorization"] = f"Bearer {self.config['api_key']}"
+    for _attempt in range(3):
         try:
-            async with httpx.AsyncClient(timeout=8) as client:
-                resp = await client.get(
-                    url,
-                    params={"email": email} if email else None,
-                    headers=headers,
-                )
-                resp.raise_for_status()
-                return {"order": resp.json()}
-        except Exception as e:
-            logger.warning("lookup_order failed: %s", e)
-            return {"error": "lookup_failed"}
-
-
-class RecommendProductsTool(Tool):
-    """
-    Suggest products from the bot owner's catalog.
-
-    tool_config["recommend_products"] = {"endpoint": "https://.../search", "api_key": "..."}
-    The endpoint should accept a query and return a list of products.
-    """
-
-    key = "recommend_products"
-    name = "recommend_products"
-    description = (
-        "Search the product catalog and recommend products that match the "
-        "customer's needs. Use when the user is shopping or asks what to buy."
-    )
-    requires_config = True
-    parameters = {
-        "type": "object",
-        "properties": {
-            "query": {
-                "type": "string",
-                "description": "What the customer is looking for (category, need, budget).",
-            },
-            "limit": {"type": "integer", "description": "Max products to return.", "default": 3},
-        },
-        "required": ["query"],
-    }
-
-    async def execute(self, args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
-        endpoint = (self.config or {}).get("endpoint")
-        if not endpoint:
-            return {"error": "catalog_not_configured"}
-        headers = {}
-        if self.config.get("api_key"):
-            headers["Authorization"] = f"Bearer {self.config['api_key']}"
+            if not connection.in_atomic_block:
+                connection.close()  # force a fresh connection (idle drop on the async path)
+        except Exception:
+            pass
         try:
-            async with httpx.AsyncClient(timeout=8) as client:
-                resp = await client.get(
-                    endpoint,
-                    params={"q": args.get("query", ""), "limit": args.get("limit", 3)},
-                    headers=headers,
-                )
-                resp.raise_for_status()
-                return {"products": resp.json()}
-        except Exception as e:
-            logger.warning("recommend_products failed: %s", e)
-            return {"error": "catalog_lookup_failed"}
+            meta = dict(getattr(conv, "visitor_metadata", None) or {})
+            meta.update(updates)
+            if clear_partial:
+                meta.pop("lead_partial", None)
+            conv.visitor_metadata = meta
+            conv.save(update_fields=["visitor_metadata"])
+            return
+        except Exception:
+            close_old_connections()
+            _time.sleep(0.3)
+    # Persisted lead is already saved; only the conversation flag failed. Log it
+    # so a re-prompt / rare duplicate (during a DB outage) is traceable.
+    logger.warning("capture_lead: could not persist conversation metadata after retries: %s", updates)

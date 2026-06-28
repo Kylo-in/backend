@@ -1,7 +1,8 @@
-# Kylo backend — Gunicorn web (Django WSGI)
+# Kylo backend — Gunicorn web (Django ASGI + Channels WebSocket)
 # Install: sudo cp deploy/systemd/kylo-*.service /etc/systemd/system/
 #          sudo systemctl daemon-reload && sudo systemctl enable --now kylo-web
-# Requires: pip install gunicorn  (into kylovenv)
+# Requires: pip install gunicorn uvicorn[standard]  (into kylovenv)
+# Serves HTTP and the widget chat WebSocket (/ws/widget/<token>/) in one process.
 
 [Unit]
 Description=Kylo backend (gunicorn)
@@ -17,8 +18,9 @@ WorkingDirectory=/home/kuldeep/Desktop/source/dev/k/backend
 EnvironmentFile=/home/kuldeep/Desktop/source/dev/k/backend/.env
 # NOTE: ensure .env sets DJANGO_SETTINGS_MODULE=settings.prod (not kylobackend.settings.prod)
 ExecStart=/home/kuldeep/Desktop/source/dev/k/backend/kylovenv/bin/gunicorn \
-    kylobackend.wsgi:application \
-    --bind 0.0.0.0:8000 \
+    kylobackend.asgi:application \
+    -k uvicorn.workers.UvicornWorker \
+    --bind 127.0.0.1:8000 \
     --workers 3 \
     --timeout 120 \
     --access-logfile - \

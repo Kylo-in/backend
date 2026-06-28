@@ -59,6 +59,20 @@ X_FRAME_OPTIONS = "SAMEORIGIN"
 GOOGLE_OAUTH_CLIENT_ID = env("GOOGLE_OAUTH_CLIENT_ID")
 OPENAI_API_KEY = env("OPENAI_API_KEY", "")
 
+# ── Meta (Messenger + Instagram messaging) ────────────────────
+# One app serves all customers; each connects their own Page/IG via OAuth.
+META_APP_ID        = env("META_APP_ID", "")
+META_APP_SECRET    = env("META_APP_SECRET", "")
+META_VERIFY_TOKEN  = env("META_VERIFY_TOKEN", "")   # webhook GET handshake token
+META_GRAPH_VERSION = env("META_GRAPH_VERSION", "v21.0")
+
+# ── Field-level encryption ────────────────────────────────────
+# Key for at-rest encryption of sensitive model fields (e.g. channel access
+# tokens). If unset, a key is derived from SECRET_KEY. Set a dedicated urlsafe
+# base64 32-byte key (Fernet.generate_key()) in prod so rotating SECRET_KEY
+# doesn't lock you out of stored ciphertext.
+FIELD_ENCRYPTION_KEY = env("FIELD_ENCRYPTION_KEY", "")
+
 # ── Razorpay ──────────────────────────────────────────────────
 RAZORPAY_KEY_ID         = env("RAZORPAY_KEY_ID", required=True)
 RAZORPAY_KEY_SECRET     = env("RAZORPAY_KEY_SECRET", required=True)
@@ -202,6 +216,7 @@ INSTALLED_APPS = [
     "rest_framework",
     "rest_framework_simplejwt",
     "pgvector.django",
+    "channels",
 
     # Local apps
     "apps.users",
@@ -239,6 +254,19 @@ MIDDLEWARE = [
 # ─────────────────────────────────────────────────────────────
 ROOT_URLCONF    = "kylobackend.urls"
 WSGI_APPLICATION = "kylobackend.wsgi.application"
+ASGI_APPLICATION = "kylobackend.asgi.application"
+
+# Channels layer — powers WebSocket group messaging (agent-reply fan-out).
+# Token streaming to a socket uses direct sends and needs no layer. InMemory is
+# fine for a single ASGI process and adds no dependency. For multi-worker prod
+# where an agent reply posted on one worker must reach a socket held by another,
+# install `channels-redis` and switch to RedisChannelLayer on REDIS_URL:
+#   CHANNEL_LAYERS = {"default": {
+#       "BACKEND": "channels_redis.core.RedisChannelLayer",
+#       "CONFIG": {"hosts": [env("REDIS_URL", "redis://127.0.0.1:6379/0")]}}}
+CHANNEL_LAYERS = {
+    "default": {"BACKEND": "channels.layers.InMemoryChannelLayer"},
+}
 
 
 # ─────────────────────────────────────────────────────────────

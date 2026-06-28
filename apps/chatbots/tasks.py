@@ -43,6 +43,131 @@ def _enqueue_routing_log(message_id, perf):
         # We may be outside a transaction (rare) — fire immediately.
         _fire()
 
+
+# ----------------------------------------------------------------------
+# Meta (Messenger + Instagram) inbound processing
+# ----------------------------------------------------------------------
+@shared_task(bind=True, max_retries=2, default_retry_delay=5)
+def process_meta_event(self, payload):
+    """
+    Process a Meta webhook payload: for each inbound text message, run the
+    linked agent and reply via the Send API. Enqueued by the webhook so the HTTP
+    handler can ack within Meta's 5-second window.
+    """
+    log = logging.getLogger(__name__)
+    from asgiref.sync import async_to_sync
+    from django.core.cache import cache
+    from django.core.exceptions import PermissionDenied
+    from django.db import close_old_connections
+
+    from apps.chatbots.models import ChannelConnection, Conversation, Message
+    from apps.chatbots.services.chatbot_service import ChatbotService
+    from apps.chatbots.services.meta_client import iter_message_events, send_text, get_user_profile
+    from apps.billing.services.gates_service import (
+        check_message_limit, increment_conversation_count,
+    )
+
+    for ev in iter_message_events(payload or {}):
+        # Ignore echoes (our own sent messages) and non-text events.
+        if ev["is_echo"] or not ev["text"] or not ev["sender_id"] or not ev["recipient_id"]:
+            continue
+
+        # Dedupe Meta re-deliveries by message id (Redis-backed, 1h window).
+        mid = ev["mid"]
+        if mid and not cache.add(f"meta_mid:{mid}", 1, 3600):
+            continue
+
+        conn = (
+            ChannelConnection.objects
+            .filter(platform=ev["platform"], external_id=ev["recipient_id"],
+                    status=ChannelConnection.STATUS_CONNECTED)
+            .select_related("chatbot", "chatbot__user")
+            .first()
+        )
+        if not conn:
+            log.info("Meta event for unconnected %s id=%s — skipped", ev["platform"], ev["recipient_id"])
+            continue
+
+        chatbot = conn.chatbot
+        owner = chatbot.user
+
+        # Owner subscription / conversation quota (the owner pays, like the widget).
+        try:
+            check_message_limit(owner)
+        except PermissionDenied:
+            log.info("Meta: owner over quota — not replying (chatbot %s)", chatbot.id)
+            continue
+
+        # One conversation per (channel, sender).
+        session = f"{ev['platform']}:{ev['sender_id']}"
+        source = (Conversation.SOURCE_INSTAGRAM if ev["platform"] == "instagram"
+                  else Conversation.SOURCE_MESSENGER)
+        conv, created = Conversation.objects.get_or_create(
+            chatbot=chatbot, session_id=session,
+            defaults={"source": source, "title": f"{ev['platform']} · {ev['sender_id'][:8]}"},
+        )
+
+        Message.objects.create(conversation=conv, role=Message.ROLE_USER, content=ev["text"])
+
+        # Enrich the visitor from their Meta profile on first contact. Meta gives
+        # us name + photo for free, so the inbox/Leads show the real person and we
+        # never ask "what's your name?" on FB/IG. Email/phone are NOT provided by
+        # Meta — those still come from the one-tap share. Best-effort: a profile
+        # miss never blocks the reply, and we seed (not overwrite) the lead name.
+        vmeta = conv.visitor_metadata or {}
+        if not vmeta.get("name"):
+            try:
+                profile = get_user_profile(conn.access_token, ev["sender_id"], ev["platform"])
+            except Exception:
+                profile = {}
+            if profile.get("name"):
+                vmeta = dict(vmeta)
+                vmeta["name"] = profile["name"]
+                if profile.get("profile_pic"):
+                    vmeta["profile_pic"] = profile["profile_pic"]
+                if profile.get("username"):
+                    vmeta["username"] = profile["username"]
+                partial = dict(vmeta.get("lead_partial") or {})
+                partial.setdefault("name", profile["name"])
+                vmeta["lead_partial"] = partial
+                conv.visitor_metadata = vmeta
+                conv.title = profile["name"]
+                try:
+                    conv.save(update_fields=["visitor_metadata", "title", "updated_at"])
+                except Exception:
+                    log.warning("Meta: could not save profile enrichment", exc_info=True)
+
+        history = list(conv.messages.order_by("created_at").values("role", "content"))[-10:]
+        quick_replies = None
+        try:
+            data = async_to_sync(ChatbotService.generate_response)(
+                chatbot=chatbot, user_message=ev["text"],
+                conversation_history=history, conversation=conv,
+            )
+            answer = (data or {}).get("answer") or "Sorry, I couldn't process that — please try again."
+            # Messenger one-tap email/phone buttons, when capture_lead asked for details.
+            quick_replies = (data or {}).get("quick_replies")
+        except Exception as e:
+            log.exception("Meta: generation failed: %s", e)
+            answer = "Sorry, something went wrong. Please try again."
+
+        # async_to_sync above can leave this thread's DB connection closed
+        # (Django's async bridge; the local pgvector/Postgres issue can also
+        # drop it). Refresh before any further ORM so the save doesn't hit
+        # "connection already closed".
+        close_old_connections()
+
+        # Persist the assistant turn — best-effort. Delivery must not depend on
+        # the write succeeding, so a transient DB hiccup never swallows the reply.
+        try:
+            Message.objects.create(conversation=conv, role=Message.ROLE_ASSISTANT, content=answer)
+            increment_conversation_count(owner, is_new_conversation=created)
+        except Exception:
+            log.exception("Meta: failed to persist assistant reply (delivering anyway)")
+
+        # Always deliver the reply via the Send API (with quick replies if set).
+        send_text(conn.access_token, ev["sender_id"], answer, quick_replies=quick_replies)
+
 logger = logging.getLogger(__name__)
 
 
@@ -205,6 +330,10 @@ def _build_widget_reply(conversation_id, user_msg_id, user_message, is_new_conve
     # to log_routing_decision so the task doesn't recompute anything. Empty for
     # flow-engine replies (no LLM call).
     perf = None
+    # Inline lead form the agent asked the widget to render (capture_lead on the
+    # widget channel). Forwarded so the poll/REST fallback shows it too — not
+    # only the WebSocket path.
+    lead_form = None
 
     # ── 1. Flow engine ──────────────────────────────────────────────
     try:
@@ -238,6 +367,7 @@ def _build_widget_reply(conversation_id, user_msg_id, user_message, is_new_conve
             citations = response_data["sources"]
             retrieval = response_data.get("retrieval")
             perf = response_data.get("perf")
+            lead_form = response_data.get("lead_form")
             if response_data.get("handoff"):
                 conv.flag_for_human()
 
@@ -300,6 +430,7 @@ def _build_widget_reply(conversation_id, user_msg_id, user_message, is_new_conve
         "message_id": str(assistant_message.id),
         "avatar": avatar_data,
         "quick_replies": quick_replies,
+        "lead_form": lead_form,
     }
 
 

@@ -109,7 +109,6 @@ class ChatbotListSerializer(serializers.ModelSerializer):
             "id", "name", "display_name", "description",
             "personality", "is_active",
             "model", "model_display",
-            "bot_mode",
             "source_count",
             "total_chats", "active_sessions",
             "suggested_prompts",
@@ -163,7 +162,6 @@ class ChatbotDetailSerializer(serializers.ModelSerializer):
             "minimum_quality_tier", "maximum_quality_tier",
             "suggested_prompts",
             "enabled_tools", "tool_config",
-            "bot_mode",
             "template",
             "knowledge_sources", "source_count",
             "is_active", "created_at", "updated_at", "last_updated_since",
@@ -249,7 +247,6 @@ class ChatbotWriteSerializer(serializers.ModelSerializer):
             "minimum_quality_tier", "maximum_quality_tier",
             "suggested_prompts",
             "enabled_tools", "tool_config",
-            "bot_mode",
             "avatar_id", "avatar_preset",
             "template_slug",
         ]
@@ -288,14 +285,13 @@ class ChatbotWriteSerializer(serializers.ModelSerializer):
         return attrs
 
     def validate_enabled_tools(self, value):
+        # Keep only keys that map to a currently-registered tool. Silently
+        # dropping unknown keys (instead of erroring) means retiring a tool never
+        # blocks editing a bot that still has the old key stored — the stale key
+        # is just removed on the next save.
         from apps.chatbots.tools import all_tool_keys
         known = set(all_tool_keys())
-        unknown = [k for k in (value or []) if k not in known]
-        if unknown:
-            raise serializers.ValidationError(
-                f"Unknown tool keys: {unknown}. Valid keys: {sorted(known)}"
-            )
-        return value
+        return [k for k in (value or []) if k in known]
 
     def validate_avatar_id(self, value):
         return _validate_avatar_id(value, self.context["request"].user)

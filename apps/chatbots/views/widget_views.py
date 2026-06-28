@@ -24,6 +24,18 @@ import logging
 logger = logging.getLogger(__name__)
 
 
+# Fallback shown when a bot hasn't customised its starters — mirrors the
+# dashboard Behaviour tab's DEFAULT_STARTERS so the editor and the live widget
+# agree. The editor shows these as a placeholder; if the user never edits a row
+# they're never persisted, so the stored list stays empty. Without this
+# fallback the widget would render no starter chips at all.
+DEFAULT_SUGGESTED_PROMPTS = [
+    "What are your opening hours?",
+    "How do I get in touch?",
+    "Tell me about your services",
+]
+
+
 def _preview_reply(chatbot, user_message, history):
     """
     Run the RAG pipeline statelessly for an ephemeral preview / test chat.
@@ -274,7 +286,7 @@ def serve_widget_iframe(request, token):
             'websocket_url': ws_url,
             'config': widget_config,
             'flow_quick_replies': flow_quick_replies,
-            'suggested_prompts': chatbot.suggested_prompts or [],
+            'suggested_prompts': chatbot.suggested_prompts or DEFAULT_SUGGESTED_PROMPTS,
             'avatar_url': chatbot.avatar.image_url if chatbot.avatar else None,
             'avatar_name': chatbot.avatar_name,
         }
@@ -406,7 +418,7 @@ def widget_get_config(request, token):
             'chatbot_name': chatbot.avatar_name,
             'avatar': avatar_data,
             # Clickable starter questions shown before user types anything
-            'suggested_prompts': chatbot.suggested_prompts or [],
+            'suggested_prompts': chatbot.suggested_prompts or DEFAULT_SUGGESTED_PROMPTS,
         })
         # The loader script (widget.js) fetches this from the customer's own
         # domain — a cross-origin request. Without an explicit allow-origin the
@@ -681,6 +693,135 @@ def widget_reply_status(request, token):
         'status': 'error',
         'response': "I'm sorry, I encountered an error. Please try again.",
     })
+
+
+@csrf_exempt
+def widget_submit_lead(request, token):
+    """
+    POST /api/v1/chatbots/widget/<token>/lead/
+
+    Save a lead submitted via the inline form the agent rendered in the widget.
+    Body: {"conversation_id"?, "session_id"?, "data": {name?, email?, phone?, company?, notes?}}.
+    At least an email or phone is required.
+    """
+    if request.method != 'POST':
+        return JsonResponse({'error': 'Method not allowed'}, status=405)
+
+    try:
+        chatbot = Chatbot.objects.get(embed_token=token, is_active=True, is_deleted=False)
+    except Chatbot.DoesNotExist:
+        return JsonResponse({'error': 'Invalid token'}, status=404)
+
+    try:
+        body = json.loads(request.body or b'{}')
+    except (ValueError, TypeError):
+        return JsonResponse({'error': 'Invalid JSON'}, status=400)
+
+    import re
+    raw = body.get('data') if isinstance(body.get('data'), dict) else {}
+    _LIMITS = {'name': 100, 'email': 254, 'phone': 30, 'company': 120, 'notes': 1000}
+    data = {}
+    for k in ('name', 'email', 'phone', 'company', 'notes'):
+        v = raw.get(k)
+        if isinstance(v, str) and v.strip():
+            data[k] = v.strip()[:_LIMITS.get(k, 200)]
+
+    # Server-side validation (defense-in-depth — never trust the client form).
+    # Invalid contact fields are dropped; at least one valid contact is required.
+    email = data.get('email')
+    if email:
+        email = email.lower()
+        if re.match(r"^[^\s@]+@[^\s@]+\.[^\s@]{2,}$", email):
+            data['email'] = email
+        else:
+            data.pop('email')
+    phone = data.get('phone')
+    if phone:
+        digits = re.sub(r"[\s().+\-]", "", phone)
+        if not (digits.isdigit() and 7 <= len(digits) <= 15):
+            data.pop('phone')
+
+    # Enforce the SAME required fields the rendered form uses — defense-in-depth
+    # and keeps the widget consistent with Messenger/Instagram, which require the
+    # same set. (A bypassed/old client can otherwise submit partial data.)
+    _cfg = (chatbot.tool_config or {}).get('capture_lead') or {}
+    _fields = _cfg.get('fields') or [
+        {"key": "name",  "required": False},
+        {"key": "email", "required": True},
+        {"key": "phone", "required": True},
+    ]
+    _required = [f.get('key') for f in _fields if f.get('required') and f.get('key')]
+    _missing = [k for k in _required if not data.get(k)]
+    if _missing:
+        return JsonResponse(
+            {'error': 'Please provide: ' + ', '.join(_missing) + '.', 'missing': _missing},
+            status=400,
+        )
+    if not (data.get('email') or data.get('phone')):
+        return JsonResponse({'error': 'A valid email or phone is required.'}, status=400)
+
+    conversation = None
+    conv_id = body.get('conversation_id')
+    if conv_id:
+        try:
+            conversation = Conversation.objects.filter(id=conv_id, chatbot=chatbot).first()
+        except Exception:
+            conversation = None
+
+    from apps.flows.models import LeadCapture
+
+    # Denormalized source for the Leads page. This is the widget endpoint, so
+    # the channel is "widget" unless the linked conversation says otherwise.
+    _src = LeadCapture.SOURCE_WIDGET
+    _cs = getattr(conversation, "source", None) if conversation is not None else None
+    if _cs in ("widget", "messenger", "instagram", "api"):
+        _src = _cs
+
+    try:
+        # Upsert: dedupe by email/phone within the account (one contact, many
+        # touchpoints) and mirror into the indexed columns for the Leads page.
+        lead, created = LeadCapture.record_capture(
+            chatbot=chatbot, conversation=conversation, data=data, source=_src,
+        )
+    except Exception as e:
+        logger.exception("widget_submit_lead failed: %s", e)
+        return JsonResponse({'error': 'Could not save'}, status=500)
+
+    # Notify the owner only on a brand-new contact — best-effort, after commit.
+    if created:
+        try:
+            from django.db import transaction
+            from apps.flows.tasks import notify_new_lead
+            transaction.on_commit(lambda: notify_new_lead.delay(str(lead.id)))
+        except Exception:
+            logger.warning("widget_submit_lead: could not enqueue new-lead notification", exc_info=True)
+
+    # Flag the conversation so the agent knows the details are in and stops
+    # asking / telling the visitor to fill the form (read in generate_with_tools).
+    if conversation is not None:
+        try:
+            meta = dict(conversation.visitor_metadata or {})
+            meta["lead_captured"] = True
+            conversation.visitor_metadata = meta
+            conversation.save(update_fields=["visitor_metadata"])
+        except Exception:
+            pass
+
+    # Optional outbound webhook configured on the capture_lead skill (SSRF-guarded).
+    webhook_url = ((chatbot.tool_config or {}).get('capture_lead') or {}).get('webhook_url')
+    if webhook_url:
+        try:
+            from apps.core.ssrf import assert_public_url
+            assert_public_url(webhook_url)
+            import requests
+            resp = requests.post(webhook_url, json={'lead': data}, timeout=8, allow_redirects=False)
+            lead.webhook_fired = True
+            lead.webhook_response = {'status': resp.status_code}
+            lead.save(update_fields=['webhook_fired', 'webhook_response'])
+        except Exception as e:
+            logger.warning("widget_submit_lead webhook failed: %s", e)
+
+    return JsonResponse({'success': True, 'lead_id': str(lead.id)})
 
 
 @csrf_exempt

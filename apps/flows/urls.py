@@ -24,6 +24,13 @@ urlpatterns = [
          views.WebhookTestView.as_view(), name="webhook-test"),
 
     # ── Leads ──────────────────────────────────────────────
+    # Account-wide (the Leads page). Static paths first so they win over the
+    # <uuid> delete route below (a UUID converter wouldn't match these anyway).
+    path("leads/", views.AccountLeadListView.as_view(), name="account-lead-list"),
+    path("leads/stats/", views.LeadStatsView.as_view(), name="lead-stats"),
+    path("leads/export/", views.LeadExportView.as_view(), name="lead-export"),
+
+    # Per-bot list (used elsewhere) + delete.
     path("chatbots/<uuid:chatbot_id>/leads/",
          views.LeadListView.as_view(), name="lead-list"),
 

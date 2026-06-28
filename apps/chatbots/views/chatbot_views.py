@@ -359,7 +359,6 @@ class ChatbotIdentityView(APIView):
             "initial_greeting":    chatbot.initial_greeting,
             "personality":         chatbot.personality,
             "system_instructions": chatbot.system_instructions,
-            "bot_mode":            chatbot.bot_mode,
             "avatar_preset":       chatbot.avatar_preset,
             "avatar": {
                 "id":        str(chatbot.avatar.id) if chatbot.avatar else None,
@@ -452,23 +451,6 @@ class ChatbotIdentityView(APIView):
                 chatbot.avatar = avatar
             update_fields.append("avatar")
 
-        # Mode flip side-effects: when switching INTO ai_with_live_chat, auto-
-        # enable the transfer_to_human tool so the wizard works as advertised.
-        if _present("bot_mode"):
-            bot_mode = data.get("bot_mode")
-            valid_modes = [m[0] for m in Chatbot.MODE_CHOICES]
-            if bot_mode not in valid_modes:
-                raise ValidationError({"bot_mode": f"Choose from: {valid_modes}"})
-            if bot_mode != chatbot.bot_mode:
-                chatbot.bot_mode = bot_mode
-                update_fields.append("bot_mode")
-                if bot_mode == Chatbot.MODE_AI_WITH_LIVE_CHAT:
-                    tools = list(chatbot.enabled_tools or [])
-                    if "transfer_to_human" not in tools:
-                        tools.append("transfer_to_human")
-                        chatbot.enabled_tools = tools
-                        update_fields.append("enabled_tools")
-
         chatbot.save(update_fields=update_fields)
 
         return Response({
@@ -480,7 +462,6 @@ class ChatbotIdentityView(APIView):
             "initial_greeting":    chatbot.initial_greeting,
             "personality":         chatbot.personality,
             "system_instructions": chatbot.system_instructions,
-            "bot_mode":            chatbot.bot_mode,
             "avatar_preset":       chatbot.avatar_preset,
             "avatar": {
                 "id":        str(chatbot.avatar.id) if chatbot.avatar else None,

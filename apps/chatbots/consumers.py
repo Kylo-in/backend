@@ -77,34 +77,8 @@ class WidgetChatConsumer(AsyncWebsocketConsumer):
     
     async def disconnect(self, close_code):
         """Called when WebSocket connection is closed."""
-        # Leave the conversation broadcast group if we joined one. The group
-        # is added lazily on first user message (see get_or_create_conversation),
-        # so it may legitimately not exist yet.
-        if getattr(self, "conversation_group", None) and self.channel_layer:
-            try:
-                await self.channel_layer.group_discard(
-                    self.conversation_group, self.channel_name,
-                )
-            except Exception:
-                pass
+        return
 
-    # ── Broadcast handler ────────────────────────────────────────────────────
-    # Called by the channels layer when something elsewhere (e.g. an owner
-    # posting an agent reply via the REST endpoint) fans out to the
-    # `conversation_<id>` group. Forwards the payload straight to the widget.
-    async def chat_message(self, event):
-        payload = event.get("payload") or {}
-        if not payload:
-            return
-        # Attach the bot avatar so the widget can render the bubble identically
-        # to AI replies, with a small "Agent" badge instead.
-        if "avatar" not in payload and getattr(self, "avatar_data", None):
-            payload["avatar"] = self.avatar_data
-        try:
-            await self.send(text_data=json.dumps(payload))
-        except Exception as exc:
-            logger.warning("chat.message send failed: %s", exc)
-    
     @database_sync_to_async
     def get_conversation_history(self, conversation):
         """Get conversation history for context."""
@@ -125,7 +99,11 @@ class WidgetChatConsumer(AsyncWebsocketConsumer):
                 await self.handle_message(data)
             elif message_type == 'resume':
                 await self.handle_resume(data)
-            
+            elif message_type == 'ping':
+                # Warm-up ping the widget sends right after connect — ack it so
+                # the client knows the consumer (and its heavy imports) are live.
+                await self.send(text_data=json.dumps({'type': 'pong'}))
+
         except Exception as e:
             await self.send(text_data=json.dumps({
                 'type': 'error',
@@ -172,32 +150,8 @@ class WidgetChatConsumer(AsyncWebsocketConsumer):
         # per-conversation usage increment further down.
         conversation, is_new_conversation = await self.get_or_create_conversation(data)
 
-        # Join this conversation's broadcast group so future agent replies
-        # (POSTed via the REST endpoint) reach this socket. Joining is
-        # idempotent at the channels layer level — calling it on every
-        # message is harmless but only does work the first time.
-        if self.channel_layer:
-            group_name = f"conversation_{conversation.id}"
-            if getattr(self, "conversation_group", None) != group_name:
-                self.conversation_group = group_name
-                try:
-                    await self.channel_layer.group_add(group_name, self.channel_name)
-                except Exception as exc:
-                    logger.warning("conversation group_add failed: %s", exc)
-
         # Save user message
         await self.save_message(conversation, Message.ROLE_USER, user_message)
-
-        # ── Human takeover gate ─────────────────────────────────────────────
-        # If a human agent has taken over, don't run the AI — the visitor's
-        # message is saved and the agent replies via the inbox (delivered by
-        # the widget's history polling). Mirrors widget_send_message.
-        if getattr(conversation, "human_active", False):
-            await self.send(text_data=json.dumps({
-                'type':            'human_active',
-                'conversation_id': str(conversation.id),
-            }))
-            return
 
         citations     = []
         quick_replies = []
@@ -207,6 +161,8 @@ class WidgetChatConsumer(AsyncWebsocketConsumer):
         # Perf payload for the async routing-decision logger. None for flow
         # replies (no LLM call).
         perf          = None
+        # Optional inline lead form the agent asked the widget to render.
+        lead_form     = None
 
         # ── 1. Try Flow Engine first ───────────────────────────────────────
         try:
@@ -219,23 +175,26 @@ class WidgetChatConsumer(AsyncWebsocketConsumer):
             response_text = flow_reply.get("text", "")
             quick_replies = flow_reply.get("quick_replies", [])
         else:
-            # ── 2. Fall back to RAG ────────────────────────────────────────
+            # ── 2. Fall back to RAG (streamed token-by-token) ──────────────
+            # Tell the widget to turn its typing indicator into a live streaming
+            # bubble, then relay tokens as they generate (message_delta frames).
+            await self.send(text_data=json.dumps({
+                'type':            'message_start',
+                'conversation_id': str(conversation.id),
+            }))
             try:
                 history_messages = await self.get_conversation_history(conversation)
 
-                response_data = await ChatbotService.generate_response(
-                    chatbot=self.chatbot,
-                    user_message=user_message,
-                    conversation_history=history_messages,
-                    conversation=conversation,
+                response_data = await self._stream_rag_reply(
+                    conversation, user_message, history_messages,
                 )
 
-                response_text = response_data["answer"]
-                citations     = response_data["sources"]
+                response_text = response_data.get("answer", "")
+                citations     = response_data.get("sources", [])
                 retrieval     = response_data.get("retrieval")
                 perf          = response_data.get("perf")
+                lead_form     = response_data.get("lead_form")
                 if response_data.get("handoff"):
-                    from asgiref.sync import sync_to_async
                     await sync_to_async(conversation.flag_for_human)()
 
             except Exception as e:
@@ -275,25 +234,90 @@ class WidgetChatConsumer(AsyncWebsocketConsumer):
         }
         if quick_replies:
             payload['quick_replies'] = quick_replies
+        if lead_form:
+            payload['lead_form'] = lead_form
 
         await self.send(text_data=json.dumps(payload))
-    
+
+    async def _stream_rag_reply(self, conversation, user_message, history_messages):
+        """
+        Run the RAG pipeline in a worker thread so the blocking OpenAI token
+        stream never freezes the event loop, and relay tokens to this socket as
+        `message_delta` frames as they arrive. Mirrors the SSE bridge in
+        widget_views._preview_stream_response, adapted to an async consumer.
+        Returns the same dict shape as ChatbotService.generate_response.
+        """
+        import asyncio
+        import threading
+        from asgiref.sync import async_to_sync
+        from django.db import connection
+
+        loop = asyncio.get_running_loop()
+        q: "asyncio.Queue" = asyncio.Queue()
+        SENTINEL = object()
+
+        def on_delta(text_so_far):
+            # Called from the worker thread. generate_response hands us the full
+            # accumulated text (throttled ~10/s); bridge it back onto the loop.
+            loop.call_soon_threadsafe(q.put_nowait, ("partial", text_so_far))
+
+        def _run():
+            try:
+                data = async_to_sync(ChatbotService.generate_response)(
+                    chatbot=self.chatbot,
+                    user_message=user_message,
+                    conversation_history=history_messages,
+                    conversation=conversation,
+                    on_delta=on_delta,
+                )
+                loop.call_soon_threadsafe(q.put_nowait, ("done", data))
+            except Exception as exc:
+                logger.error("WS RAG stream error: %s", exc)
+                loop.call_soon_threadsafe(q.put_nowait, ("done", {
+                    "answer": "I'm sorry, I encountered an error. Please try again.",
+                    "sources": [], "retrieval": None, "perf": None,
+                }))
+            finally:
+                loop.call_soon_threadsafe(q.put_nowait, SENTINEL)
+                try:
+                    connection.close()   # release this thread's own DB connection
+                except Exception:
+                    pass
+
+        threading.Thread(target=_run, daemon=True).start()
+
+        final = {"answer": "", "sources": [], "retrieval": None, "perf": None}
+        sent_len = 0
+        while True:
+            item = await q.get()
+            if item is SENTINEL:
+                break
+            kind, payload = item
+            if kind == "partial":
+                # payload is cumulative text; send only the NEW suffix so the
+                # widget's updateStreamDelta (which appends) stays correct.
+                suffix = payload[sent_len:]
+                if suffix:
+                    sent_len = len(payload)
+                    try:
+                        await self.send(text_data=json.dumps({
+                            'type':    'message_delta',
+                            'content': suffix,
+                        }))
+                    except Exception:
+                        pass
+            elif kind == "done":
+                if payload:
+                    final = payload
+        return final
+
     async def handle_resume(self, data):
-        """Resume existing conversation."""
+        """Resume existing conversation — just remember the id so the next
+        message reuses it. (Live-chat group plumbing was removed.)"""
         conversation_id = data.get('conversation_id')
         if conversation_id:
             self.conversation_id = conversation_id
-            # Same group-join trick as handle_message — the visitor reloaded
-            # the page mid-conversation and we need them on the bus
-            # immediately, not just after they send the next message.
-            if self.channel_layer:
-                group_name = f"conversation_{conversation_id}"
-                self.conversation_group = group_name
-                try:
-                    await self.channel_layer.group_add(group_name, self.channel_name)
-                except Exception as exc:
-                    logger.warning("resume group_add failed: %s", exc)
-    
+
     def _client_ip(self):
         """
         Best-effort socket peer IP from the ASGI scope. Mirrors the REST

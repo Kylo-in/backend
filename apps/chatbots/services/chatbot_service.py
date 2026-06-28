@@ -23,6 +23,27 @@ openai.timeout = float(getattr(settings, "OPENAI_TIMEOUT", 90))
 openai.max_retries = int(getattr(settings, "OPENAI_MAX_RETRIES", 2))
 
 
+# Clear "I want to be contacted / reach a human" intent. When the capture_lead
+# skill is enabled, a match forces the first model call to invoke capture_lead so
+# the lead form (widget) / one-tap buttons (Messenger) appear reliably instead of
+# depending on the model deciding to call the tool on its own.
+_CONTACT_INTENT_RE = re.compile(
+    r"(get\s*in\s*touch|contact\s+(you|us|someone|sales|support|the\s+team|a\s+(human|person|rep|representative))|"
+    r"reach\s+(you|out|someone|sales|support|the\s+team|a\s+(human|person|rep|representative))|"
+    r"talk\s+to\s+(someone|sales|support|a\s+(human|person|rep|representative|sales\s+rep))|"
+    r"speak\s+(to|with)\s+(someone|sales|support|a\s+(human|person|rep|representative))|"
+    r"connect\s+me|call\s+me|call\s*back|callback|"
+    r"request\s+(a\s+)?(quote|demo|callback)|get\s+a\s+quote|book\s+a\s+(demo|call)|schedule\s+a\s+(demo|call)|"
+    r"sales\s+team|human\s+(agent|rep|representative)|speak\s+to\s+a\s+human)",
+    re.IGNORECASE,
+)
+
+
+def _wants_contact(text) -> bool:
+    """True if the message clearly signals wanting to be contacted / reach a human."""
+    return bool(text and _CONTACT_INTENT_RE.search(text))
+
+
 # ----------------------------------------------------------
 # Reasoning-model call adaptation
 # ----------------------------------------------------------
@@ -455,6 +476,14 @@ class ChatbotService:
 
         except Exception as e:
             logger.error(f"Error retrieving similar chunks: {e}")
+            # A pgvector/Postgres failure can drop this thread's DB connection;
+            # refresh it so later ORM in the same turn (e.g. capture_lead) doesn't
+            # fail with "connection already closed".
+            try:
+                from django.db import close_old_connections
+                await sync_to_async(close_old_connections)()
+            except Exception:
+                pass
             return []
 
     # -----------------------------------------------------
@@ -1095,12 +1124,16 @@ class ChatbotService:
             )
 
         tools_schema = build_openai_tools(instances)
+        # Channel drives lead-capture UX: the website widget renders the inline
+        # form; Messenger/Instagram/etc. collect details conversationally.
+        channel = (getattr(conversation, "source", None) or "widget")
         ctx = ToolContext(
             chatbot=chatbot,
             user_message=user_message,
             conversation=conversation,
             conversation_history=conversation_history or [],
             tool_config=getattr(chatbot, "tool_config", {}) or {},
+            channel=channel,
         )
 
         # ── Pre-retrieve knowledge-base context ─────────────────────────────
@@ -1139,12 +1172,41 @@ class ChatbotService:
                 "role": "system",
                 "content": f"Context from knowledge base:\n{preloaded_context}",
             })
+        # Lead-capture behaviour nudges (only relevant when the skill is on).
+        _meta = (getattr(conversation, "visitor_metadata", None) or {}) if conversation is not None else {}
+        if _meta.get("lead_captured"):
+            messages.append({
+                "role": "system",
+                "content": (
+                    "The visitor has ALREADY submitted their contact details via the "
+                    "form earlier in this conversation. Do NOT ask for their details "
+                    "again, do NOT tell them to fill in the form, and do NOT call the "
+                    "capture_lead tool. Assume the team will follow up."
+                ),
+            })
+        elif "capture_lead" in (getattr(chatbot, "enabled_tools", []) or []):
+            # The channel adapter supplies the capture guidance for this channel.
+            from apps.chatbots.channels.adapters import get_adapter
+            _nudge = get_adapter(channel).system_nudge()
+            if _nudge:
+                messages.append({"role": "system", "content": _nudge})
         if conversation_history:
             messages.extend(conversation_history[-6:])
         messages.append({"role": "user", "content": user_message})
 
         logger.info(
             f"🛠  TOOLS        | {len(instances)} enabled: {list(instances.keys())}"
+        )
+
+        # Deterministic capture: when the visitor clearly wants to be contacted
+        # and the skill is on (and not already captured), force the FIRST model
+        # call to invoke capture_lead so the form (widget) / one-tap buttons
+        # (Messenger) appear reliably instead of depending on the model choosing
+        # to call the tool.
+        force_capture = (
+            "capture_lead" in instances
+            and not _meta.get("lead_captured")
+            and _wants_contact(user_message)
         )
 
         # Track cumulative token + cost across every OpenAI call in this turn —
@@ -1175,16 +1237,42 @@ class ChatbotService:
                 "latency_ms": int((time.perf_counter() - tools_started) * 1000),
             }
 
+        def _resp(answer):
+            r = {
+                "answer": answer,
+                "sources": ctx.sources,
+                "handoff": ctx.handoff,
+                "lead_id": str(ctx.lead.id) if ctx.lead else None,
+                "retrieval": ChatbotService._merge_retrieval(retrieval, ctx.retrieval_signals),
+                "perf": _perf_payload(),
+            }
+            # Render any lead-capture request via the channel adapter (widget →
+            # lead_form, Messenger → quick_replies, …) so presentation stays
+            # isolated per channel. The core never branches on channel here.
+            if getattr(ctx, "lead_request", None):
+                try:
+                    from apps.chatbots.channels.adapters import get_adapter
+                    r.update(get_adapter(channel).render_lead_request(ctx.lead_request) or {})
+                except Exception:
+                    logger.exception("lead adapter render failed")
+            return r
+
         try:
             for iteration in range(ChatbotService.MAX_TOOL_ITERS):
 
+                # Force capture_lead on the first call when intent is clear;
+                # otherwise let the model decide which tool (if any) to use.
+                _tool_choice = "auto"
+                if force_capture and iteration == 0:
+                    _tool_choice = {"type": "function", "function": {"name": "capture_lead"}}
+
                 @sync_to_async
-                def _call():
+                def _call(_tool_choice=_tool_choice):
                     return openai.chat.completions.create(
                         model=model,
                         messages=messages,
                         tools=tools_schema,
-                        tool_choice="auto",
+                        tool_choice=_tool_choice,
                         **_completion_params(model, temperature=chatbot.temperature, max_tokens=800),
                     )
 
@@ -1196,14 +1284,7 @@ class ChatbotService:
                 if not getattr(msg, "tool_calls", None):
                     answer = msg.content or ""
                     logger.info(f"✅ DONE (tools) | iters={iteration} | sources={len(ctx.sources)}")
-                    return {
-                        "answer": answer,
-                        "sources": ctx.sources,
-                        "handoff": ctx.handoff,
-                        "lead_id": str(ctx.lead.id) if ctx.lead else None,
-                        "retrieval": ChatbotService._merge_retrieval(retrieval, ctx.retrieval_signals),
-                        "perf": _perf_payload(),
-                    }
+                    return _resp(answer)
 
                 # Echo the assistant's tool-call turn back into the transcript.
                 messages.append(
@@ -1269,14 +1350,7 @@ class ChatbotService:
 
             final = await _final()
             _accumulate(final)
-            return {
-                "answer": final.choices[0].message.content or "",
-                "sources": ctx.sources,
-                "handoff": ctx.handoff,
-                "lead_id": str(ctx.lead.id) if ctx.lead else None,
-                "retrieval": ChatbotService._merge_retrieval(retrieval, ctx.retrieval_signals),
-                "perf": _perf_payload(),
-            }
+            return _resp(final.choices[0].message.content or "")
 
         except Exception as e:
             logger.exception(f"❌ TOOL LOOP ERROR | Chatbot: {chatbot.id} | {e}")

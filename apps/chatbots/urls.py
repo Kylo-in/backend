@@ -1,7 +1,7 @@
 # apps/chatbots/urls.py
 from django.urls import path
 from apps.chatbots import views
-from apps.chatbots.views import avatar_views, embed_views, widget_views
+from apps.chatbots.views import avatar_views, channel_views, embed_views, widget_views
 
 urlpatterns = [
     # ======================================================
@@ -137,10 +137,17 @@ urlpatterns = [
     path("chatbots/<uuid:chatbot_id>/conversations/", views.ConversationListView.as_view(), name="conversation-list"),
     path("conversations/<uuid:pk>/", views.ConversationDetailView.as_view(), name="conversation-detail"),
     path("conversations/<uuid:pk>/mark-viewed/", views.ConversationMarkViewedView.as_view(), name="conversation-mark-viewed"),
-    path("conversations/<uuid:pk>/reply/",       views.ConversationAgentReplyView.as_view(),  name="conversation-agent-reply"),
-    path("conversations/<uuid:pk>/take-over/",   views.ConversationTakeOverView.as_view(),    name="conversation-take-over"),
-    path("conversations/<uuid:pk>/hand-back/",   views.ConversationHandBackView.as_view(),    name="conversation-hand-back"),
     path("conversations/<uuid:conversation_id>/messages/", views.ConversationMessagesView.as_view(), name="conversation-messages"),
+
+    # ======================================================
+    # CHANNELS — Meta (Messenger + Instagram)
+    # ======================================================
+    path("channels/meta/webhook/",  channel_views.meta_webhook,                 name="meta-webhook"),
+    path("channels/meta/app-config/", channel_views.MetaAppConfigView.as_view(), name="meta-app-config"),
+    path("channels/meta/pages/",     channel_views.MetaListPagesView.as_view(),  name="meta-pages"),
+    path("channels/meta/connect/",   channel_views.MetaConnectView.as_view(),    name="meta-connect"),
+    path("channels/",                channel_views.ChannelListView.as_view(),    name="channel-list"),
+    path("channels/<uuid:pk>/disconnect/", channel_views.ChannelDisconnectView.as_view(), name="channel-disconnect"),
 
     # ======================================================
     # WIDGET PUBLIC ENDPOINTS
@@ -179,6 +186,13 @@ urlpatterns = [
         "widget/<str:token>/message/",
         widget_views.widget_send_message,
         name="widget-message",
+    ),
+
+    # Widget inline lead-form submit
+    path(
+        "widget/<str:token>/lead/",
+        widget_views.widget_submit_lead,
+        name="widget-lead",
     ),
 
     # Widget preview/test chat — SSE token stream (owner-only)

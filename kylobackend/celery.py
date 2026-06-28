@@ -19,7 +19,7 @@ app.config_from_object("django.conf:settings", namespace="CELERY")
 # Auto-discover task modules in installed apps
 app.autodiscover_tasks([
     'apps.core', 'apps.knowledgebase', 'apps.chatbots',
-    'apps.users', 'apps.analytics', 'apps.billing',
+    'apps.users', 'apps.analytics', 'apps.billing', 'apps.flows',
 ])
 
 

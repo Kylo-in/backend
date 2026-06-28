@@ -103,6 +103,15 @@ def compute_proration(subscription: Subscription, target_plan: Plan) -> dict:
             "Target plan price is not higher than current plan. "
             "Use the downgrade flow (defers to next billing cycle)."
         )
+    # Cross-cadence (monthly↔yearly) can't be prorated against the current
+    # cycle's day count — doing so prices an annual plan over ~30 days and
+    # massively overcharges. Require a clean re-subscribe for cadence changes.
+    if subscription.plan.billing_period != target_plan.billing_period:
+        raise UpgradeError(
+            "Switching between monthly and yearly billing isn't supported as a "
+            "mid-cycle upgrade. Cancel and start the new plan, or change cadence "
+            "at your next renewal."
+        )
 
     now = timezone.now()
     if now >= subscription.current_period_end:

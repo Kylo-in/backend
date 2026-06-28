@@ -1,9 +1,11 @@
 # apps/chatbots/admin.py
 from django.contrib import admin
 from django.utils.html import format_html
-from .models import AIModel, Chatbot, Conversation, Message, Avatar
+from .models import AIModel, Chatbot, ChannelConnection, Conversation, Message, Avatar
 from django import forms
 import json
+
+admin.site.register(ChannelConnection)
 
 
 # ==========================================================

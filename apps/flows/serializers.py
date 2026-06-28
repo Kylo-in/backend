@@ -66,6 +66,72 @@ class LeadCaptureSerializer(serializers.ModelSerializer):
         read_only_fields = ["id", "chatbot", "created_at"]
 
 
+class AccountLeadSerializer(serializers.ModelSerializer):
+    """
+    Flattened, account-wide lead for the Leads page. Prefers the denormalized
+    columns (indexed → used for filter/search/sort) but falls back to the raw
+    `data` bag for display, so leads written by any path (widget inline form,
+    conversational capture, legacy rows) always render with their real values.
+    Read-only.
+    """
+    name            = serializers.SerializerMethodField()
+    email           = serializers.SerializerMethodField()
+    phone           = serializers.SerializerMethodField()
+    company         = serializers.SerializerMethodField()
+    notes           = serializers.SerializerMethodField()
+    source_label    = serializers.SerializerMethodField()
+    agent_id        = serializers.CharField(source="chatbot_id", read_only=True)
+    agent_name      = serializers.CharField(source="chatbot.name", read_only=True)
+    conversation_id = serializers.UUIDField(read_only=True, allow_null=True)
+    captured_at     = serializers.DateTimeField(source="created_at", read_only=True)
+
+    class Meta:
+        model  = LeadCapture
+        fields = [
+            "id", "name", "email", "phone", "company", "notes",
+            "source", "source_label", "agent_id", "agent_name",
+            "conversation_id", "captured_at",
+            # Dedup / touchpoints: full channel set + how many times + last seen
+            # + the per-capture timeline.
+            "sources", "capture_count", "last_seen_at", "touchpoints",
+        ]
+
+    @staticmethod
+    def _data(obj):
+        return obj.data if isinstance(obj.data, dict) else {}
+
+    def get_name(self, obj):
+        if obj.name:
+            return obj.name
+        d = self._data(obj)
+        if d.get("name"):
+            return d["name"]
+        # Fall back to the Meta-enriched conversation name (FB/IG profile), so a
+        # lead captured before the name was known still shows the real person.
+        conv = getattr(obj, "conversation", None)
+        vm = getattr(conv, "visitor_metadata", None) if conv is not None else None
+        if isinstance(vm, dict) and vm.get("name"):
+            return vm["name"]
+        return ""
+
+    def get_email(self, obj):
+        d = self._data(obj)
+        return obj.email or d.get("email") or d.get("user_email") or ""
+
+    def get_phone(self, obj):
+        d = self._data(obj)
+        return obj.phone or d.get("phone") or d.get("user_phone_number") or d.get("phone_number") or ""
+
+    def get_company(self, obj):
+        return obj.company or self._data(obj).get("company") or ""
+
+    def get_notes(self, obj):
+        return self._data(obj).get("notes") or ""
+
+    def get_source_label(self, obj):
+        return dict(LeadCapture.SOURCE_CHOICES).get(obj.source, obj.source or "")
+
+
 class WebhookLogSerializer(serializers.ModelSerializer):
     class Meta:
         model  = WebhookLog

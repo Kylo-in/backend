@@ -11,18 +11,15 @@ from .base import Tool, ToolContext
 from .builtin import (
     CaptureLeadTool,
     KnowledgeSearchTool,
-    LookupOrderTool,
-    RecommendProductsTool,
-    TransferToHumanTool,
 )
 
 # Order here is the order shown in the UI / sent to the model.
+# NOTE: lookup_order, recommend_products, collect_feedback and transfer_to_human
+# are intentionally NOT registered (removed from the product). Their Tool classes
+# still live in builtin.py — re-add an entry here to bring a skill back.
 _REGISTRY = {
     KnowledgeSearchTool.key: KnowledgeSearchTool,
     CaptureLeadTool.key: CaptureLeadTool,
-    LookupOrderTool.key: LookupOrderTool,
-    RecommendProductsTool.key: RecommendProductsTool,
-    TransferToHumanTool.key: TransferToHumanTool,
 }
 
 

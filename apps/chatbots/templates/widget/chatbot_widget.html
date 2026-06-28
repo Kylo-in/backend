@@ -934,6 +934,73 @@
 
     .branding a:hover { color: var(--accent); }
 
+    /* ── Inline lead-capture form ──────────────────────────────────────
+       Uses the same theme tokens as the rest of the widget (--surface,
+       --text, --muted, --border) plus the brand --primary/--accent, so it
+       adapts to the configured colour AND light/dark theme automatically. */
+    .kylo-lead-form {
+      margin: 10px 0 6px; padding: 16px; max-width: 300px;
+      border: 1px solid var(--primary-a20);
+      border-radius: 16px;
+      background: var(--surface);
+      box-shadow: 0 8px 24px rgba(15, 23, 42, 0.08), 0 0 0 1px var(--primary-a06);
+      animation: kyloLeadIn .28s cubic-bezier(.2, .7, .3, 1) both;
+    }
+    @keyframes kyloLeadIn {
+      from { opacity: 0; transform: translateY(8px) scale(.98); }
+      to   { opacity: 1; transform: none; }
+    }
+    .kylo-lead-form__title {
+      font-size: 14px; font-weight: 700; color: var(--text);
+      margin-bottom: 2px; letter-spacing: -.01em;
+    }
+    .kylo-lead-form__sub {
+      font-size: 11.5px; color: var(--muted); margin-bottom: 6px; line-height: 1.4;
+    }
+    .kylo-lead-form__label {
+      display: block; font-size: 11px; font-weight: 600;
+      color: var(--muted); margin: 11px 0 4px;
+    }
+    .kylo-lead-form__input {
+      width: 100%; box-sizing: border-box; padding: 10px 12px; font-size: 13px;
+      color: var(--text);
+      border: 1px solid var(--border); border-radius: 10px;
+      background: var(--surface-alt); outline: none;
+      transition: border-color .15s, box-shadow .15s, background .15s;
+    }
+    .kylo-lead-form__input::placeholder { color: var(--muted); opacity: .7; }
+    .kylo-lead-form__input:focus {
+      border-color: var(--primary-soft);
+      background: var(--surface);
+      box-shadow: 0 0 0 3px var(--primary-a12);
+    }
+    .kylo-lead-form__input[aria-invalid="true"] {
+      border-color: #ef4444; box-shadow: 0 0 0 3px rgba(239, 68, 68, .14);
+    }
+    .kylo-lead-form__err { font-size: 10.5px; color: #ef4444; margin-top: 4px; display: none; }
+    .kylo-lead-form__formerr { font-size: 11px; color: #ef4444; margin-top: 10px; display: none; }
+    .kylo-lead-form__btn {
+      width: 100%; margin-top: 14px; padding: 11px; border: none; border-radius: 10px;
+      background: linear-gradient(135deg, var(--primary) 0%, var(--accent) 100%);
+      color: #fff; font-size: 13px; font-weight: 700; cursor: pointer;
+      box-shadow: var(--glow-primary);
+      transition: transform .15s, box-shadow .15s, opacity .15s;
+    }
+    .kylo-lead-form__btn:hover { transform: translateY(-1px); box-shadow: var(--glow-primary-strong); }
+    .kylo-lead-form__btn:active { transform: translateY(0); }
+    .kylo-lead-form__btn:disabled { opacity: .65; cursor: default; transform: none; box-shadow: none; }
+    .kylo-lead-form__done {
+      display: flex; align-items: center; gap: 9px;
+      font-size: 13px; color: var(--text); font-weight: 600;
+      animation: kyloLeadIn .28s cubic-bezier(.2, .7, .3, 1) both;
+    }
+    .kylo-lead-form__check {
+      display: inline-flex; align-items: center; justify-content: center;
+      width: 24px; height: 24px; border-radius: 50%; flex: none;
+      background: linear-gradient(135deg, var(--primary) 0%, var(--accent) 100%);
+      color: #fff; font-size: 13px; box-shadow: var(--glow-primary);
+    }
+
     @media (max-width: 480px) {
       body { padding: 0; background: var(--surface); }
       .chat-root { max-width: 100%; height: 100vh; height: 100dvh; }
@@ -1389,6 +1456,7 @@
       var STATUS_URL = '/api/v1/chatbots/widget/{{ token }}/reply-status/';
       var PREVIEW_STREAM_URL = '/api/v1/chatbots/widget/{{ token }}/preview-stream/';
       var HISTORY_URL = '/api/v1/chatbots/widget/{{ token }}/history/';
+      var LEAD_URL = '/api/v1/chatbots/widget/{{ token }}/lead/';
       var SESSION_KEY = 'kylo_session_id';
       var CONV_KEY = 'kylo_conv_' + TOKEN;
 
@@ -1407,16 +1475,17 @@
       var ws = null;
       var wsReady = false;
       var sending = false;
+      var replyTimer = null;   // safety timeout: re-enable sending if no reply lands
       var streamingState = null;   // { row, bubble, contentEl, rawText }
       var wsConnecting = false;
+      var leadFormShown = false;   // guard: render the inline lead form at most once
 
-      /* ── Live agent delivery (REST history polling) ───────────────
-         Agent replies posted from the dashboard inbox are persisted, then
-         picked up here by polling /history every POLL_MS and rendered as
-         "Agent" bubbles. WebSocket is disabled (USE_WS=false) in this build
-         so it never errors on customer sites; the consumer code stays ready
-         for a future Channels deployment. */
-      var USE_WS = false;
+      /* ── Live AI streaming + agent delivery ───────────────────────
+         AI replies stream live over the WebSocket (Channels consumer). Agent
+         replies posted from the dashboard inbox are persisted and still picked
+         up by polling /history every POLL_MS (both paths coexist). If the WS
+         can't connect, deliver() transparently falls back to REST + poll. */
+      var USE_WS = true;
       var POLL_MS = 3000;
       var pollTimer = null;
       var seenIds = {};
@@ -1691,17 +1760,80 @@
         requestAnimationFrame(tick);
       }
 
-      /* ── Update streaming bubble directly (for WS delta events) ─ */
+      /* ── Paced streaming reveal (WS deltas) ──────────────────────
+         The network delivers tokens in ~100ms bursts; painting each burst
+         instantly looks jumpy/too fast. So we BUFFER incoming text and reveal
+         it at a steady, readable pace (STREAM_CPS chars/sec) via a rAF drain
+         loop, decoupled from arrival. A gentle catch-up keeps the typewriter
+         from lagging far behind on long answers. textContent (not innerHTML)
+         is XSS-safe and avoids per-tick reflow; the markdown parse happens once
+         in finalizeStream when the buffer is fully drained. */
+      var STREAM_CPS = 40;   // typewriter speed (characters/sec) — lower = slower
+
+      function balanceMarkers(text) {
+        // Close inline markers still open mid-stream so the reveal shows
+        // formatted text (bold/code) instead of raw ** __ ` characters while
+        // the closing marker is still being typed.
+        var t = text;
+        if ((t.split('**').length - 1) % 2 === 1) t += '**';
+        if ((t.split('__').length - 1) % 2 === 1) t += '__';
+        if (((t.match(/`/g) || []).length) % 2 === 1) t += '`';
+        return t;
+      }
+
+      function renderStreamMarkdown(bubble, text) {
+        // Reuse the same markdown parser as finalized messages (it escapes HTML
+        // first → XSS-safe), but balance unclosed markers so partial bold never
+        // flashes its ** markers while typing.
+        renderMarkdown(bubble, balanceMarkers(text));
+      }
+
+      function startPump() {
+        if (!streamingState || streamingState.pumping) return;
+        streamingState.pumping = true;
+        var last = performance.now();
+        function tick(now) {
+          if (!streamingState) return;
+          var dt = now - last; last = now;
+          var buf   = streamingState.buffer || '';
+          var shown = streamingState.shown || 0;
+          if (shown < buf.length) {
+            // Steady pace normally; speed up if a large backlog is waiting so
+            // the reveal never lags more than ~1.5s behind what we've received.
+            var backlog = buf.length - shown;
+            var cps  = Math.max(STREAM_CPS, backlog / 1.5);
+            var step = Math.max(1, Math.round(cps * dt / 1000));
+            shown = Math.min(buf.length, shown + step);
+            streamingState.shown = shown;
+            // Throttle the markdown re-parse to ~30/s (cheap for bounded replies).
+            if (!streamingState._lastRender || now - streamingState._lastRender >= 33 || shown >= buf.length) {
+              streamingState._lastRender = now;
+              renderStreamMarkdown(streamingState.bubble, buf.slice(0, shown));
+              scroll();
+            }
+          }
+          if (shown >= buf.length) {
+            if (streamingState.done) {
+              streamingState.pumping = false;
+              var cb = streamingState.onDrained; streamingState.onDrained = null;
+              if (cb) cb();
+              return;
+            }
+            // Caught up; wait for more tokens — the next delta restarts the pump.
+            streamingState.pumping = false;
+            return;
+          }
+          requestAnimationFrame(tick);
+        }
+        requestAnimationFrame(tick);
+      }
+
+      /* ── Update streaming bubble (for WS delta events) ─ */
       function updateStreamDelta(deltaText) {
         if (!streamingState) return;
-        streamingState.rawText += deltaText;
-        streamingState.bubble.innerHTML = '<span class="streaming-text">' +
-          streamingState.rawText
-            .replace(/&/g, '&amp;')
-            .replace(/</g, '&lt;')
-            .replace(/>/g, '&gt;') +
-          '</span>';
-        scroll();
+        streamingState.buffer = (streamingState.buffer || '') + deltaText;
+        if (streamingState.shown == null) streamingState.shown = 0;
+        startPump();
       }
 
       /* ── Render a server partial (live REST streaming) into the bubble ──
@@ -1767,6 +1899,135 @@
         scroll();
       }
 
+      /* ── Inline lead-capture form (agent-triggered via the capture_lead skill) ──
+         The agent emits a `lead_form` directive; we render an in-chat form the
+         visitor fills and submits. Submission POSTs to LEAD_URL, which saves a
+         LeadCapture server-side. Built with DOM APIs (no innerHTML) for safety. */
+      function renderLeadForm(form) {
+        if (!form || leadFormShown) return;
+        leadFormShown = true;
+        var fields = Array.isArray(form.fields) ? form.fields : [];
+
+        var EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+        var MAXLEN = { email: 254, phone: 30, name: 100, company: 120, notes: 1000 };
+        function validPhone(v) { var d = (v || '').replace(/[\s().+-]/g, ''); return /^[0-9]{7,15}$/.test(d); }
+
+        var wrap = document.createElement('div');
+        wrap.className = 'lead-form kylo-lead-form';
+
+        if (form.title) {
+          var h = document.createElement('div');
+          h.className = 'kylo-lead-form__title';
+          h.textContent = form.title;
+          wrap.appendChild(h);
+        }
+        if (form.subtitle) {
+          var sub = document.createElement('div');
+          sub.className = 'kylo-lead-form__sub';
+          sub.textContent = form.subtitle;
+          wrap.appendChild(sub);
+        }
+
+        var inputs = {};
+        fields.forEach(function (f) {
+          if (!f || !f.key) return;
+          var lab = document.createElement('label');
+          lab.className = 'kylo-lead-form__label';
+          lab.textContent = (f.label || f.key) + (f.required ? ' *' : '');
+          var inp = document.createElement('input');
+          inp.className = 'kylo-lead-form__input';
+          inp.type = f.type || 'text';
+          inp.placeholder = f.placeholder || f.label || '';
+          inp.maxLength = MAXLEN[f.key] || 200;
+          inp.autocomplete = f.key === 'email' ? 'email' : (f.key === 'phone' ? 'tel' : (f.key === 'name' ? 'name' : 'on'));
+          if (f.key === 'phone') inp.inputMode = 'tel';
+          var fe = document.createElement('div');
+          fe.className = 'kylo-lead-form__err';
+          // Clear the field error as soon as the user edits it.
+          inp.addEventListener('input', function () {
+            fe.style.display = 'none';
+            inp.removeAttribute('aria-invalid');
+          });
+          inputs[f.key] = { el: inp, err: fe, required: !!f.required, label: f.label || f.key };
+          wrap.appendChild(lab);
+          wrap.appendChild(inp);
+          wrap.appendChild(fe);
+        });
+
+        var formErr = document.createElement('div');
+        formErr.className = 'kylo-lead-form__formerr';
+        wrap.appendChild(formErr);
+
+        var btn = document.createElement('button');
+        btn.className = 'kylo-lead-form__btn';
+        btn.textContent = form.submit_label || 'Submit';
+        wrap.appendChild(btn);
+
+        function fieldFail(k, msg) {
+          var f = inputs[k]; if (!f) return;
+          f.err.textContent = msg; f.err.style.display = 'block';
+          f.el.setAttribute('aria-invalid', 'true');
+        }
+
+        function submit() {
+          if (btn.disabled) return;          // guard against double-submit
+          formErr.style.display = 'none';
+          var data = {}, firstBad = null, ok = true;
+          Object.keys(inputs).forEach(function (k) {
+            var f = inputs[k], v = (f.el.value || '').trim();
+            if (!v) {
+              if (f.required) { fieldFail(k, 'Required'); ok = false; firstBad = firstBad || f.el; }
+              return;
+            }
+            if (k === 'email' && !EMAIL_RE.test(v)) { fieldFail(k, 'Enter a valid email'); ok = false; firstBad = firstBad || f.el; return; }
+            if (k === 'phone' && !validPhone(v)) { fieldFail(k, 'Enter a valid phone number'); ok = false; firstBad = firstBad || f.el; return; }
+            data[k] = (k === 'email') ? v.toLowerCase() : v;
+          });
+          if (!ok) { if (firstBad) firstBad.focus(); return; }
+          if (!data.email && !data.phone) {
+            formErr.textContent = 'Please provide an email or phone number.';
+            formErr.style.display = 'block';
+            return;
+          }
+          btn.disabled = true; btn.textContent = 'Submitting…';
+          fetch(LEAD_URL, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ conversation_id: convId, session_id: sessionId, data: data }),
+          }).then(function (r) {
+            return r.json().catch(function () { return {}; }).then(function (j) { return { ok: r.ok, body: j }; });
+          }).then(function (res) {
+            if (!res.ok) throw new Error((res.body && (res.body.error || res.body.detail)) || 'save failed');
+            while (wrap.firstChild) wrap.removeChild(wrap.firstChild);
+            var done = document.createElement('div');
+            done.className = 'kylo-lead-form__done';
+            var ck = document.createElement('span');
+            ck.className = 'kylo-lead-form__check';
+            ck.textContent = '✓';
+            var dt = document.createElement('span');
+            dt.textContent = "Thanks! We'll be in touch shortly.";
+            done.appendChild(ck);
+            done.appendChild(dt);
+            wrap.appendChild(done);
+          }).catch(function (e) {
+            btn.disabled = false; btn.textContent = form.submit_label || 'Submit';
+            formErr.textContent = (e && e.message) || 'Something went wrong. Please try again.';
+            formErr.style.display = 'block';
+          });
+        }
+
+        btn.onclick = submit;
+        // Enter from any field submits the form (not the chat composer).
+        Object.keys(inputs).forEach(function (k) {
+          inputs[k].el.addEventListener('keydown', function (e) {
+            if (e.key === 'Enter') { e.preventDefault(); submit(); }
+          });
+        });
+
+        msgs.appendChild(wrap);
+        scroll();
+      }
+
       /* ── Suggested prompts (from template, shown on welcome) ──────── */
       var SUGGESTED_PROMPTS      = {{ suggested_prompts|default:"[]"|safe }};
       var WELCOME_QUICK_REPLIES  = {{ flow_quick_replies|default:"[]"|safe }};
@@ -1811,7 +2072,8 @@
       /* ── Sending state ───────────────────────────────────────── */
       function setSending(s) {
         sending = s;
-        send.disabled = s;
+        send.disabled = s;          // block sending; the input stays editable
+        if (!s && replyTimer) { clearTimeout(replyTimer); replyTimer = null; }
       }
 
       /* ── REST fallback ────────────────────────────────────────── */
@@ -2048,9 +2310,10 @@
             }
 
             if (data.type === 'message_start') {
-              setSending(false);
+              // Keep `sending` true for the whole stream — only the final
+              // 'message' frame re-enables sending, so a visitor can't fire a
+              // second message mid-reply (which orphans the stream).
               if (data.conversation_id) { convId = data.conversation_id; saveConv(); }
-              // Store message_id early if provided at start
               if (data.message_id && streamingState) streamingState.messageId = data.message_id;
             } else if (data.type === 'message_delta') {
               if (data.content && streamingState) {
@@ -2063,26 +2326,23 @@
               var content   = data.content || '';
               var msgId     = data.message_id || null;
 
+              // Flow replies / tool bots send the full text in one 'message'
+              // with no preceding deltas — make sure a streaming bubble exists.
+              if (!streamingState) addMsg('bot', '', true);
+
               if (streamingState) {
-                // Store message_id so finalizeStream can use it
                 if (msgId) streamingState.messageId = msgId;
-                // If we have accumulated delta text, finalize with markdown
-                if (streamingState.rawText) {
-                  finalizeStream(content || streamingState.rawText, msgId);
-                } else {
-                  // No deltas came through — animate the full response, then
-                  // attach the rating the instant streaming finishes.
-                  var _row = streamingState ? streamingState.row : null;
-                  streamText(content, function () {
-                    if (msgId && _row) attachRating(_row, msgId);
-                  });
-                }
-              } else {
-                // No streaming state (edge case): create a new bot message
-                var newMsg = addMsg('bot', '', true);
-                streamText(content, function () {
-                  if (msgId) attachRating(newMsg.row, msgId);
-                });
+                // Final text is authoritative; let the paced pump reveal what's
+                // left, then finalize with a one-time markdown parse + rating.
+                streamingState.buffer = content || streamingState.buffer || '';
+                if (streamingState.shown == null) streamingState.shown = 0;
+                streamingState.done = true;
+                var _leadForm = data.lead_form || null;
+                streamingState.onDrained = function () {
+                  finalizeStream(content, msgId);
+                  if (_leadForm) renderLeadForm(_leadForm);
+                };
+                startPump();
               }
 
               // ── Render quick-reply buttons from flow nodes ──────────
@@ -2157,6 +2417,16 @@
       function deliver(t) {
         setSending(true);
         addMsg('bot', '', true);   // typing indicator
+
+        // Safety net: if no reply (or error) frame lands, re-enable sending so a
+        // visitor is never permanently locked out by a stalled backend.
+        if (replyTimer) clearTimeout(replyTimer);
+        replyTimer = setTimeout(function () {
+          if (!sending) return;
+          if (streamingState) { streamingState.row.remove(); streamingState = null; }
+          setSending(false);
+          addMsg('bot', "Sorry, that took too long — please try again.");
+        }, 60000);
 
         // Try WS first; fall back to REST if not ready
         if (ws && wsReady) {
@@ -2258,6 +2528,11 @@
           // Show quick-reply buttons from flow nodes
           if (data && data.quick_replies && data.quick_replies.length) {
             setTimeout(function () { showQuickReplies(data.quick_replies); }, 300);
+          }
+          // Inline lead form (capture_lead) — mirror the WebSocket path so the
+          // poll/REST fallback renders it too, not only the live socket.
+          if (data && data.lead_form) {
+            setTimeout(function () { renderLeadForm(data.lead_form); }, 200);
           }
         }).catch(function () {
           setSending(false);
@@ -2361,7 +2636,7 @@
 
         // Real-time agent replies via REST history polling. Seed the "seen" set
         // with any existing messages (so we only surface NEW agent replies),
-        // then start the poll loop. WebSocket stays disabled (USE_WS=false).
+        // then start the poll loop. WS also connects for live AI streaming.
         seedSeen().then(startPolling);
         connectWS();  // no-op unless USE_WS is enabled
       }

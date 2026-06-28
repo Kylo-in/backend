@@ -24,14 +24,11 @@ from apps.chatbots.views.training_views import (      # noqa: F401
     CrawledPageDeleteView,
 )
 from apps.chatbots.views.conversation_views import (  # noqa: F401
-    ConversationAgentReplyView,
     ConversationCountView,
     ConversationDetailView,
-    ConversationHandBackView,
     ConversationListView,
     ConversationMarkViewedView,
     ConversationMessagesView,
-    ConversationTakeOverView,
 )
 from apps.chatbots.views.template_views import (      # noqa: F401
     ChatbotSetupChecklistView,

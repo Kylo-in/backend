@@ -345,8 +345,12 @@ def increment_conversation_count(user, is_new_conversation: bool):
     sub = get_subscription(user)
 
     if sub.is_on_trial:
-        sub.trial_messages_used += 1
-        sub.save(update_fields=["trial_messages_used", "updated_at"])
+        # Atomic increment (F-expression) so concurrent new conversations can't
+        # lose updates and under-count trial usage (matches the paid path below).
+        type(sub).objects.filter(pk=sub.pk).update(
+            trial_messages_used=db_models.F("trial_messages_used") + 1,
+            updated_at=tz.now(),
+        )
         return
 
     # Roll the monthly window (creates the tracker anchored to the join date if
