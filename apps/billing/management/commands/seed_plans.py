@@ -99,6 +99,7 @@ PLANS = [
         "price_inr":         "1499.00",
         "analytics":                   True,
         "conversations":               True,
+        "leads":                       True,
         "sort_order":        1,
         "is_trial":          False,
         "requires_sales_call": False,
@@ -123,6 +124,7 @@ PLANS = [
         "price_inr":         "14388.00",
         "analytics":                   True,
         "conversations":               True,
+        "leads":                       True,
         "sort_order":        1,
         "is_trial":          False,
         "requires_sales_call": False,
@@ -148,6 +150,7 @@ PLANS = [
         "price_inr":         "4999.00",
         "analytics":                   True,
         "conversations":               True,
+        "leads":                       True,
         "sort_order":        2,
         "is_trial":          False,
         "requires_sales_call": False,
@@ -173,6 +176,7 @@ PLANS = [
         "price_inr":         "47988.00",
         "analytics":                   True,
         "conversations":               True,
+        "leads":                       True,
         "sort_order":        2,
         "is_trial":          False,
         "requires_sales_call": False,
@@ -199,6 +203,7 @@ PLANS = [
         "price_inr":         "14999.00",
         "analytics":                   True,
         "conversations":               True,
+        "leads":                       True,
         "sort_order":        3,
         "is_trial":          False,
         "requires_sales_call": False,
@@ -227,6 +232,7 @@ PLANS = [
         "price_inr":         "143988.00",
         "analytics":                   True,
         "conversations":               True,
+        "leads":                       True,
         "sort_order":        3,
         "is_trial":          False,
         "requires_sales_call": False,
@@ -259,6 +265,7 @@ PLANS = [
         "requires_sales_call": True,
         "analytics":                   True,
         "conversations":               True,
+        "leads":                       True,
         "max_chatbots":                -1,
         "max_conversations_per_month": -1,
         "max_kb_characters":           -1,
@@ -390,7 +397,8 @@ class Command(BaseCommand):
                 # This prevents the drift where a column added later (default
                 # False) left paying customers gated out of a feature.
                 for flag in ("white_label", "team_management", "api_access",
-                             "priority_support", "analytics", "conversations"):
+                             "priority_support", "analytics", "conversations",
+                             "leads"):
                     desired = bool(plan_data.get(flag, False))
                     if getattr(existing, flag) != desired:
                         setattr(existing, flag, desired)

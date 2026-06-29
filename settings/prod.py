@@ -46,13 +46,10 @@ X_FRAME_OPTIONS = "DENY"
 CORS_ALLOWED_ORIGINS = [
     "https://kylo.in",
     "https://www.kylo.in",
-    "https://chatagents.kylo.in",  # the dashboard frontend — REQUIRED or all API
-    # calls from the app fail CORS (login included)
-    "https://chatbots.kylo.in",    # legacy host — remove after 301 cutover is confirmed
+    "https://chat.kylo.in",
 ]
 CSRF_TRUSTED_ORIGINS = [
-    "https://chatagents.kylo.in",
-    "https://chatbots.kylo.in",    # legacy — remove after 301 cutover is confirmed
+    "https://chat.kylo.in",
     "https://api.kylo.in",
 ]
 

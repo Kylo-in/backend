@@ -970,7 +970,7 @@ def effective_quality_tiers(user):
 # ─────────────────────────────────────────────────────────────────────────────
 
 _PLAN_FEATURES = ("white_label", "team_management", "api_access", "priority_support",
-                  "analytics", "conversations")
+                  "analytics", "conversations", "leads")
 
 
 def plan_features(user) -> dict:
@@ -1058,6 +1058,7 @@ def get_subscription_status(user):
             "priority_support": plan.priority_support,
             "analytics":        plan.analytics,
             "conversations":    plan.conversations,
+            "leads":            plan.leads,
         }
 
         # On a trial, the conversation allowance is the fixed trial-message

@@ -178,6 +178,7 @@ CONTENT_SECURITY_POLICY = {
             "'self'", "'unsafe-inline'",
             "https://accounts.google.com",
             "https://checkout.razorpay.com", "https://*.razorpay.com",
+            "https://connect.facebook.net",   # Facebook JS SDK (Messenger/IG connect)
         ],
         "style-src": [
             "'self'", "'unsafe-inline'",
@@ -188,6 +189,7 @@ CONTENT_SECURITY_POLICY = {
         "connect-src": [
             "'self'",
             "https://accounts.google.com", "https://*.razorpay.com",
+            "https://graph.facebook.com", "https://*.facebook.com",   # Meta Graph API
         ],
         # Permissive enough for the preview page's customer-site iframe, Google
         # OAuth, and the Razorpay checkout iframe — but not data:/javascript:.

@@ -372,14 +372,14 @@ ChatbotSerializer = ChatbotDetailSerializer
 # Message Serializer
 # ==========================================================
 class MessageSerializer(serializers.ModelSerializer):
-    """Serializer for chat messages."""
+    """Serializer for chat messages.
+
+    The model/tier that produced each reply is deliberately NOT exposed here —
+    model selection is a backend-only concern (still persisted on the message
+    metadata + RoutingDecision for internal analytics), so it never surfaces in
+    the dashboard chat log.
+    """
     role_display = serializers.CharField(source="get_role_display", read_only=True)
-    # Which model/tier produced this assistant turn — for the chat-log view.
-    # Prefer the value persisted on the message itself (written at generation
-    # time); fall back to the async RoutingDecision row. Null for user/flow
-    # turns where no LLM ran.
-    model_used = serializers.SerializerMethodField()
-    model_tier = serializers.SerializerMethodField()
 
     class Meta:
         model = Message
@@ -387,23 +387,8 @@ class MessageSerializer(serializers.ModelSerializer):
             "id", "role", "role_display", "content",
             "cited_sources", "created_at",
             "rating", "rating_comment",
-            "model_used", "model_tier",
         ]
         read_only_fields = fields
-
-    def get_model_used(self, obj):
-        meta = obj.metadata or {}
-        if meta.get("model"):
-            return meta["model"]
-        rd = getattr(obj, "routing_decision", None)
-        return rd.selected_model if rd and rd.selected_model else None
-
-    def get_model_tier(self, obj):
-        meta = obj.metadata or {}
-        if meta.get("model_tier"):
-            return meta["model_tier"]
-        rd = getattr(obj, "routing_decision", None)
-        return rd.selected_tier if rd and rd.selected_tier else None
 
     def validate_cited_sources(self, value):
         if value and not isinstance(value, (list, dict, str)):
@@ -427,7 +412,7 @@ class ConversationSerializer(serializers.ModelSerializer):
     class Meta:
         model = Conversation
         fields = [
-            "id", "chatbot", "title", "message_count",
+            "id", "chatbot", "title", "source", "message_count",
             "last_message_preview",
             "positive_count", "negative_count",
             "is_active", "needs_human", "human_active", "handoff_reason", "handoff_at",

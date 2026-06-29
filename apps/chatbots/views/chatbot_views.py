@@ -24,7 +24,7 @@ from rest_framework.views import APIView
 from django.core.exceptions import PermissionDenied as DjangoPermissionDenied
 
 # ── Local — same app ──────────────────────────────────────────────────────────
-from apps.chatbots.models import AIModel, Avatar, Chatbot
+from apps.chatbots.models import AIModel, Avatar, Chatbot, ChannelConnection
 from apps.chatbots.serializers import (
     AvatarSerializer,
     ChatbotListSerializer,
@@ -221,7 +221,20 @@ class ChatbotDetailView(generics.RetrieveUpdateDestroyAPIView):
             "is_deleted", "deleted_at", "is_active",
             "is_embed_enabled", "updated_at",
         ])
-        logger.info("Chatbot %s soft-deleted.", instance.id)
+
+        # Deactivate the bot's Messenger/Instagram connections so it stops
+        # replying on Meta. process_meta_event only routes CONNECTED rows, so
+        # flipping these to DISABLED severs the webhook path immediately. The
+        # rows are kept (not deleted) so they remain visible; on restore they
+        # stay DISABLED until the owner manually reconnects.
+        disabled = (
+            ChannelConnection.objects
+            .filter(chatbot=instance)
+            .exclude(status=ChannelConnection.STATUS_DISABLED)
+            .update(status=ChannelConnection.STATUS_DISABLED)
+        )
+        logger.info("Chatbot %s soft-deleted (%d channel connection(s) disabled).",
+                    instance.id, disabled)
 
 
 # ── Trash / Restore ───────────────────────────────────────────────────────────
@@ -302,6 +315,9 @@ class ChatbotRestoreView(APIView):
         bot.deleted_at       = None
         bot.is_active        = True
         bot.is_embed_enabled = True
+        # NOTE: Meta (Messenger/Instagram) connections are intentionally NOT
+        # re-enabled here — they were DISABLED on delete and stay off until the
+        # owner manually reconnects from the agent's Channels tab.
         try:
             with transaction.atomic():
                 check_chatbot_limit(owner, lock=True)

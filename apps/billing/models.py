@@ -140,6 +140,10 @@ class Plan(models.Model):
         default=False,
         help_text="Access the Conversations inbox (read/handle visitor chats).",
     )
+    leads = models.BooleanField(
+        default=False,
+        help_text="Access the Leads page (captured contacts, attribution, CSV export).",
+    )
 
     # Team seats: how many people may belong to the workspace, INCLUDING the
     # owner and any pending invites. -1 = unlimited (Enterprise). Drives the

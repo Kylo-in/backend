@@ -13,6 +13,7 @@ from django.http import HttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 
+from apps.billing.feature_gate import RequiresFeatureMixin
 from apps.chatbots.models import Chatbot
 from .models import FlowDefinition, WebhookConfig, LeadCapture, WebhookLog
 from .serializers import (
@@ -367,8 +368,12 @@ class LeadsPagination(PageNumberPagination):
     max_page_size = 200
 
 
-class AccountLeadListView(generics.ListAPIView):
-    """GET /api/v1/flows/leads/ — account-wide leads, filtered + paginated."""
+class AccountLeadListView(RequiresFeatureMixin, generics.ListAPIView):
+    """GET /api/v1/flows/leads/ — account-wide leads, filtered + paginated.
+
+    Paid surface: gated by the `leads` plan entitlement (402 for ungated plans),
+    so no lead data ever leaks to a free account via the API."""
+    required_feature = "leads"
     serializer_class = AccountLeadSerializer
     permission_classes = [IsAuthenticated]
     pagination_class = LeadsPagination
@@ -383,8 +388,9 @@ def _pct_change(cur, prev):
     return 100 if cur else 0
 
 
-class LeadStatsView(APIView):
+class LeadStatsView(RequiresFeatureMixin, APIView):
     """GET /api/v1/flows/leads/stats/ — headline counts, deltas, top source, agents."""
+    required_feature = "leads"
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
@@ -442,8 +448,9 @@ class LeadStatsView(APIView):
         })
 
 
-class LeadExportView(APIView):
+class LeadExportView(RequiresFeatureMixin, APIView):
     """GET /api/v1/flows/leads/export/ — CSV of all matching leads (same filters)."""
+    required_feature = "leads"
     permission_classes = [IsAuthenticated]
 
     def get(self, request):

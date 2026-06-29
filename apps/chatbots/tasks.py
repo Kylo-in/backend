@@ -77,10 +77,14 @@ def process_meta_event(self, payload):
         if mid and not cache.add(f"meta_mid:{mid}", 1, 3600):
             continue
 
+        # Route to the connected bot. Belt-and-suspenders: exclude soft-deleted
+        # or deactivated bots so a deleted agent never replies on Meta even if a
+        # stale connection lingers (delete also flips connections to DISABLED).
         conn = (
             ChannelConnection.objects
             .filter(platform=ev["platform"], external_id=ev["recipient_id"],
-                    status=ChannelConnection.STATUS_CONNECTED)
+                    status=ChannelConnection.STATUS_CONNECTED,
+                    chatbot__is_deleted=False, chatbot__is_active=True)
             .select_related("chatbot", "chatbot__user")
             .first()
         )

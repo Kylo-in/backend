@@ -47,17 +47,16 @@
           this.setupMessageListener();
         })
         .catch(err => {
-          console.error('Kylo Widget: Failed to load configuration', err);
-          // ✅ FIXED: Default config with secondary_color
-          this.config = {
-            position: 'bottom-right',
-            primary_color: '#0066FF',
-            secondary_color: '#0066FF',  // ✅ CHANGED
-            welcome_message: 'Hi! How can I help you?',
-            theme: 'light'
-          };
-          this.createWidget();
-          this.setupMessageListener();
+          // Widget unavailable — the chatbot doesn't exist, is disabled, was
+          // deleted, or the embed token is wrong. Render NOTHING (no launcher,
+          // no error card) so visitors never see a broken widget. Surface a
+          // clear console error instead so the site's developers can fix it.
+          console.error(
+            '[Kylo Widget] Not rendered: this chatbot does not exist or has ' +
+            'been disabled. Verify the agent is live and the embed token in your ' +
+            'snippet is correct. (Error code: WIDGET_UNAVAILABLE)',
+            err
+          );
         });
     },
 
@@ -546,11 +545,6 @@
               ? `<img src="${avatarUrl}" style="width:100%;height:100%;object-fit:cover;border-radius:50%;" />`
               : `<span style="font-size:15px;font-weight:800;color:#fff;letter-spacing:-0.5px;">${initial}</span>`
             }
-            <div style="
-              position:absolute;bottom:1px;right:1px;
-              width:10px;height:10px;border-radius:50%;
-              background:#22c55e;border:2px solid #fff;
-            "></div>
           </div>
           <div style="flex:1;min-width:0;">
             <div style="font-size:13px;font-weight:700;color:#0f172a;line-height:1.3;">${botName}</div>

@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import logging
+import re
 
 import requests
 from django.conf import settings
@@ -72,6 +73,36 @@ def iter_message_events(payload: dict):
             }
 
 
+# The LLM emits Markdown (**bold**, [text](url), bullets, headings) that the
+# website widget renders — but Messenger/Instagram show it literally. Strip it to
+# clean plain text for all Meta replies.
+_MD_LINK   = re.compile(r"\[([^\]]+)\]\((https?://[^)\s]+)\)")
+_MD_BOLD   = re.compile(r"\*\*(.+?)\*\*|__(.+?)__", re.DOTALL)
+_MD_STRIKE = re.compile(r"~~(.+?)~~", re.DOTALL)
+_MD_CODE   = re.compile(r"`([^`]+)`")
+_MD_HEAD   = re.compile(r"^\s{0,3}#{1,6}\s+", re.MULTILINE)
+_MD_BULLET = re.compile(r"^(\s*)[-*+]\s+", re.MULTILINE)
+_MD_ITALIC = re.compile(
+    r"(?<![\w*])\*(?=\S)(.+?)(?<=\S)\*(?![\w*])"
+    r"|(?<![\w_])_(?=\S)(.+?)(?<=\S)_(?![\w_])",
+    re.DOTALL,
+)
+
+
+def to_plain_text(text: str) -> str:
+    """Strip Markdown so replies read cleanly on Messenger/Instagram."""
+    if not text:
+        return text or ""
+    t = _MD_LINK.sub(r"\1 (\2)", text)               # [text](url) -> text (url)
+    t = _MD_BOLD.sub(lambda m: m.group(1) or m.group(2) or "", t)
+    t = _MD_STRIKE.sub(r"\1", t)
+    t = _MD_CODE.sub(r"\1", t)                        # `code` -> code
+    t = _MD_HEAD.sub("", t)                           # ## Heading -> Heading
+    t = _MD_BULLET.sub(r"\1• ", t)                    # - item -> • item
+    t = _MD_ITALIC.sub(lambda m: m.group(1) or m.group(2) or "", t)
+    return t.strip()
+
+
 def send_text(access_token: str, recipient_id: str, text: str, quick_replies=None) -> dict:
     """
     Send a text reply via the Send API (`POST /me/messages`). Works for both
@@ -85,7 +116,7 @@ def send_text(access_token: str, recipient_id: str, text: str, quick_replies=Non
     if not (access_token and recipient_id and text):
         return {"ok": False, "error": "missing_params"}
     url = f"{_graph_base()}/me/messages"
-    message = {"text": text[:2000]}  # Meta text cap ~2000 chars
+    message = {"text": to_plain_text(text)[:2000]}  # plain text (no Markdown) + Meta ~2000 cap
     if quick_replies:
         message["quick_replies"] = quick_replies[:13]
     payload = {
@@ -163,17 +194,64 @@ def exchange_long_lived_user_token(short_token: str) -> str | None:
 
 
 def list_pages(user_token: str) -> list:
-    """List the user's Pages with page tokens + any linked Instagram business account."""
+    """List every Page the user can manage, with a page token + linked IG account.
+
+    `/me/accounts` only returns Pages the user holds a *classic personal* role on
+    — Pages owned by a Business portfolio come back empty there. So we also walk
+    the user's businesses (`/me/businesses` → `owned_pages` + `client_pages`,
+    needs the `business_management` permission) and merge everything, deduped by
+    id. Page tokens missing on the business edges are fetched per-page.
+    """
+    fields = "id,name,access_token,instagram_business_account{id,username}"
+    base = _graph_base()
+    by_id: dict = {}
+
+    def _collect(url, params):
+        try:
+            r = requests.get(url, params=params, timeout=10)
+            r.raise_for_status()
+            for p in (r.json().get("data") or []):
+                pid = p.get("id")
+                # Add new pages; let an entry that has a token win over one without.
+                if pid and (pid not in by_id or (p.get("access_token") and not by_id[pid].get("access_token"))):
+                    by_id[pid] = {**by_id.get(pid, {}), **p}
+        except Exception as e:
+            logger.warning("list_pages: %s failed: %s", url, e)
+
+    # 1) Personally-managed Pages.
+    _collect(f"{base}/me/accounts",
+             {"fields": fields, "access_token": user_token, "limit": 100})
+
+    # 2) Business-portfolio Pages (owned + client).
     try:
-        r = requests.get(f"{_graph_base()}/me/accounts", params={
-            "fields": "id,name,access_token,instagram_business_account{id,username}",
-            "access_token": user_token,
-        }, timeout=10)
-        r.raise_for_status()
-        return r.json().get("data", []) or []
+        rb = requests.get(f"{base}/me/businesses",
+                          params={"fields": "id", "access_token": user_token, "limit": 100}, timeout=10)
+        rb.raise_for_status()
+        for biz in (rb.json().get("data") or []):
+            bid = biz.get("id")
+            if not bid:
+                continue
+            for edge in ("owned_pages", "client_pages"):
+                _collect(f"{base}/{bid}/{edge}",
+                         {"fields": fields, "access_token": user_token, "limit": 100})
     except Exception as e:
-        logger.warning("list_pages failed: %s", e)
-        return []
+        logger.warning("list_pages: /me/businesses failed (need business_management?): %s", e)
+
+    # 3) Fill page tokens missing from the business edges (needs a role on the Page).
+    for pid, p in list(by_id.items()):
+        if not p.get("access_token"):
+            try:
+                r = requests.get(f"{base}/{pid}",
+                                 params={"fields": fields, "access_token": user_token}, timeout=10)
+                if r.ok:
+                    by_id[pid] = {**p, **(r.json() or {})}
+            except Exception:
+                pass
+
+    # Only Pages we actually have a send token for are usable.
+    pages = [p for p in by_id.values() if p.get("access_token")]
+    logger.info("list_pages: %d usable page(s): %s", len(pages), [p.get("name") for p in pages])
+    return pages
 
 
 def subscribe_page(page_id: str, page_token: str) -> bool:

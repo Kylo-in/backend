@@ -157,24 +157,6 @@
       object-fit: cover;
     }
 
-    .status-dot {
-      position: absolute;
-      bottom: 2px;
-      right: 2px;
-      width: 14px;
-      height: 14px;
-      border-radius: 50%;
-      background: #22c55e;
-      border: 3px solid rgba(15,23,42,0.9);
-      box-shadow: 0 0 0 0 rgba(34,197,94,0.8);
-      animation: statusPulse 2s ease-in-out infinite;
-    }
-
-    @keyframes statusPulse {
-      0%, 100% { box-shadow: 0 0 0 0 rgba(34,197,94,0.6); }
-      50% { box-shadow: 0 0 0 6px rgba(34,197,94,0); }
-    }
-
     .header-text { flex: 1; z-index: 1; }
 
     .header-name {
@@ -182,24 +164,6 @@
       font-weight: 700;
       line-height: 1.2;
       letter-spacing: -0.02em;
-    }
-
-    .header-status {
-      font-size: 13px;
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      opacity: 0.95;
-      font-weight: 500;
-      margin-top: 4px;
-    }
-
-    .header-status-dot {
-      width: 8px;
-      height: 8px;
-      border-radius: 50%;
-      background: #22c55e;
-      box-shadow: 0 0 8px rgba(34,197,94,0.7);
     }
 
     .header-actions {
@@ -1008,10 +972,7 @@
       .header { padding: 16px; }
       .avatar { width: 40px; height: 40px; font-size: 18px; border-width: 2px; }
       .avatar-wrapper { margin-right: 12px; }
-      .status-dot { width: 12px; height: 12px; border-width: 2px; }
       .header-name { font-size: 16px; }
-      .header-status { font-size: 12px; gap: 4px; }
-      .header-status-dot { width: 7px; height: 7px; }
       .close-btn { width: 32px; height: 32px; font-size: 22px; }
       .messages { padding: 16px 12px; gap: 14px; }
       .message-row { gap: 8px; }
@@ -1035,7 +996,6 @@
       .avatar { width: 36px; height: 36px; font-size: 16px; }
       .avatar-wrapper { margin-right: 10px; }
       .header-name { font-size: 15px; }
-      .header-status { font-size: 11px; }
       .close-btn { width: 30px; height: 30px; font-size: 20px; }
       .messages { padding: 14px 10px; gap: 12px; }
       .message-bubble { max-width: 85%; padding: 9px 12px; font-size: 13px; }
@@ -1180,14 +1140,9 @@
               {{ config.bot_name|default:avatar_name|default:chatbot.name|first|upper }}
             {% endif %}
           </div>
-          <span class="status-dot"></span>
         </div>
         <div class="header-text">
           <div class="header-name">{{ config.bot_name|default:avatar_name|default:chatbot.name }}</div>
-          <div class="header-status">
-            <span class="header-status-dot"></span>
-            Online
-          </div>
         </div>
         <div class="header-actions">
           <button id="expand-btn" class="header-btn" aria-label="Expand chat" title="Expand">
