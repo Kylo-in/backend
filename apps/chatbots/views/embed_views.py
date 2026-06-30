@@ -85,19 +85,10 @@ def get_embed_code(request, chatbot_id):
     
     # Generate vanilla HTML/JS embed code
     # This is what users will copy-paste on their websites
-    embed_code = f"""<!-- Kylo AI Chatbot Widget -->
-<script>
-  (function(w,d,s,o,f,js,fjs){{
-    w['KyloWidget']=o;w[o]=w[o]||function(){{(w[o].q=w[o].q||[]).push(arguments)}};
-    js=d.createElement(s);fjs=d.getElementsByTagName(s)[0];
-    js.id=o;js.src=f;js.async=1;fjs.parentNode.insertBefore(js,fjs);
-  }}(window,document,'script','kylo','{base_url}/widget/v1/widget.js'));
-  
-  kylo('init', {{
-    token: '{chatbot.embed_token}'
-  }});
-</script>
-<!-- End Kylo Widget -->"""
+    embed_code = (
+        "<!-- Kylo AI Chatbot Widget -->\n"
+        f'<script src="{base_url}/embed/{chatbot.embed_token}.js" async></script>'
+    )
 
     # Generate React/Next.js integration example
     react_example = f"""// React/Next.js Integration
@@ -106,17 +97,12 @@ import {{ useEffect }} from 'react';
 export default function ChatWidget() {{
   useEffect(() => {{
     const script = document.createElement('script');
-    script.src = '{base_url}/widget/v1/widget.js';
+    script.src = '{base_url}/embed/{chatbot.embed_token}.js';
     script.async = true;
-    script.onload = () => {{
-      window.kylo('init', {{
-        token: '{chatbot.embed_token}'
-      }});
-    }};
     document.body.appendChild(script);
     return () => document.body.removeChild(script);
   }}, []);
-  
+
   return null;
 }}"""
 

@@ -212,10 +212,10 @@ def serve_widget_js(request):
     }
     
     response = render(
-        request, 
-        'widget/widget.js', 
-        context, 
-        content_type='application/javascript'
+        request,
+        'widget/widget.js',
+        context,
+        content_type='application/javascript; charset=utf-8'
     )
     
     # Don't long-cache the loader while it's still evolving, otherwise widget
@@ -224,6 +224,39 @@ def serve_widget_js(request):
     response['Cache-Control'] = 'no-cache, must-revalidate'
     response['Access-Control-Allow-Origin'] = '*'
 
+    return response
+
+
+@xframe_options_exempt
+def serve_embed_js(request, token):
+    """
+    One-line embed: <script src="/embed/<token>.js" async></script>
+
+    Serves the same loader as serve_widget_js, but with the token from the URL
+    baked in so the script self-initialises — no separate kylo('init') call.
+    Keeps the snippet a single tag (Noupe-style). Existing installs that use
+    widget.js + kylo('init') keep working unchanged.
+    """
+    from django.template.loader import render_to_string
+    import json
+
+    context = {
+        'api_base_url': request.build_absolute_uri('/api/v1/'),
+        'ws_protocol': 'wss' if request.is_secure() else 'ws',
+        'host': request.get_host(),
+    }
+    loader = render_to_string('widget/widget.js', context, request=request)
+    auto_init = (
+        "\n;try{window.kylo&&window.kylo('init',{token:"
+        + json.dumps(token)
+        + "});}catch(e){}\n"
+    )
+    response = HttpResponse(
+        loader + auto_init,
+        content_type='application/javascript; charset=utf-8',
+    )
+    response['Cache-Control'] = 'no-cache, must-revalidate'
+    response['Access-Control-Allow-Origin'] = '*'
     return response
 
 

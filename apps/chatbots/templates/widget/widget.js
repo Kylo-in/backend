@@ -84,6 +84,12 @@
         delete config.button_color;
       }
 
+      // The agent's display name + avatar come back at the TOP level of the
+      // response, not inside `config`. Map them in so the proactive bubble shows
+      // the real agent — otherwise it always falls back to "Assistant"/"A".
+      if (!config.bot_name && data.chatbot_name) config.bot_name = data.chatbot_name;
+      if (!config.bot_avatar && data.avatar && data.avatar.url) config.bot_avatar = data.avatar.url;
+
       this.config = config;
       console.log('✅ Loaded widget config:', this.config);
     },
