@@ -7,5 +7,5 @@ from apps.users.views.website import (
 )
 
 urlpatterns = [
-    path("contact/", ContactFormView.as_view(), name="contact-form")
-],
+    path("contact/", ContactFormView.as_view(), name="contact-form"),
+]

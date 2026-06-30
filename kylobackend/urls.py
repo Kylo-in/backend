@@ -34,6 +34,7 @@ urlpatterns = [
 
     # Auth — login, signup, google, tokens, verify, password reset
     path("api/v1/auth/",            include("apps.users.urls.auth")),
+    path("api/v1/auth/",            include("apps.users.urls.website")),   # website contact form
 
     # User profile — me, update, password, 2fa, notifications
     path("api/v1/users/",           include("apps.users.urls.profile")),

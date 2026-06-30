@@ -7,7 +7,7 @@ from rest_framework.throttling import AnonRateThrottle
 from rest_framework import status, permissions
 from rest_framework.response import Response
 from rest_framework.views import APIView
-from users.services.email import send_contact_form_admin_notification, send_contact_form_user_confirmation
+from apps.users.services.email import send_contact_form_admin_notification, send_contact_form_user_confirmation
 import logging
 
 
