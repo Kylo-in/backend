@@ -86,6 +86,8 @@ class MetaAppConfigView(APIView):
             "configured": bool(app_id and secret),
             "app_id": app_id,
             "graph_version": getattr(settings, "META_GRAPH_VERSION", "v21.0"),
+            # Gates the Instagram connect card until App Review clears.
+            "instagram_enabled": bool(getattr(settings, "KYLO_INSTAGRAM_ENABLED", False)),
         })
 
 
@@ -122,7 +124,19 @@ class MetaConnectView(APIView):
         owner = account_owner(request.user)
         chatbot_id = request.data.get("chatbot_id")
         page_id = str(request.data.get("page_id") or "")
-        want = set(request.data.get("platforms") or ["messenger", "instagram"])
+        want = set(request.data.get("platforms") or ["messenger"])
+        # Instagram is gated until Meta App Review grants Advanced Access on
+        # instagram_manage_messages — without it, DMs from real visitors are
+        # never delivered, so connecting would look broken. Flip
+        # KYLO_INSTAGRAM_ENABLED=true (env) once review clears.
+        if "instagram" in want and not getattr(settings, "KYLO_INSTAGRAM_ENABLED", False):
+            want.discard("instagram")
+            if not want:
+                return Response(
+                    {"detail": "Instagram is coming soon — it will be available once "
+                               "Meta completes our app review."},
+                    status=403,
+                )
         if not (chatbot_id and page_id):
             return Response({"detail": "chatbot_id and page_id are required."}, status=400)
 

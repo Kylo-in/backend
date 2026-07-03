@@ -65,6 +65,10 @@ META_APP_ID        = env("META_APP_ID", "")
 META_APP_SECRET    = env("META_APP_SECRET", "")
 META_VERIFY_TOKEN  = env("META_VERIFY_TOKEN", "")   # webhook GET handshake token
 META_GRAPH_VERSION = env("META_GRAPH_VERSION", "v21.0")
+# Instagram connect is gated until Meta App Review grants Advanced Access on
+# instagram_manage_messages (without it, visitor DMs are never delivered).
+# Flip to "true" once review clears.
+KYLO_INSTAGRAM_ENABLED = str(env("KYLO_INSTAGRAM_ENABLED", "false")).lower() in ("1", "true", "yes", "on")
 
 # ── Field-level encryption ────────────────────────────────────
 # Key for at-rest encryption of sensitive model fields (e.g. channel access
