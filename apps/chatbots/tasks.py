@@ -62,7 +62,10 @@ def process_meta_event(self, payload):
 
     from apps.chatbots.models import ChannelConnection, Conversation, Message
     from apps.chatbots.services.chatbot_service import ChatbotService
-    from apps.chatbots.services.meta_client import iter_message_events, send_text, get_user_profile
+    from apps.chatbots.services.meta_client import (
+        iter_message_events, send_text, get_user_profile,
+        send_whatsapp_text, whatsapp_mark_read,
+    )
     from apps.billing.services.gates_service import (
         check_message_limit, increment_conversation_count,
     )
@@ -104,8 +107,10 @@ def process_meta_event(self, payload):
 
         # One conversation per (channel, sender).
         session = f"{ev['platform']}:{ev['sender_id']}"
-        source = (Conversation.SOURCE_INSTAGRAM if ev["platform"] == "instagram"
-                  else Conversation.SOURCE_MESSENGER)
+        source = {
+            "instagram": Conversation.SOURCE_INSTAGRAM,
+            "whatsapp": Conversation.SOURCE_WHATSAPP,
+        }.get(ev["platform"], Conversation.SOURCE_MESSENGER)
         conv, created = Conversation.objects.get_or_create(
             chatbot=chatbot, session_id=session,
             defaults={"source": source, "title": f"{ev['platform']} · {ev['sender_id'][:8]}"},
@@ -113,13 +118,39 @@ def process_meta_event(self, payload):
 
         Message.objects.create(conversation=conv, role=Message.ROLE_USER, content=ev["text"])
 
-        # Enrich the visitor from their Meta profile on first contact. Meta gives
-        # us name + photo for free, so the inbox/Leads show the real person and we
-        # never ask "what's your name?" on FB/IG. Email/phone are NOT provided by
-        # Meta — those still come from the one-tap share. Best-effort: a profile
-        # miss never blocks the reply, and we seed (not overwrite) the lead name.
+        # Enrich the visitor on first contact. FB/IG: fetch name + photo from the
+        # profile API. WhatsApp: the webhook itself carries the profile name AND
+        # the sender's verified phone number (their wa_id) — seed both, so on
+        # WhatsApp the bot never has to ask for a phone number at all. Best-effort:
+        # a profile miss never blocks the reply, and we seed (not overwrite).
         vmeta = conv.visitor_metadata or {}
-        if not vmeta.get("name"):
+        if ev["platform"] == "whatsapp":
+            partial = dict(vmeta.get("lead_partial") or {})
+            wa_phone = f"+{ev['sender_id']}" if not ev["sender_id"].startswith("+") else ev["sender_id"]
+            needs_save = False
+            if not partial.get("phone"):
+                partial["phone"] = wa_phone
+                needs_save = True
+            profile_name = (ev.get("profile_name") or "").strip()
+            if profile_name and not vmeta.get("name"):
+                vmeta = dict(vmeta)
+                vmeta["name"] = profile_name
+                partial.setdefault("name", profile_name)
+                conv.title = profile_name
+                needs_save = True
+            if needs_save:
+                vmeta = dict(vmeta)
+                vmeta["phone"] = wa_phone
+                vmeta["lead_partial"] = partial
+                conv.visitor_metadata = vmeta
+                try:
+                    conv.save(update_fields=["visitor_metadata", "title", "updated_at"])
+                except Exception:
+                    log.warning("WhatsApp: could not save profile enrichment", exc_info=True)
+            # Blue-tick the inbound message (best-effort UX nicety).
+            if ev["mid"]:
+                whatsapp_mark_read(conn.access_token, ev["recipient_id"], ev["mid"])
+        elif not vmeta.get("name"):
             try:
                 profile = get_user_profile(conn.access_token, ev["sender_id"], ev["platform"])
             except Exception:
@@ -170,7 +201,10 @@ def process_meta_event(self, payload):
             log.exception("Meta: failed to persist assistant reply (delivering anyway)")
 
         # Always deliver the reply via the Send API (with quick replies if set).
-        send_text(conn.access_token, ev["sender_id"], answer, quick_replies=quick_replies)
+        if ev["platform"] == "whatsapp":
+            send_whatsapp_text(conn.access_token, ev["recipient_id"], ev["sender_id"], answer)
+        else:
+            send_text(conn.access_token, ev["sender_id"], answer, quick_replies=quick_replies)
 
 logger = logging.getLogger(__name__)
 

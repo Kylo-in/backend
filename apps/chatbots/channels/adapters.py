@@ -168,12 +168,41 @@ class ConversationalAdapter(ChannelAdapter):
     # Inherits the base (conversational) behaviour as-is.
 
 
+class WhatsAppAdapter(ChannelAdapter):
+    """
+    WhatsApp Cloud API — conversational collection, but the visitor's verified
+    phone number (their wa_id) and usually their profile name arrive with the
+    webhook, so the task pre-seeds them into lead_partial. The model should
+    therefore never ask for the phone number — usually only email (if required)
+    is missing.
+    """
+
+    collection_mode = "conversational"
+
+    def system_nudge(self) -> str:
+        return (
+            "Capturing leads is a priority whenever this skill is on.\n"
+            "This is WhatsApp: you already have the visitor's verified phone "
+            "number (and usually their name) — NEVER ask for their phone number.\n"
+            "• Reactive: if the visitor wants to get in touch, reach a person, the "
+            "team or sales, asks for a callback, demo, quote or site visit, or "
+            "wants a human to follow up — call the capture_lead tool with what you "
+            "know; ask only for genuinely missing details (e.g. email) in one short "
+            "line. Don't ask 'would you like me to capture your details?' — just do it.\n"
+            "• Proactive: once the visitor shows real buying interest — asks about "
+            "pricing, plans, availability, or wants more details about buying — "
+            "offer a follow-up from the team and call capture_lead. Offer once; if "
+            "they're not ready, keep helping without nagging."
+        )
+
+
 # Channel id (Conversation.source) → adapter instance. Adapters are stateless,
 # so a single shared instance each is fine.
 _REGISTRY: Dict[str, ChannelAdapter] = {
     "widget": WidgetAdapter(),
     "messenger": MessengerAdapter(),
     "instagram": ConversationalAdapter(),
+    "whatsapp": WhatsAppAdapter(),
 }
 _DEFAULT = ConversationalAdapter()
 

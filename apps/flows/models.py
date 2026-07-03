@@ -235,12 +235,14 @@ class LeadCapture(models.Model):
     SOURCE_WIDGET    = "widget"
     SOURCE_MESSENGER = "messenger"
     SOURCE_INSTAGRAM = "instagram"
+    SOURCE_WHATSAPP  = "whatsapp"
     SOURCE_API       = "api"
     SOURCE_OTHER     = "other"
     SOURCE_CHOICES = [
         (SOURCE_WIDGET,    "Website widget"),
         (SOURCE_MESSENGER, "Messenger"),
         (SOURCE_INSTAGRAM, "Instagram"),
+        (SOURCE_WHATSAPP,  "WhatsApp"),
         (SOURCE_API,       "API"),
         (SOURCE_OTHER,     "Other"),
     ]

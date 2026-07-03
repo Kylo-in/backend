@@ -707,6 +707,7 @@ class Conversation(models.Model):
     SOURCE_API = "api"
     SOURCE_MESSENGER = "messenger"
     SOURCE_INSTAGRAM = "instagram"
+    SOURCE_WHATSAPP = "whatsapp"
 
     SOURCE_CHOICES = [
         (SOURCE_DASHBOARD, "Dashboard"),
@@ -714,6 +715,7 @@ class Conversation(models.Model):
         (SOURCE_API, "API"),
         (SOURCE_MESSENGER, "Facebook Messenger"),
         (SOURCE_INSTAGRAM, "Instagram"),
+        (SOURCE_WHATSAPP, "WhatsApp"),
     ]
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
@@ -1130,9 +1132,11 @@ class ChannelConnection(models.Model):
     """
     PLATFORM_MESSENGER = "messenger"
     PLATFORM_INSTAGRAM = "instagram"
+    PLATFORM_WHATSAPP = "whatsapp"
     PLATFORM_CHOICES = [
         (PLATFORM_MESSENGER, "Messenger"),
         (PLATFORM_INSTAGRAM, "Instagram"),
+        (PLATFORM_WHATSAPP, "WhatsApp"),
     ]
 
     STATUS_CONNECTED = "connected"
@@ -1151,10 +1155,16 @@ class ChannelConnection(models.Model):
     platform = models.CharField(max_length=20, choices=PLATFORM_CHOICES)
     external_id = models.CharField(
         max_length=128,
-        help_text="Page ID (Messenger) or Instagram business/user ID — the webhook recipient id.",
+        help_text=(
+            "Page ID (Messenger), Instagram business/user ID, or WhatsApp phone-number ID "
+            "— the webhook recipient id."
+        ),
     )
     external_name = models.CharField(max_length=200, blank=True, default="")
-    access_token = EncryptedTextField(help_text="Page/IG Send-API token (encrypted at rest).")
+    access_token = EncryptedTextField(help_text="Page/IG/WhatsApp Send-API token (encrypted at rest).")
+    # Platform-specific extras that don't merit columns. WhatsApp: waba_id,
+    # display_phone_number, verified_name.
+    metadata = models.JSONField(default=dict, blank=True)
     token_expires_at = models.DateTimeField(null=True, blank=True)
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default=STATUS_CONNECTED)
     connected_by = models.ForeignKey(

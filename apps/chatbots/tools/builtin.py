@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 # Conversation channel → LeadCapture.source. Unknown/None collapses to the
 # widget (the dominant origin); non-channel sources (e.g. dashboard test chats)
 # become "other".
-_LEAD_SOURCES = {"widget", "messenger", "instagram", "api"}
+_LEAD_SOURCES = {"widget", "messenger", "instagram", "whatsapp", "api"}
 
 
 def _lead_source(channel) -> str:

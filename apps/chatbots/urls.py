@@ -146,6 +146,7 @@ urlpatterns = [
     path("channels/meta/app-config/", channel_views.MetaAppConfigView.as_view(), name="meta-app-config"),
     path("channels/meta/pages/",     channel_views.MetaListPagesView.as_view(),  name="meta-pages"),
     path("channels/meta/connect/",   channel_views.MetaConnectView.as_view(),    name="meta-connect"),
+    path("channels/whatsapp/connect/", channel_views.WhatsAppConnectView.as_view(), name="whatsapp-connect"),
     path("channels/",                channel_views.ChannelListView.as_view(),    name="channel-list"),
     path("channels/<uuid:pk>/disconnect/", channel_views.ChannelDisconnectView.as_view(), name="channel-disconnect"),
 

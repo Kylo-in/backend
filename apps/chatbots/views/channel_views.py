@@ -1,6 +1,9 @@
 # apps/chatbots/views/channel_views.py
 """
-Meta (Messenger + Instagram) channels.
+Meta channels (Messenger + Instagram + WhatsApp Cloud API).
+
+All three share the webhook: Meta signs every delivery with the same app
+secret, and iter_message_events dispatches on payload["object"].
 
 Public webhook:
   meta_webhook        — GET verify handshake + POST inbound events.
@@ -164,6 +167,75 @@ class MetaConnectView(APIView):
 
         cache.delete(f"meta_pages:{request.user.id}")
         return Response({"connected": connected})
+
+
+class WhatsAppConnectView(APIView):
+    """
+    Connect a WhatsApp Business number to an agent (manual-credentials v1).
+
+    The customer pastes their Phone Number ID + a permanent access token (and
+    optionally their WABA ID) from the Meta developer dashboard. We validate the
+    credentials against the Graph API before storing anything, subscribe the
+    WABA to our webhooks when a WABA ID is provided, and store the token
+    encrypted. Embedded Signup replaces this flow later without schema changes.
+    """
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        owner = account_owner(request.user)
+        chatbot_id = request.data.get("chatbot_id")
+        phone_number_id = str(request.data.get("phone_number_id") or "").strip()
+        access_token = str(request.data.get("access_token") or "").strip()
+        waba_id = str(request.data.get("waba_id") or "").strip()
+
+        if not (chatbot_id and phone_number_id and access_token):
+            return Response(
+                {"detail": "chatbot_id, phone_number_id and access_token are required."},
+                status=400,
+            )
+
+        chatbot = Chatbot.objects.filter(id=chatbot_id, user=owner, is_deleted=False).first()
+        if not chatbot:
+            return Response({"detail": "Agent not found."}, status=404)
+
+        # Validate before storing — a bad token/id must fail loudly here, not
+        # silently at first inbound message.
+        info = meta_client.get_whatsapp_number(access_token, phone_number_id)
+        if not info:
+            return Response(
+                {"detail": "Meta rejected these credentials. Check the Phone Number ID "
+                           "and access token, and that the token has whatsapp_business_messaging "
+                           "permission."},
+                status=400,
+            )
+
+        # Subscribe the WABA to our webhook so inbound messages are delivered.
+        # Without a WABA ID we still connect, but warn — the customer must have
+        # webhook subscription configured (true by default for Meta test numbers).
+        waba_subscribed = meta_client.subscribe_waba(waba_id, access_token) if waba_id else None
+
+        display = info.get("display_phone_number") or phone_number_id
+        verified_name = info.get("verified_name") or ""
+        obj, _ = ChannelConnection.objects.update_or_create(
+            platform=ChannelConnection.PLATFORM_WHATSAPP, external_id=phone_number_id,
+            defaults=dict(
+                chatbot=chatbot,
+                external_name=(f"{verified_name} ({display})" if verified_name else display),
+                access_token=access_token,
+                status=ChannelConnection.STATUS_CONNECTED,
+                connected_by=request.user,
+                metadata={
+                    "waba_id": waba_id,
+                    "display_phone_number": display,
+                    "verified_name": verified_name,
+                    "waba_subscribed": bool(waba_subscribed),
+                },
+            ),
+        )
+        return Response({
+            "connected": [{"id": str(obj.id), "platform": "whatsapp", "name": obj.external_name}],
+            "waba_subscribed": waba_subscribed,
+        })
 
 
 class ChannelListView(APIView):
