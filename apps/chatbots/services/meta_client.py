@@ -184,6 +184,76 @@ def send_text(access_token: str, recipient_id: str, text: str, quick_replies=Non
         return {"ok": False, "error": str(e)}
 
 
+def catalog_elements(cards: list, link_label: str = "View details") -> list:
+    """suggest_from_catalog card dicts → Messenger generic-template elements.
+
+    Fixed anatomy maps naturally: title → title; subtitle/price/chips/badge
+    → the 80-char subtitle line; image → image_url; link → a web_url button
+    labeled from the catalog template ("View project" / "View product")."""
+    els = []
+    for c in cards[:10]:                      # Meta caps a carousel at 10
+        title = str(c.get("title") or "").strip()[:80]
+        if not title:
+            continue
+        bits = []
+        if c.get("subtitle"):
+            bits.append(str(c["subtitle"]))
+        if isinstance(c.get("price"), str) and c["price"].strip():
+            bits.append(c["price"].strip())
+        chips = [str(x) for x in (c.get("chips") or []) if str(x).strip()]
+        if chips:
+            bits.append(" · ".join(chips[:3]))
+        if c.get("badge"):                    # honest near-miss label
+            bits.append(str(c["badge"]))
+        el = {"title": title}
+        subtitle = " · ".join(bits)[:80]
+        if subtitle:
+            el["subtitle"] = subtitle
+        img = c.get("image")
+        if isinstance(img, str) and img.startswith(("http://", "https://")):
+            el["image_url"] = img
+        link = c.get("link")
+        if isinstance(link, str) and link.startswith(("http://", "https://")):
+            el["default_action"] = {"type": "web_url", "url": link}
+            el["buttons"] = [{
+                "type": "web_url", "url": link,
+                "title": str(link_label or "View details")[:20],
+            }]
+        els.append(el)
+    return els
+
+
+def send_generic_template(access_token: str, recipient_id: str, elements: list) -> dict:
+    """Send a Messenger generic-template carousel (`POST /me/messages`).
+    Best-effort like send_text: returns {ok: bool, ...}, never raises."""
+    if not (access_token and recipient_id and elements):
+        return {"ok": False, "error": "missing_params"}
+    url = f"{_graph_base()}/me/messages"
+    payload = {
+        "recipient": {"id": recipient_id},
+        "messaging_type": "RESPONSE",
+        "message": {
+            "attachment": {
+                "type": "template",
+                "payload": {
+                    "template_type": "generic",
+                    "image_aspect_ratio": "horizontal",
+                    "elements": elements[:10],
+                },
+            },
+        },
+    }
+    try:
+        resp = requests.post(url, params={"access_token": access_token}, json=payload, timeout=10)
+        if resp.status_code >= 400:
+            logger.warning("Meta send_generic_template failed %s: %s", resp.status_code, resp.text[:300])
+            return {"ok": False, "status": resp.status_code, "error": resp.text[:300]}
+        return {"ok": True, "result": resp.json()}
+    except Exception as e:
+        logger.warning("Meta send_generic_template error: %s", e)
+        return {"ok": False, "error": str(e)}
+
+
 def get_user_profile(access_token: str, user_id: str, platform: str = "messenger") -> dict:
     """
     Fetch a messaging user's public profile from Meta.

@@ -1,7 +1,9 @@
 # apps/chatbots/urls.py
 from django.urls import path
 from apps.chatbots import views
-from apps.chatbots.views import avatar_views, channel_views, embed_views, widget_views
+from apps.chatbots.views import (
+    avatar_views, calendar_views, channel_views, embed_views, widget_views,
+)
 
 urlpatterns = [
     # ======================================================
@@ -151,6 +153,20 @@ urlpatterns = [
     path("channels/<uuid:pk>/disconnect/", channel_views.ChannelDisconnectView.as_view(), name="channel-disconnect"),
 
     # ======================================================
+    # CHANNELS — Google Calendar (book_meeting skill)
+    # ======================================================
+    path(
+        "channels/google-calendar/auth-url/",
+        calendar_views.GoogleCalendarAuthUrlView.as_view(),
+        name="gcal-auth-url",
+    ),
+    path(
+        "channels/google-calendar/callback/",
+        calendar_views.google_calendar_callback,
+        name="gcal-callback",
+    ),
+
+    # ======================================================
     # WIDGET PUBLIC ENDPOINTS
     # ======================================================
 
@@ -194,6 +210,13 @@ urlpatterns = [
         "widget/<str:token>/lead/",
         widget_views.widget_submit_lead,
         name="widget-lead",
+    ),
+
+    # Widget meeting-slot booking (book_meeting inline picker)
+    path(
+        "widget/<str:token>/book-slot/",
+        widget_views.widget_book_slot,
+        name="widget-book-slot",
     ),
 
     # Widget preview/test chat — SSE token stream (owner-only)

@@ -34,8 +34,11 @@ class _FakeConv:
 
 
 class ToolCatalogTests(SimpleTestCase):
-    def test_only_knowledge_and_capture_lead_registered(self):
-        self.assertEqual(set(all_tool_keys()), {"knowledge_search", "capture_lead"})
+    def test_only_shipped_skills_registered(self):
+        self.assertEqual(
+            set(all_tool_keys()),
+            {"knowledge_search", "capture_lead", "book_meeting"},
+        )
 
     def test_knowledge_search_is_baseline_capture_lead_is_optional(self):
         by_key = {c["key"]: c for c in catalog()}

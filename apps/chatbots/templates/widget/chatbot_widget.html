@@ -232,6 +232,10 @@
       scrollbar-width: thin;
       scrollbar-color: #cbd5e1 transparent;
     }
+    /* Children of the scrolling column must never be flex-squashed. Items
+       with overflow != visible (e.g. the card carousel) lose their automatic
+       min-height and collapse to ~0px once the thread overflows. */
+    .messages > * { flex-shrink: 0; }
 
     .messages::-webkit-scrollbar { width: 6px; }
     .messages::-webkit-scrollbar-track { background: transparent; }
@@ -965,6 +969,140 @@
       color: #fff; font-size: 13px; box-shadow: var(--glow-primary);
     }
 
+    /* ── Inline meeting slot picker (book_meeting skill) ────────────────
+       Same card treatment + theme tokens as the lead form: day chips in a
+       horizontal row, time chips in a grid, optional email row, Confirm. */
+    .kylo-slots {
+      margin: 10px 0 6px; padding: 16px; max-width: 300px;
+      border: 1px solid var(--primary-a20);
+      border-radius: 16px;
+      background: var(--surface);
+      box-shadow: 0 8px 24px rgba(15, 23, 42, 0.08), 0 0 0 1px var(--primary-a06);
+      animation: kyloLeadIn .28s cubic-bezier(.2, .7, .3, 1) both;
+    }
+    .kylo-slots__title {
+      font-size: 14px; font-weight: 700; color: var(--text);
+      margin-bottom: 2px; letter-spacing: -.01em;
+    }
+    .kylo-slots__sub {
+      font-size: 11.5px; color: var(--muted); margin-bottom: 10px; line-height: 1.4;
+    }
+    .kylo-slots__days {
+      display: flex; gap: 6px; overflow-x: auto;
+      padding: 2px 0 10px; scrollbar-width: none;
+    }
+    .kylo-slots__days::-webkit-scrollbar { display: none; }
+    .kylo-slots__day {
+      flex: none; padding: 6px 11px; font-size: 11px; font-weight: 600;
+      border: 1px solid var(--border); border-radius: 999px;
+      background: var(--surface-alt); color: var(--muted); cursor: pointer;
+      transition: border-color .15s, color .15s, background .15s;
+      white-space: nowrap;
+    }
+    .kylo-slots__day.active {
+      border-color: var(--primary-soft); color: var(--primary);
+      background: var(--surface);
+      box-shadow: 0 0 0 3px var(--primary-a12);
+    }
+    .kylo-slots__times {
+      display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px;
+    }
+    .kylo-slots__time {
+      padding: 8px 2px; font-size: 11.5px; font-weight: 600;
+      border: 1px solid var(--border); border-radius: 10px;
+      background: var(--surface-alt); color: var(--text); cursor: pointer;
+      transition: border-color .15s, color .15s, background .15s, box-shadow .15s;
+    }
+    .kylo-slots__time.active {
+      border-color: transparent; color: #fff;
+      background: linear-gradient(135deg, var(--primary) 0%, var(--accent) 100%);
+      box-shadow: var(--glow-primary);
+    }
+    .kylo-slots__notice {
+      font-size: 11px; color: var(--muted); margin: 10px 0 0; line-height: 1.4;
+    }
+
+    /* ── Inline catalog card carousel (suggest_from_catalog skill) ──────
+       Fixed card anatomy: image / title / subtitle / price / chips / link.
+       Horizontal scroll-snap carousel; theme tokens like the lead form. */
+    .kylo-cards {
+      display: flex; gap: 10px; margin: 10px 0 6px;
+      flex: none;               /* belt & braces vs. flex squash (see .messages > *) */
+      overflow-x: auto; padding: 2px 2px 8px;
+      scroll-snap-type: x mandatory;
+      -webkit-overflow-scrolling: touch;
+      scrollbar-width: none;
+    }
+    .kylo-cards::-webkit-scrollbar { display: none; }
+    .kylo-card {
+      flex: none; width: 224px; scroll-snap-align: start;
+      border: 1px solid var(--border); border-radius: 16px;
+      background: var(--surface); overflow: hidden;
+      box-shadow: 0 4px 14px rgba(15, 23, 42, 0.06);
+      animation: kyloLeadIn .28s cubic-bezier(.2, .7, .3, 1) both;
+      display: flex; flex-direction: column;
+    }
+    .kylo-card__media {
+      height: 108px; width: 100%; flex: none; position: relative;
+      display: flex; align-items: center; justify-content: center;
+      background: var(--surface-alt); overflow: hidden;
+    }
+    .kylo-card__badge {
+      position: absolute; top: 6px; left: 6px; z-index: 1;
+      font-size: 10px; font-weight: 700; padding: 3px 8px;
+      border-radius: 999px; color: #92400e; background: #fef3c7;
+      border: 1px solid #fcd34d; white-space: nowrap;
+      max-width: calc(100% - 12px); overflow: hidden; text-overflow: ellipsis;
+    }
+    .kylo-card__media img {
+      width: 100%; height: 100%; object-fit: cover; display: block;
+    }
+    .kylo-card__initial {
+      font-size: 30px; font-weight: 800; color: #fff; letter-spacing: -.02em;
+      text-shadow: 0 1px 3px rgba(15, 23, 42, .25);
+    }
+    .kylo-card__body { padding: 10px 12px 12px; display: flex; flex-direction: column; gap: 4px; flex: 1; }
+    .kylo-card__title {
+      font-size: 13.5px; font-weight: 700; color: var(--text); line-height: 1.3;
+      letter-spacing: -.01em;
+      display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+    }
+    .kylo-card__subtitle {
+      font-size: 11.5px; color: var(--muted); line-height: 1.35;
+      display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; overflow: hidden;
+    }
+    .kylo-card__price { font-size: 13px; font-weight: 700; color: var(--primary); }
+    .kylo-card__chips { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
+    .kylo-card__chip {
+      font-size: 10px; font-weight: 600; padding: 3px 8px;
+      border: 1px solid var(--border); border-radius: 999px;
+      background: var(--surface-alt); color: var(--muted); white-space: nowrap;
+      max-width: 100%; overflow: hidden; text-overflow: ellipsis;
+    }
+    .kylo-card__actions {
+      margin-top: auto; display: flex; gap: 6px; padding-top: 6px;
+    }
+    .kylo-card__actions > * { flex: 1; min-width: 0; }
+    .kylo-card__link {
+      display: block; text-align: center; text-decoration: none;
+      font-size: 11.5px; font-weight: 700; padding: 8px 6px; border-radius: 10px;
+      color: #fff; background: linear-gradient(135deg, var(--primary) 0%, var(--accent) 100%);
+      box-shadow: var(--glow-primary);
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .kylo-card__more {
+      display: block; text-align: center; cursor: pointer;
+      font-size: 11.5px; font-weight: 700; padding: 8px 6px; border-radius: 10px;
+      font-family: inherit;
+      color: var(--primary); background: var(--surface);
+      border: 1px solid var(--primary-a20, var(--border));
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .kylo-card__more:hover { background: var(--surface-alt); }
+    @media (max-width: 480px) {
+      .kylo-card { width: 78%; max-width: 240px; }
+    }
+
     @media (max-width: 480px) {
       body { padding: 0; background: var(--surface); }
       .chat-root { max-width: 100%; height: 100vh; height: 100dvh; }
@@ -1412,6 +1550,7 @@
       var PREVIEW_STREAM_URL = '/api/v1/chatbots/widget/{{ token }}/preview-stream/';
       var HISTORY_URL = '/api/v1/chatbots/widget/{{ token }}/history/';
       var LEAD_URL = '/api/v1/chatbots/widget/{{ token }}/lead/';
+      var BOOK_URL = '/api/v1/chatbots/widget/{{ token }}/book-slot/';
       var SESSION_KEY = 'kylo_session_id';
       var CONV_KEY = 'kylo_conv_' + TOKEN;
 
@@ -1434,6 +1573,7 @@
       var streamingState = null;   // { row, bubble, contentEl, rawText }
       var wsConnecting = false;
       var leadFormShown = false;   // guard: render the inline lead form at most once
+      var slotPickerShown = false; // guard: render the inline slot picker at most once
 
       /* ── Live AI streaming + agent delivery ───────────────────────
          AI replies stream live over the WebSocket (Channels consumer). Agent
@@ -1605,7 +1745,7 @@
         if (sk) sk.remove();
       }
 
-      function addMsg(role, text, isTyping) {
+      function addMsg(role, text, isTyping, when) {
         clearSkeleton();
         var row = document.createElement('div');
         row.className = 'message-row ' + role;
@@ -1637,7 +1777,7 @@
         if (!isTyping) {
           var meta = document.createElement('div');
           meta.className = 'message-meta';
-          var timeStr = formatTime(new Date());
+          var timeStr = formatTime(when ? new Date(when) : new Date());
 
           if (role === 'user') {
             // Sent tick (single grey → double blue after bot replies)
@@ -1983,6 +2123,345 @@
         scroll();
       }
 
+      /* ── Inline meeting slot picker (agent-triggered via book_meeting) ──
+         The agent emits a `slot_picker` directive; we render day chips + a
+         time grid, an email input when the visitor is unknown, and a Confirm
+         button that POSTs to BOOK_URL. Built with DOM APIs (no innerHTML)
+         for safety, like the lead form. */
+      function renderSlotPicker(picker) {
+        if (!picker || !Array.isArray(picker.slots) || !picker.slots.length) return;
+        if (slotPickerShown) return;
+        slotPickerShown = true;
+
+        var EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+        var wrap = document.createElement('div');
+        wrap.className = 'kylo-slots';
+        msgs.appendChild(wrap);
+
+        function build(p, notice) {
+          while (wrap.firstChild) wrap.removeChild(wrap.firstChild);
+          var slots = Array.isArray(p.slots) ? p.slots.filter(function (s) {
+            return s && s.start_iso;
+          }) : [];
+          if (!slots.length) { wrap.remove(); return; }
+
+          var h = document.createElement('div');
+          h.className = 'kylo-slots__title';
+          h.textContent = p.title || 'Pick a time';
+          wrap.appendChild(h);
+
+          var sub = document.createElement('div');
+          sub.className = 'kylo-slots__sub';
+          sub.textContent = (p.duration_min ? p.duration_min + '-minute meeting — ' : '') +
+                            'choose a day and time';
+          wrap.appendChild(sub);
+
+          if (notice) {
+            var n = document.createElement('div');
+            n.className = 'kylo-lead-form__formerr';
+            n.style.display = 'block';
+            n.style.marginTop = '0';
+            n.style.marginBottom = '8px';
+            n.textContent = notice;
+            wrap.appendChild(n);
+          }
+
+          // Group slots by day, preserving chronological order.
+          var days = [], byDay = {};
+          slots.forEach(function (s) {
+            var d = s.day_label || '';
+            if (!byDay[d]) { byDay[d] = []; days.push(d); }
+            byDay[d].push(s);
+          });
+
+          var daysRow = document.createElement('div');
+          daysRow.className = 'kylo-slots__days';
+          wrap.appendChild(daysRow);
+
+          var timesGrid = document.createElement('div');
+          timesGrid.className = 'kylo-slots__times';
+          wrap.appendChild(timesGrid);
+
+          var selected = null;       // the chosen slot object
+          var activeDay = days[0];
+          var dayBtns = {};
+
+          function renderTimes() {
+            while (timesGrid.firstChild) timesGrid.removeChild(timesGrid.firstChild);
+            (byDay[activeDay] || []).forEach(function (s) {
+              var tb = document.createElement('button');
+              tb.type = 'button';
+              tb.className = 'kylo-slots__time' +
+                (selected && selected.start_iso === s.start_iso ? ' active' : '');
+              tb.textContent = s.time_label || s.start_iso;
+              tb.onclick = function () {
+                selected = s;
+                timesGrid.querySelectorAll('.kylo-slots__time').forEach(function (el) {
+                  el.classList.remove('active');
+                });
+                tb.classList.add('active');
+                err.style.display = 'none';
+              };
+              timesGrid.appendChild(tb);
+            });
+          }
+
+          days.forEach(function (d) {
+            var db = document.createElement('button');
+            db.type = 'button';
+            db.className = 'kylo-slots__day' + (d === activeDay ? ' active' : '');
+            db.textContent = d;
+            db.onclick = function () {
+              activeDay = d;
+              Object.keys(dayBtns).forEach(function (k) { dayBtns[k].classList.remove('active'); });
+              db.classList.add('active');
+              renderTimes();
+            };
+            dayBtns[d] = db;
+            daysRow.appendChild(db);
+          });
+          renderTimes();
+
+          // One inline email input when the visitor is still anonymous (the
+          // invite needs an address). Name is optional.
+          var emailInput = null, nameInput = null;
+          if (p.need_email !== false) {
+            var nameLab = document.createElement('label');
+            nameLab.className = 'kylo-lead-form__label';
+            nameLab.textContent = 'Name (optional)';
+            nameInput = document.createElement('input');
+            nameInput.className = 'kylo-lead-form__input';
+            nameInput.type = 'text';
+            nameInput.maxLength = 100;
+            nameInput.autocomplete = 'name';
+            wrap.appendChild(nameLab);
+            wrap.appendChild(nameInput);
+
+            var emailLab = document.createElement('label');
+            emailLab.className = 'kylo-lead-form__label';
+            emailLab.textContent = 'Email for the invite *';
+            emailInput = document.createElement('input');
+            emailInput.className = 'kylo-lead-form__input';
+            emailInput.type = 'email';
+            emailInput.maxLength = 254;
+            emailInput.autocomplete = 'email';
+            emailInput.placeholder = 'you@example.com';
+            emailInput.addEventListener('input', function () {
+              err.style.display = 'none';
+              emailInput.removeAttribute('aria-invalid');
+            });
+            wrap.appendChild(emailLab);
+            wrap.appendChild(emailInput);
+          }
+
+          var err = document.createElement('div');
+          err.className = 'kylo-lead-form__formerr';
+          wrap.appendChild(err);
+
+          var btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'kylo-lead-form__btn';
+          btn.textContent = 'Confirm booking';
+          wrap.appendChild(btn);
+
+          function fail(msg) {
+            err.textContent = msg;
+            err.style.display = 'block';
+            btn.disabled = false;
+            btn.textContent = 'Confirm booking';
+          }
+
+          btn.onclick = function () {
+            if (btn.disabled) return;
+            err.style.display = 'none';
+            if (!selected) { fail('Pick a time first.'); return; }
+            var email = emailInput ? (emailInput.value || '').trim().toLowerCase() : '';
+            if (emailInput && !EMAIL_RE.test(email)) {
+              emailInput.setAttribute('aria-invalid', 'true');
+              fail('Enter a valid email so we can send the invite.');
+              return;
+            }
+            btn.disabled = true;
+            btn.textContent = 'Booking…';
+            var body = { conversation_id: convId, start_iso: selected.start_iso };
+            if (email) body.email = email;
+            if (nameInput && (nameInput.value || '').trim()) body.name = nameInput.value.trim();
+            fetch(BOOK_URL, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(body),
+            }).then(function (r) {
+              return r.json().catch(function () { return {}; })
+                .then(function (j) { return { status: r.status, body: j }; });
+            }).then(function (res) {
+              var b = res.body || {};
+              if (b.ok) {
+                while (wrap.firstChild) wrap.removeChild(wrap.firstChild);
+                var done = document.createElement('div');
+                done.className = 'kylo-lead-form__done';
+                var ck = document.createElement('span');
+                ck.className = 'kylo-lead-form__check';
+                ck.textContent = '✓';
+                var dt = document.createElement('span');
+                dt.textContent = b.message || 'Booked! You will get a calendar invite.';
+                done.appendChild(ck);
+                done.appendChild(dt);
+                wrap.appendChild(done);
+                scroll();
+                return;
+              }
+              if (b.reason === 'taken' && b.slot_picker) {
+                // Slot got taken between render and click — rebuild with the
+                // refreshed slots (keep asking for email if we were).
+                var refreshed = b.slot_picker;
+                refreshed.need_email = p.need_email;
+                build(refreshed, 'That time was just taken — here are the updated options.');
+                scroll();
+                return;
+              }
+              fail(b.error || 'Something went wrong. Please try again.');
+            }).catch(function () {
+              fail('Something went wrong. Please try again.');
+            });
+          };
+        }
+
+        build(picker, null);
+        scroll();
+      }
+
+      /* ── Inline catalog card carousel (suggest_from_catalog) ────────────
+         The agent emits a `catalog_cards` directive; we render a horizontal
+         scroll-snap carousel of fixed-anatomy cards (image / title /
+         subtitle / price / chips / link). DOM APIs only — no innerHTML with
+         payload data. Items without an image get a tinted placeholder with
+         the title initial. */
+      function safeUrl(u) {
+        return (typeof u === 'string' && /^https?:\/\//i.test(u)) ? u : null;
+      }
+
+      function renderCatalogCards(payload) {
+        var items = payload && Array.isArray(payload.items) ? payload.items : [];
+        items = items.filter(function (it) { return it && it.title; });
+        if (!items.length) return;
+        var linkLabel = (payload && payload.link_label) || 'View details';
+
+        var rail = document.createElement('div');
+        rail.className = 'kylo-cards';
+
+        items.forEach(function (it) {
+          var card = document.createElement('div');
+          card.className = 'kylo-card';
+
+          var media = document.createElement('div');
+          media.className = 'kylo-card__media';
+          var img = safeUrl(it.image);
+          if (img) {
+            var el = document.createElement('img');
+            el.alt = String(it.title || '');
+            el.loading = 'lazy';
+            el.onerror = function () { el.remove(); paintPlaceholder(); };
+            el.src = img;
+            media.appendChild(el);
+          } else {
+            paintPlaceholder();
+          }
+          function paintPlaceholder() {
+            var tint = /^#[0-9a-fA-F]{3,8}$/.test(it.color || '') ? it.color : '#6366F1';
+            media.style.background =
+              'linear-gradient(135deg, ' + tint + ' 0%, ' + tint + 'cc 100%)';
+            var init = document.createElement('span');
+            init.className = 'kylo-card__initial';
+            init.textContent = String(it.title || '?').trim().charAt(0).toUpperCase();
+            media.appendChild(init);
+          }
+          // Honest near-miss label ("Slightly above your budget") — amber
+          // tag over the media so alternatives are never passed off as fits.
+          if (it.badge) {
+            var badge = document.createElement('span');
+            badge.className = 'kylo-card__badge';
+            badge.textContent = String(it.badge);
+            media.appendChild(badge);
+          }
+          card.appendChild(media);
+
+          var body = document.createElement('div');
+          body.className = 'kylo-card__body';
+
+          var t = document.createElement('div');
+          t.className = 'kylo-card__title';
+          t.textContent = String(it.title);
+          body.appendChild(t);
+
+          if (it.subtitle) {
+            var s = document.createElement('div');
+            s.className = 'kylo-card__subtitle';
+            s.textContent = String(it.subtitle);
+            body.appendChild(s);
+          }
+
+          if (it.price) {
+            var p = document.createElement('div');
+            p.className = 'kylo-card__price';
+            p.textContent = typeof it.price === 'object'
+              ? String(it.price.min || '') + ' – ' + String(it.price.max || '')
+              : String(it.price);
+            body.appendChild(p);
+          }
+
+          var chips = Array.isArray(it.chips) ? it.chips.slice(0, 3) : [];
+          if (chips.length) {
+            var row = document.createElement('div');
+            row.className = 'kylo-card__chips';
+            chips.forEach(function (c) {
+              var chip = document.createElement('span');
+              chip.className = 'kylo-card__chip';
+              chip.textContent = String(c);
+              row.appendChild(chip);
+            });
+            body.appendChild(row);
+          }
+
+          var actions = document.createElement('div');
+          actions.className = 'kylo-card__actions';
+
+          var href = safeUrl(it.link);
+          if (href) {
+            var a = document.createElement('a');
+            a.className = 'kylo-card__link';
+            a.href = href;
+            a.target = '_blank';
+            a.rel = 'noopener noreferrer';
+            a.textContent = linkLabel;
+            actions.appendChild(a);
+          }
+
+          // "Tell me more" posts a follow-up question into the chat — works
+          // with or without a link, so every card has at least one action.
+          var more = document.createElement('button');
+          more.className = 'kylo-card__more';
+          more.type = 'button';
+          more.textContent = 'Tell me more';
+          more.onclick = function () {
+            sendText('Tell me more about ' + String(it.title));
+          };
+          actions.appendChild(more);
+
+          body.appendChild(actions);
+
+          card.appendChild(body);
+          rail.appendChild(card);
+        });
+
+        msgs.appendChild(rail);
+        // Scroll now and again after layout settles — in the compact widget
+        // the rating row can land after the first scroll, hiding the cards
+        // a viewport-height below the fold.
+        scroll();
+        setTimeout(scroll, 120);
+        setTimeout(scroll, 400);
+      }
+
       /* ── Suggested prompts (from template, shown on welcome) ──────── */
       var SUGGESTED_PROMPTS      = {{ suggested_prompts|default:"[]"|safe }};
       var WELCOME_QUICK_REPLIES  = {{ flow_quick_replies|default:"[]"|safe }};
@@ -2100,6 +2579,8 @@
                 } else if (msg.type === 'done') {
                   result.response = (msg.payload && msg.payload.answer) || result.response;
                   result.sources  = (msg.payload && msg.payload.sources) || [];
+                  result.catalog_cards = (msg.payload && msg.payload.catalog_cards) || null;
+                  result.quick_replies = (msg.payload && msg.payload.quick_replies) || null;
                 } else if (msg.type === 'error') {
                   result.response = msg.payload || result.response;
                 }
@@ -2199,18 +2680,38 @@
           .catch(function () { return null; });
       }
 
-      // Seed pass: mark all existing messages as seen WITHOUT rendering, so we
-      // only surface agent replies that arrive AFTER the widget loads.
-      function seedSeen() {
-        return fetchHistory().then(function (d) {
-          if (d && d.messages) handleAgentMessages(d.messages, { seedOnly: true });
-        });
-      }
-
       function pollHistory() {
         fetchHistory().then(function (d) {
           if (d && d.messages) handleAgentMessages(d.messages, { seedOnly: false });
         });
+      }
+
+      /* ── Transcript restore (page reload with a saved conversation) ──
+         Re-render the stored history — bubbles, timestamps, ratings and
+         catalog card carousels (persisted on message metadata) — so a
+         visitor who refreshes mid-conversation doesn't lose the thread.
+         Doubles as the seen-set seeder for agent-reply polling. */
+      function restoreTranscript() {
+        return fetchHistory().then(function (d) {
+          var history = (d && d.messages) || [];
+          var rendered = false;
+          history.forEach(function (m) {
+            if (!m) return;
+            if (m.id) seenIds[m.id] = true;
+            if (m.role === 'user') {
+              if (m.content) { addMsg('user', m.content, false, m.created_at); rendered = true; }
+            } else if (m.role === 'assistant' || m.role === 'agent' || m.role === 'bot') {
+              if (m.content) {
+                var r = addMsg('bot', m.content, false, m.created_at);
+                if (m.id && m.role !== 'agent') attachRating(r.row, m.id);
+                rendered = true;
+              }
+              if (m.catalog_cards) { renderCatalogCards(m.catalog_cards); rendered = true; }
+            }
+          });
+          if (rendered) { clearSkeleton(); scroll(); }
+          return rendered;
+        }).catch(function () { return false; });
       }
 
       function startPolling() {
@@ -2293,9 +2794,13 @@
                 if (streamingState.shown == null) streamingState.shown = 0;
                 streamingState.done = true;
                 var _leadForm = data.lead_form || null;
+                var _slotPicker = data.slot_picker || null;
+                var _catalogCards = data.catalog_cards || null;
                 streamingState.onDrained = function () {
                   finalizeStream(content, msgId);
                   if (_leadForm) renderLeadForm(_leadForm);
+                  if (_slotPicker) renderSlotPicker(_slotPicker);
+                  if (_catalogCards) renderCatalogCards(_catalogCards);
                 };
                 startPump();
               }
@@ -2418,6 +2923,14 @@
             } else if (streamingState) {
               streamingState.row.remove(); streamingState = null;
             }
+            // Inline catalog cards in the dashboard test chat too.
+            if (data && data.catalog_cards) {
+              setTimeout(function () { renderCatalogCards(data.catalog_cards); }, 200);
+            }
+            // Narrowing chips from AI tools (catalog options).
+            if (data && data.quick_replies && data.quick_replies.length) {
+              setTimeout(function () { showQuickReplies(data.quick_replies); }, 300);
+            }
           }).catch(function () {
             setSending(false);
             if (streamingState) { streamingState.row.remove(); streamingState = null; }
@@ -2488,6 +3001,14 @@
           // poll/REST fallback renders it too, not only the live socket.
           if (data && data.lead_form) {
             setTimeout(function () { renderLeadForm(data.lead_form); }, 200);
+          }
+          // Inline meeting slot picker (book_meeting) — same mirroring.
+          if (data && data.slot_picker) {
+            setTimeout(function () { renderSlotPicker(data.slot_picker); }, 200);
+          }
+          // Inline catalog card carousel (suggest_from_catalog) — same mirroring.
+          if (data && data.catalog_cards) {
+            setTimeout(function () { renderCatalogCards(data.catalog_cards); }, 200);
           }
         }).catch(function () {
           setSending(false);
@@ -2584,18 +3105,6 @@
       });
 
       /* ── Bootstrap ───────────────────────────────────────────── */
-      // Preview/test chats are ephemeral: no stored conversation to restore and
-      // no agent-reply polling (nothing is persisted server-side).
-      if (!IS_PREVIEW) {
-        restoreConv();
-
-        // Real-time agent replies via REST history polling. Seed the "seen" set
-        // with any existing messages (so we only surface NEW agent replies),
-        // then start the poll loop. WS also connects for live AI streaming.
-        seedSeen().then(startPolling);
-        connectWS();  // no-op unless USE_WS is enabled
-      }
-
       // Show welcome message.
       // `escapejs` is the right filter here — the value lives inside a JS
       // string literal, so Django's default HTML auto-escape turns `'` into
@@ -2603,15 +3112,35 @@
       // uses JS unicode escapes (' etc.) that the JS parser converts
       // back to the real character before the DOM ever sees them.
       var welcome = '{{ config.welcome_message|default:"👋 Hi there! How can I help you today?"|escapejs }}';
-      if (welcome) {
-        setTimeout(function () {
-          addMsg('bot', '', true);
+      function showWelcome() {
+        if (welcome) {
           setTimeout(function () {
-            streamText(welcome, quickReplies);
-          }, 400);
-        }, 300);
+            addMsg('bot', '', true);
+            setTimeout(function () {
+              streamText(welcome, quickReplies);
+            }, 400);
+          }, 300);
+        } else {
+          clearSkeleton();
+        }
+      }
+
+      // Preview/test chats are ephemeral: no stored conversation to restore and
+      // no agent-reply polling (nothing is persisted server-side).
+      if (!IS_PREVIEW) {
+        restoreConv();
+        connectWS();  // no-op unless USE_WS is enabled
+
+        // Restore the stored transcript (bubbles + catalog cards) so a page
+        // reload doesn't wipe the visible thread. The restore pass also seeds
+        // the "seen" set, so agent-reply polling only surfaces NEW messages.
+        // Fresh visitors (nothing restored) get the welcome instead.
+        restoreTranscript().then(function (restored) {
+          startPolling();
+          if (!restored) showWelcome();
+        });
       } else {
-        clearSkeleton();
+        showWelcome();
       }
       // Safety net — never let the skeleton linger if nothing renders.
       setTimeout(clearSkeleton, 6000);

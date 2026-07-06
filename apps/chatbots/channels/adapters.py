@@ -83,6 +83,16 @@ class ChannelAdapter:
         """Outbound presentation merged into the reply. Default: nothing extra."""
         return {}
 
+    def render_meeting_request(self, req: Dict[str, Any]) -> Dict[str, Any]:
+        """Outbound presentation for a book_meeting slot request. Conversational
+        channels present slots in the reply text, so the default adds nothing."""
+        return {}
+
+    def render_catalog_request(self, req: Dict[str, Any]) -> Dict[str, Any]:
+        """Outbound presentation for suggest_from_catalog matches. Conversational
+        channels present items in the reply text, so the default adds nothing."""
+        return {}
+
 
 class WidgetAdapter(ChannelAdapter):
     """Embeddable website widget — renders a validated inline HTML form."""
@@ -119,6 +129,51 @@ class WidgetAdapter(ChannelAdapter):
                 "fields": cfg.get("fields") or _DEFAULT_FIELDS,
             }
         }
+
+    def render_meeting_request(self, req: Dict[str, Any]) -> Dict[str, Any]:
+        """Inline slot picker (book_meeting). Slots are grouped by day in the
+        widget; booking POSTs to the widget_book_slot endpoint out of band."""
+        req = req or {}
+        slots = [
+            {
+                # The widget echoes `id` (the ISO start) back to book-slot.
+                "id": s.get("start_iso"),
+                "start_iso": s.get("start_iso"),
+                "day_label": s.get("day_label") or "",
+                "time_label": s.get("time_label") or "",
+            }
+            for s in (req.get("slots") or [])
+            if s.get("start_iso")
+        ]
+        if not slots:
+            return {}
+        return {
+            "slot_picker": {
+                "title": req.get("title") or "Pick a time",
+                "duration_min": int(req.get("duration_min") or 30),
+                "need_email": bool(req.get("need_email", True)),
+                "slots": slots,
+            }
+        }
+
+    def render_catalog_request(self, req: Dict[str, Any]) -> Dict[str, Any]:
+        """Inline card carousel (suggest_from_catalog). The card anatomy is
+        fixed (image/title/subtitle/price/chips/link) — the slot mapping was
+        already applied server-side by the tool. A narrowing question may
+        instead carry choice options → rendered as tappable quick-reply chips."""
+        req = req or {}
+        out: Dict[str, Any] = {}
+        items = [i for i in (req.get("items") or []) if i.get("title")]
+        if items:
+            out["catalog_cards"] = {
+                "total_matches": int(req.get("total_matches") or len(items)),
+                "items": items,
+                "link_label": req.get("link_label") or "View details",
+            }
+        chips = [str(q).strip() for q in (req.get("quick_replies") or []) if str(q).strip()]
+        if chips:
+            out["quick_replies"] = chips[:6]
+        return out
 
 
 class MessengerAdapter(ChannelAdapter):
@@ -161,6 +216,27 @@ class MessengerAdapter(ChannelAdapter):
         missing = (req or {}).get("missing") or []
         qrs = [{"content_type": _QR_CONTENT[f]} for f in missing if f in _QR_CONTENT]
         return {"quick_replies": qrs} if qrs else {}
+
+    def render_catalog_request(self, req: Dict[str, Any]) -> Dict[str, Any]:
+        """Messenger: matches → generic-template carousel (sent by the Meta
+        reply task); narrowing options → native text quick replies."""
+        req = req or {}
+        out: Dict[str, Any] = {}
+        items = [i for i in (req.get("items") or []) if i.get("title")]
+        if items:
+            out["catalog_cards"] = {
+                "total_matches": int(req.get("total_matches") or len(items)),
+                "items": items,
+                "link_label": req.get("link_label") or "View details",
+            }
+        chips = [str(q).strip() for q in (req.get("quick_replies") or []) if str(q).strip()]
+        if chips:
+            out["quick_replies"] = [
+                # Meta text quick replies: title ≤20 chars, payload echoed back.
+                {"content_type": "text", "title": c[:20], "payload": c[:1000]}
+                for c in chips[:13]
+            ]
+        return out
 
 
 class ConversationalAdapter(ChannelAdapter):

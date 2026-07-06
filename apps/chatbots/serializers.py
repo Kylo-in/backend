@@ -452,9 +452,13 @@ class ConversationListSerializer(ConversationSerializer):
     positive_count       = serializers.IntegerField(read_only=True)
     negative_count       = serializers.IntegerField(read_only=True)
     last_message_preview = serializers.SerializerMethodField()
+    # Timestamp of the latest message (model field, stamped on every message).
+    # The inbox shows and sorts by this — updated_at is unreliable (touched
+    # by admin-side saves like mark-viewed/takeover/resolve).
+    last_message_at      = serializers.DateTimeField(read_only=True)
 
     class Meta(ConversationSerializer.Meta):
-        fields = [f for f in ConversationSerializer.Meta.fields if f != "messages"]
+        fields = [f for f in ConversationSerializer.Meta.fields if f != "messages"] + ["last_message_at"]
 
     def get_last_message_preview(self, obj):
         content = getattr(obj, "last_preview", None)

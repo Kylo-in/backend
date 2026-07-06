@@ -9,6 +9,7 @@ import logging
 
 # ── Django ────────────────────────────────────────────────────────────────────
 from django.db.models import Count, F, OuterRef, Prefetch, Q, Subquery
+from django.db.models.functions import Coalesce
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 
@@ -69,7 +70,11 @@ class ConversationListView(RequiresFeatureMixin, generics.ListAPIView):
                 ),
                 last_preview=Subquery(last_msg),
             )
-            .order_by("-updated_at")
+            # Sort by real conversation activity (the model's last_message_at,
+            # stamped on every inbound/outbound message), not updated_at —
+            # admin-side saves (mark-viewed, takeover, resolve, …) touch
+            # updated_at without any new message.
+            .order_by(Coalesce("last_message_at", "created_at").desc())
         )
 
         # Optional server-side filter: ?rating=positive|negative
@@ -183,5 +188,8 @@ class ConversationMarkViewedView(RequiresFeatureMixin, APIView):
             Conversation, id=pk, chatbot__user=account_owner(request.user), chatbot__is_deleted=False,
         )
         conv.last_viewed_at = timezone.now()
-        conv.save(update_fields=["last_viewed_at", "updated_at"])
+        # Deliberately NOT persisting updated_at: marking as viewed is owner
+        # metadata, not conversation activity. Bumping it made every viewed
+        # conversation show "just now" in the inbox (auto_now + list labels).
+        conv.save(update_fields=["last_viewed_at"])
         return Response({"id": str(conv.id), "last_viewed_at": conv.last_viewed_at})

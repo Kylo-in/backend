@@ -44,6 +44,27 @@ def _wants_contact(text) -> bool:
     return bool(text and _CONTACT_INTENT_RE.search(text))
 
 
+# Booking intent — mirrors the capture_lead pattern for the book_meeting skill.
+# When the visitor clearly wants to book/visit/schedule, we force the first
+# model call to invoke book_meeting so the slot picker appears reliably instead
+# of the model asking for contact details in text (the picker collects email).
+_BOOKING_INTENT_RE = re.compile(
+    r"((book|schedule|arrange|set\s*up|fix|plan)\s+(a\s+|an\s+|the\s+)?"
+    r"(meeting|appointment|call|demo|visit|site\s*visit|tour|viewing|slot|time)|"
+    r"site\s*visit|"
+    r"(want|like|love)\s+to\s+(visit|see|tour|view)\s|"
+    r"can\s+i\s+(visit|come|see\s+the)|when\s+can\s+i\s+(visit|come|see)|"
+    r"available\s+(slots?|times?|dates?)|check\s+availability|availability\b|"
+    r"visit\s+(this|the|your)\s+(site|property|office|place|project))",
+    re.IGNORECASE,
+)
+
+
+def _wants_booking(text) -> bool:
+    """True if the message clearly signals wanting to book a meeting/visit."""
+    return bool(text and _BOOKING_INTENT_RE.search(text))
+
+
 # ----------------------------------------------------------
 # Reasoning-model call adaptation
 # ----------------------------------------------------------
@@ -1190,6 +1211,47 @@ class ChatbotService:
             _nudge = get_adapter(channel).system_nudge()
             if _nudge:
                 messages.append({"role": "system", "content": _nudge})
+        else:
+            # Lead capture is OFF: the model must not improvise a contact
+            # flow — it has nowhere to store details and no follow-up exists.
+            messages.append({
+                "role": "system",
+                "content": (
+                    "Lead capture is not enabled for this agent. You have NO "
+                    "way to save contact details and nobody will follow up, so "
+                    "never ask for the visitor's name, email or phone number "
+                    "and never promise a callback. If they want to get in "
+                    "touch, share the business's contact details from the "
+                    "knowledge base if you know them; otherwise point them to "
+                    "the contact options on the website."
+                ),
+            })
+        if "suggest_from_catalog" in (getattr(chatbot, "enabled_tools", []) or []):
+            messages.append({"role": "system", "content": (
+                "This business maintains a curated catalog wired to the "
+                "suggest_from_catalog tool. For ANY request about available "
+                "properties/products/options — what exists, where, sizes, "
+                "prices, 'do you have…' — you MUST call suggest_from_catalog "
+                "and answer ONLY from what it returns. Do not answer such "
+                "requests from the knowledge base or memory, even if they "
+                "mention specific projects or prices: knowledge pages may be "
+                "outdated marketing copy. Matching items are shown to the "
+                "visitor as cards automatically."
+            )})
+        if "book_meeting" in (getattr(chatbot, "enabled_tools", []) or []):
+            if _meta.get("meeting"):
+                messages.append({"role": "system", "content": (
+                    "The visitor has ALREADY booked a meeting in this conversation. "
+                    "Do not book another one unless they explicitly ask to."
+                )})
+            else:
+                messages.append({"role": "system", "content": (
+                    "You can book meetings/site visits with the book_meeting tool. "
+                    "Whenever the visitor wants to book, visit, tour, or schedule "
+                    "anything, call book_meeting FIRST — do NOT ask for their name, "
+                    "email or phone before booking; the booking flow collects what "
+                    "it needs. Never invent or list times yourself."
+                )})
         if conversation_history:
             messages.extend(conversation_history[-6:])
         messages.append({"role": "user", "content": user_message})
@@ -1203,8 +1265,18 @@ class ChatbotService:
         # call to invoke capture_lead so the form (widget) / one-tap buttons
         # (Messenger) appear reliably instead of depending on the model choosing
         # to call the tool.
+        # Deterministic booking: same idea as force_capture, higher priority —
+        # "book a demo/site visit" matches both regexes, and when the booking
+        # skill is on the slot picker is the better response (it collects the
+        # email anyway).
+        force_booking = (
+            "book_meeting" in instances
+            and not _meta.get("meeting")
+            and _wants_booking(user_message)
+        )
         force_capture = (
-            "capture_lead" in instances
+            not force_booking
+            and "capture_lead" in instances
             and not _meta.get("lead_captured")
             and _wants_contact(user_message)
         )
@@ -1255,15 +1327,31 @@ class ChatbotService:
                     r.update(get_adapter(channel).render_lead_request(ctx.lead_request) or {})
                 except Exception:
                     logger.exception("lead adapter render failed")
+            # Same pattern for a book_meeting slot request (widget → slot_picker).
+            if getattr(ctx, "meeting_request", None):
+                try:
+                    from apps.chatbots.channels.adapters import get_adapter
+                    r.update(get_adapter(channel).render_meeting_request(ctx.meeting_request) or {})
+                except Exception:
+                    logger.exception("meeting adapter render failed")
+            # And for suggest_from_catalog matches (widget → catalog_cards).
+            if getattr(ctx, "catalog_request", None):
+                try:
+                    from apps.chatbots.channels.adapters import get_adapter
+                    r.update(get_adapter(channel).render_catalog_request(ctx.catalog_request) or {})
+                except Exception:
+                    logger.exception("catalog adapter render failed")
             return r
 
         try:
             for iteration in range(ChatbotService.MAX_TOOL_ITERS):
 
-                # Force capture_lead on the first call when intent is clear;
-                # otherwise let the model decide which tool (if any) to use.
+                # Force book_meeting / capture_lead on the first call when the
+                # intent is clear; otherwise let the model decide.
                 _tool_choice = "auto"
-                if force_capture and iteration == 0:
+                if force_booking and iteration == 0:
+                    _tool_choice = {"type": "function", "function": {"name": "book_meeting"}}
+                elif force_capture and iteration == 0:
                     _tool_choice = {"type": "function", "function": {"name": "capture_lead"}}
 
                 @sync_to_async

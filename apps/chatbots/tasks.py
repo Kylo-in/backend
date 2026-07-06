@@ -174,14 +174,18 @@ def process_meta_event(self, payload):
 
         history = list(conv.messages.order_by("created_at").values("role", "content"))[-10:]
         quick_replies = None
+        catalog_cards = None
         try:
             data = async_to_sync(ChatbotService.generate_response)(
                 chatbot=chatbot, user_message=ev["text"],
                 conversation_history=history, conversation=conv,
             )
             answer = (data or {}).get("answer") or "Sorry, I couldn't process that — please try again."
-            # Messenger one-tap email/phone buttons, when capture_lead asked for details.
+            # Messenger one-tap email/phone buttons (capture_lead) or text
+            # quick replies (suggest_from_catalog narrowing options).
             quick_replies = (data or {}).get("quick_replies")
+            # Catalog matches → generic-template carousel after the text reply.
+            catalog_cards = (data or {}).get("catalog_cards")
         except Exception as e:
             log.exception("Meta: generation failed: %s", e)
             answer = "Sorry, something went wrong. Please try again."
@@ -205,6 +209,18 @@ def process_meta_event(self, payload):
             send_whatsapp_text(conn.access_token, ev["recipient_id"], ev["sender_id"], answer)
         else:
             send_text(conn.access_token, ev["sender_id"], answer, quick_replies=quick_replies)
+            # Catalog matches ride along as a generic-template carousel
+            # (Messenger renders it natively; best-effort, never blocks).
+            if catalog_cards and catalog_cards.get("items"):
+                from apps.chatbots.services.meta_client import (
+                    catalog_elements, send_generic_template,
+                )
+                els = catalog_elements(
+                    catalog_cards["items"],
+                    catalog_cards.get("link_label") or "View details",
+                )
+                if els:
+                    send_generic_template(conn.access_token, ev["sender_id"], els)
 
 logger = logging.getLogger(__name__)
 
@@ -372,6 +388,10 @@ def _build_widget_reply(conversation_id, user_msg_id, user_message, is_new_conve
     # widget channel). Forwarded so the poll/REST fallback shows it too — not
     # only the WebSocket path.
     lead_form = None
+    # Inline meeting slot picker (book_meeting on the widget) — same forwarding.
+    slot_picker = None
+    # Inline catalog card carousel (suggest_from_catalog) — same forwarding.
+    catalog_cards = None
 
     # ── 1. Flow engine ──────────────────────────────────────────────
     try:
@@ -406,6 +426,10 @@ def _build_widget_reply(conversation_id, user_msg_id, user_message, is_new_conve
             retrieval = response_data.get("retrieval")
             perf = response_data.get("perf")
             lead_form = response_data.get("lead_form")
+            slot_picker = response_data.get("slot_picker")
+            catalog_cards = response_data.get("catalog_cards")
+            # AI tools can suggest chips too (e.g. catalog narrowing options).
+            quick_replies = response_data.get("quick_replies") or quick_replies
             if response_data.get("handoff"):
                 conv.flag_for_human()
 
@@ -434,6 +458,8 @@ def _build_widget_reply(conversation_id, user_msg_id, user_message, is_new_conve
         msg_metadata["retrieval"] = retrieval
     if perf and perf.get("selected_model"):
         msg_metadata["model"] = perf["selected_model"]
+    if catalog_cards:
+        msg_metadata["catalog_cards"] = catalog_cards
     assistant_message = Message.objects.create(
         conversation=conv,
         role=Message.ROLE_ASSISTANT,
@@ -469,6 +495,8 @@ def _build_widget_reply(conversation_id, user_msg_id, user_message, is_new_conve
         "avatar": avatar_data,
         "quick_replies": quick_replies,
         "lead_form": lead_form,
+        "slot_picker": slot_picker,
+        "catalog_cards": catalog_cards,
     }
 
 

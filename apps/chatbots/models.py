@@ -1133,10 +1133,15 @@ class ChannelConnection(models.Model):
     PLATFORM_MESSENGER = "messenger"
     PLATFORM_INSTAGRAM = "instagram"
     PLATFORM_WHATSAPP = "whatsapp"
+    # Not a messaging channel: a Google Calendar linked for the book_meeting
+    # skill. external_id = the connected Google account email; access_token
+    # stores the OAuth REFRESH token (encrypted); metadata: {calendar_id}.
+    PLATFORM_GOOGLE_CALENDAR = "google_calendar"
     PLATFORM_CHOICES = [
         (PLATFORM_MESSENGER, "Messenger"),
         (PLATFORM_INSTAGRAM, "Instagram"),
         (PLATFORM_WHATSAPP, "WhatsApp"),
+        (PLATFORM_GOOGLE_CALENDAR, "Google Calendar"),
     ]
 
     STATUS_CONNECTED = "connected"

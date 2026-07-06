@@ -163,6 +163,10 @@ class WidgetChatConsumer(AsyncWebsocketConsumer):
         perf          = None
         # Optional inline lead form the agent asked the widget to render.
         lead_form     = None
+        # Optional inline meeting slot picker (book_meeting on the widget).
+        slot_picker   = None
+        # Optional inline catalog card carousel (suggest_from_catalog).
+        catalog_cards = None
 
         # ── 1. Try Flow Engine first ───────────────────────────────────────
         try:
@@ -194,6 +198,10 @@ class WidgetChatConsumer(AsyncWebsocketConsumer):
                 retrieval     = response_data.get("retrieval")
                 perf          = response_data.get("perf")
                 lead_form     = response_data.get("lead_form")
+                slot_picker   = response_data.get("slot_picker")
+                catalog_cards = response_data.get("catalog_cards")
+                # AI tools can suggest chips too (catalog narrowing options).
+                quick_replies = response_data.get("quick_replies") or quick_replies
                 if response_data.get("handoff"):
                     await sync_to_async(conversation.flag_for_human)()
 
@@ -209,6 +217,7 @@ class WidgetChatConsumer(AsyncWebsocketConsumer):
             response_text,
             citations,
             retrieval=retrieval,
+            catalog_cards=catalog_cards,
         )
 
         # Async observability log — only when an LLM call actually ran.
@@ -236,6 +245,10 @@ class WidgetChatConsumer(AsyncWebsocketConsumer):
             payload['quick_replies'] = quick_replies
         if lead_form:
             payload['lead_form'] = lead_form
+        if slot_picker:
+            payload['slot_picker'] = slot_picker
+        if catalog_cards:
+            payload['catalog_cards'] = catalog_cards
 
         await self.send(text_data=json.dumps(payload))
 
@@ -459,18 +472,26 @@ class WidgetChatConsumer(AsyncWebsocketConsumer):
         return conversation, True
     
     @database_sync_to_async
-    def save_message(self, conversation, role, content, citations=None, retrieval=None):
+    def save_message(self, conversation, role, content, citations=None, retrieval=None,
+                     catalog_cards=None):
         """Save message to database (async-safe).
 
         `retrieval` is the dict returned by ChatbotService.summarize_retrieval —
         persisted on Message.metadata so the router and observability layer
-        (see "Routing Observability" §2.2) can read the upstream signal."""
+        (see "Routing Observability" §2.2) can read the upstream signal.
+        `catalog_cards` is the rendered card-carousel payload (widget) —
+        persisted so the dashboard chat log can show what the visitor saw."""
+        metadata = {}
+        if retrieval:
+            metadata["retrieval"] = retrieval
+        if catalog_cards:
+            metadata["catalog_cards"] = catalog_cards
         message = Message.objects.create(
             conversation=conversation,
             role=role,
             content=content,
             cited_sources=citations or [],
-            metadata={"retrieval": retrieval} if retrieval else {},
+            metadata=metadata,
         )
 
         conversation.last_message_at = timezone.now()

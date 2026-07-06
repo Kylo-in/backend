@@ -306,6 +306,38 @@ class LeadCapture(models.Model):
             "conversation_id": str(conversation.id) if conversation is not None else None,
         }
 
+        # ── Leads tie-in: catalog interest ──────────────────────────────────
+        # suggest_from_catalog stashes what the visitor asked about on the
+        # conversation (the lead usually doesn't exist yet while they browse).
+        # Drain it here — the one chokepoint every capture path (tool, widget
+        # form, Meta channels) goes through — into "asked about" timeline
+        # events plus lead.data, so the CRM push carries it too.
+        catalog_events = []
+        if conversation is not None:
+            meta = dict(getattr(conversation, "visitor_metadata", None) or {})
+            stash = meta.pop("catalog_interests", None) or []
+            for it in stash:
+                title = str(it.get("title") or it.get("sku") or "")[:200]
+                catalog_events.append({
+                    "event": "catalog_view",
+                    "item": title,
+                    "sku": it.get("sku"),
+                    "source": source or "",
+                    "at": it.get("at") or touchpoint["at"],
+                    "agent": touchpoint["agent"],
+                    "conversation_id": touchpoint["conversation_id"],
+                })
+            if stash:
+                try:
+                    conversation.visitor_metadata = meta
+                    conversation.save(update_fields=["visitor_metadata"])
+                except Exception:
+                    pass  # stash drain is best-effort; worst case = dup event
+        interest_titles = [e["item"] for e in catalog_events if e["item"]]
+        if interest_titles:
+            data = dict(data)
+            data["catalog_interests"] = interest_titles
+
         existing = None
         if email:
             existing = (cls.objects
@@ -321,9 +353,15 @@ class LeadCapture(models.Model):
 
         if existing is not None:
             merged = dict(existing.data or {})
+            prior_interests = list(merged.get("catalog_interests") or [])
             for k, v in data.items():
                 if v:
                     merged[k] = v
+            if interest_titles:
+                # Union, not overwrite — a repeat contact accumulates interests.
+                merged["catalog_interests"] = list(
+                    dict.fromkeys(prior_interests + interest_titles)
+                )[:20]
             existing.data = merged
             existing.name = existing.name or _t("name", 200)
             existing.email = existing.email or _t("email", 320)
@@ -335,7 +373,16 @@ class LeadCapture(models.Model):
                     srcs.append(s)
             existing.sources = srcs
             existing.capture_count = (existing.capture_count or 1) + 1
-            existing.touchpoints = list(existing.touchpoints or []) + [touchpoint]
+            # Catalog events go before the capture touchpoint (they happened
+            # first), deduped by sku against events already on the timeline.
+            seen_skus = {
+                t.get("sku") for t in (existing.touchpoints or [])
+                if t.get("event") == "catalog_view"
+            }
+            new_events = [e for e in catalog_events if e.get("sku") not in seen_skus]
+            existing.touchpoints = (
+                list(existing.touchpoints or []) + new_events + [touchpoint]
+            )
             if conversation is not None:
                 existing.conversation = conversation
             existing.save()
@@ -346,7 +393,7 @@ class LeadCapture(models.Model):
             name=_t("name", 200), email=_t("email", 320),
             phone=_t("phone", 40), company=_t("company", 200),
             source=source, sources=[source] if source else [],
-            touchpoints=[touchpoint],
+            touchpoints=catalog_events + [touchpoint],
         )
         return lead, True
 

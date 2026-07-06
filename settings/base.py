@@ -57,6 +57,14 @@ X_FRAME_OPTIONS = "SAMEORIGIN"
 # 2.  THIRD-PARTY KEYS
 # ─────────────────────────────────────────────────────────────
 GOOGLE_OAUTH_CLIENT_ID = env("GOOGLE_OAUTH_CLIENT_ID")
+# ── Google Calendar (book_meeting skill) ──────────────────────
+# OAuth client used to connect a customer's Google Calendar so their agent
+# can offer + book meeting slots. Same Google Cloud project as sign-in is
+# fine; the client secret is only ever used server-side. The redirect URI
+# must match the console entry exactly — when blank we derive it from the
+# request (dev convenience).
+GOOGLE_OAUTH_CLIENT_SECRET = env("GOOGLE_OAUTH_CLIENT_SECRET", "")
+GOOGLE_OAUTH_REDIRECT_URI = env("GOOGLE_OAUTH_REDIRECT_URI", "")
 OPENAI_API_KEY = env("OPENAI_API_KEY", "")
 
 # ── Meta (Messenger + Instagram messaging) ────────────────────
@@ -232,6 +240,8 @@ INSTALLED_APPS = [
     "apps.billing",
     "apps.flows",
     "apps.analytics",
+    "apps.crm",
+    "apps.catalog",
     # "apps.api",
     "rest_framework_simplejwt.token_blacklist",
 
