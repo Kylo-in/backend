@@ -56,6 +56,12 @@ urlpatterns = [
 
     # Analytics
     path("api/v1/analytics/",        include("apps.analytics.urls")),
+
+    # CRM integrations — LeadSquared connect + lead sync
+    path("api/v1/crm/",              include("apps.crm.urls")),
+
+    # Catalog — workspace item catalogs for the suggest_from_catalog skill
+    path("api/v1/catalog/",          include("apps.catalog.urls")),
 ]
 
 # Serve user-uploaded media (invoice PDFs, avatars, etc.) directly from

@@ -46,6 +46,15 @@ class ToolContext:
     # A ChannelAdapter (apps.chatbots.channels) renders it into the concrete UX
     # (widget form, Messenger quick replies, …) after the tool loop.
     lead_request: Any = None
+    # Abstract meeting-slot request recorded by book_meeting. Rendered by the
+    # ChannelAdapter after the loop (widget → inline slot picker); conversational
+    # channels never set it — they offer slots in the reply text instead.
+    meeting_request: Any = None
+    # Abstract catalog-cards request recorded by suggest_from_catalog when it
+    # has items to show. Rendered by the ChannelAdapter after the loop
+    # (widget → inline card carousel); conversational channels present the
+    # items in the reply text instead.
+    catalog_request: Any = None
     events: List[Dict] = field(default_factory=list)     # misc audit events
     # Retrieval summaries collected from every knowledge-base call in this turn
     # (preload + any explicit tool searches). The service takes the strongest
@@ -71,6 +80,16 @@ class Tool:
     # If True, the tool needs per-bot settings in tool_config[key] to work
     # (shown with the 🔧 "configure" icon in the UI).
     requires_config: bool = False
+
+    # ChannelConnection.platform this tool depends on (e.g. "google_calendar"),
+    # or None. Surfaced in the catalog so the Skills UI can render a
+    # "Connect …" hint next to the toggle.
+    requires_connection: Optional[str] = None
+
+    # Human-facing catalog overrides for the Skills tab. When unset, the
+    # catalog falls back to the LLM-facing `name` / `description`.
+    ui_name: str = ""
+    ui_description: str = ""
 
     def __init__(self, config: Optional[Dict[str, Any]] = None):
         self.config = config or {}

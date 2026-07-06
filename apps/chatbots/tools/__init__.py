@@ -9,8 +9,10 @@ from typing import Any, Dict, List
 
 from .base import Tool, ToolContext
 from .builtin import (
+    BookMeetingTool,
     CaptureLeadTool,
     KnowledgeSearchTool,
+    SuggestFromCatalogTool,
 )
 
 # Order here is the order shown in the UI / sent to the model.
@@ -20,6 +22,8 @@ from .builtin import (
 _REGISTRY = {
     KnowledgeSearchTool.key: KnowledgeSearchTool,
     CaptureLeadTool.key: CaptureLeadTool,
+    BookMeetingTool.key: BookMeetingTool,
+    SuggestFromCatalogTool.key: SuggestFromCatalogTool,
 }
 
 
@@ -44,9 +48,14 @@ def catalog() -> List[Dict[str, Any]]:
         out.append(
             {
                 "key": key,
-                "name": cls.name,
-                "description": cls.description,
+                # Human-facing overrides (ui_name / ui_description) win over the
+                # LLM-facing schema fields when a tool defines them.
+                "name": getattr(cls, "ui_name", "") or cls.name,
+                "description": getattr(cls, "ui_description", "") or cls.description,
                 "requires_config": cls.requires_config,
+                # ChannelConnection.platform this skill needs (e.g.
+                # "google_calendar") — the UI shows a Connect hint. None = none.
+                "requires_connection": getattr(cls, "requires_connection", None),
                 "baseline": key == BASELINE_TOOL_KEY,
             }
         )

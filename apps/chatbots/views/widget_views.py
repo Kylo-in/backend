@@ -54,6 +54,8 @@ def _preview_reply(chatbot, user_message, history):
 
     response_text = "I'm sorry, I encountered an error. Please try again."
     citations = []
+    catalog_cards = None
+    quick_replies = None
     try:
         response_data = async_to_sync(ChatbotService.generate_response)(
             chatbot=chatbot,
@@ -63,6 +65,8 @@ def _preview_reply(chatbot, user_message, history):
         )
         response_text = response_data.get("answer", response_text)
         citations = response_data.get("sources", [])
+        catalog_cards = response_data.get("catalog_cards")
+        quick_replies = response_data.get("quick_replies")
     except Exception as e:
         logger.exception("Preview reply error for chatbot %s: %s", chatbot.id, e)
 
@@ -75,6 +79,8 @@ def _preview_reply(chatbot, user_message, history):
         'conversation_id': 'preview',   # sentinel — never a real row
         'message_id': None,
         'avatar': avatar_data,
+        'catalog_cards': catalog_cards,
+        'quick_replies': quick_replies,
     })
 
 
@@ -119,6 +125,8 @@ def _preview_stream_response(chatbot, user_message, history):
             q.put(("done", {
                 "answer": data.get("answer", ""),
                 "sources": data.get("sources", []),
+                "catalog_cards": data.get("catalog_cards"),
+                "quick_replies": data.get("quick_replies"),
             }))
         except Exception as exc:
             logger.exception("Preview stream error for chatbot %s: %s", chatbot.id, exc)
@@ -858,6 +866,190 @@ def widget_submit_lead(request, token):
 
 
 @csrf_exempt
+def widget_book_slot(request, token):
+    """
+    POST /api/v1/chatbots/widget/<token>/book-slot/
+
+    Book a meeting slot the inline picker (book_meeting skill) offered.
+    Body: {"conversation_id"?, "start_iso", "name"?, "email"?}.
+
+    The slot is re-validated against the connected Google Calendar before
+    booking — a slot that was taken between render and click returns
+    {"ok": false, "reason": "taken", "slot_picker": {...}} with refreshed
+    slots so the widget can re-render the picker.
+    """
+    if request.method != 'POST':
+        return JsonResponse({'error': 'Method not allowed'}, status=405)
+
+    try:
+        chatbot = Chatbot.objects.get(embed_token=token, is_active=True, is_deleted=False)
+    except Chatbot.DoesNotExist:
+        return JsonResponse({'error': 'Invalid token'}, status=404)
+
+    try:
+        body = json.loads(request.body or b'{}')
+    except (ValueError, TypeError):
+        return JsonResponse({'error': 'Invalid JSON'}, status=400)
+
+    start_iso = str(body.get('start_iso') or '').strip()[:64]
+    if not start_iso:
+        return JsonResponse({'error': 'start_iso is required.', 'missing': ['start_iso']}, status=400)
+    name = str(body.get('name') or '').strip()[:100]
+    email = str(body.get('email') or '').strip().lower()[:254]
+    if email and not re.match(r"^[^\s@]+@[^\s@]+\.[^\s@]{2,}$", email):
+        return JsonResponse({'error': 'Enter a valid email address.', 'missing': ['email']}, status=400)
+
+    conversation = None
+    conv_id = body.get('conversation_id')
+    if conv_id:
+        try:
+            conversation = Conversation.objects.filter(id=conv_id, chatbot=chatbot).first()
+        except Exception:
+            conversation = None
+
+    # No email in the request → fall back to what the conversation already
+    # knows (widget open params, partial lead, or a submitted lead form).
+    _meta = dict(getattr(conversation, "visitor_metadata", None) or {}) if conversation else {}
+    if not email:
+        email = (_meta.get('email') or (_meta.get('lead_partial') or {}).get('email') or '').strip().lower()
+    if not email and conversation is not None:
+        from apps.flows.models import LeadCapture as _LC
+        _lead = _LC.objects.filter(conversation=conversation).order_by('-last_seen_at').first()
+        if _lead and _lead.email:
+            email = _lead.email
+    if not email:
+        return JsonResponse(
+            {'error': 'Please share your email so we can send the invite.', 'missing': ['email']},
+            status=400,
+        )
+    if not name:
+        name = _meta.get('name') or (_meta.get('lead_partial') or {}).get('name') or ''
+
+    from apps.chatbots.models import ChannelConnection
+    from apps.chatbots.services import google_calendar as gcal
+
+    conn = (
+        ChannelConnection.objects
+        .filter(chatbot=chatbot,
+                platform=ChannelConnection.PLATFORM_GOOGLE_CALENDAR,
+                status=ChannelConnection.STATUS_CONNECTED)
+        .first()
+    )
+    if conn is None:
+        return JsonResponse({'error': 'Booking is not available right now.'}, status=400)
+
+    access = gcal.refresh_access_token(conn.access_token)
+    if not access:
+        return JsonResponse({'error': 'Booking is temporarily unavailable. Please try again.'}, status=503)
+
+    from datetime import datetime, timedelta, timezone as dt_timezone
+
+    cfg = gcal.slot_config((chatbot.tool_config or {}).get('book_meeting'))
+    calendar_id = (conn.metadata or {}).get('calendar_id') or 'primary'
+    now = datetime.now(dt_timezone.utc)
+    busy = gcal.get_busy(
+        access, now.isoformat(),
+        (now + timedelta(days=int(cfg['days_ahead']) + 1)).isoformat(),
+        calendar_id,
+    )
+    if busy is None:
+        return JsonResponse({'error': 'Booking is temporarily unavailable. Please try again.'}, status=503)
+
+    # Re-validate: the clicked slot must still be free AND within the
+    # configured availability (never trust a client-supplied time).
+    slots = gcal.compute_slots(cfg, busy, now=now)
+    slot = next((s for s in slots if s['start_iso'] == start_iso), None)
+    if slot is None:
+        try:
+            _want = datetime.fromisoformat(start_iso.replace('Z', '+00:00'))
+            slot = next(
+                (s for s in slots if datetime.fromisoformat(s['start_iso']) == _want), None,
+            )
+        except ValueError:
+            return JsonResponse({'error': 'Invalid start time.'}, status=400)
+
+    def _refreshed_picker():
+        from apps.chatbots.channels.adapters import WidgetAdapter
+        rendered = WidgetAdapter().render_meeting_request({
+            'slots': slots,
+            'duration_min': cfg['duration_min'],
+            'title': ((chatbot.tool_config or {}).get('book_meeting') or {}).get('title') or 'Pick a time',
+            'need_email': False,
+        })
+        return (rendered or {}).get('slot_picker')
+
+    if slot is None:
+        # Taken (or stale) — hand back fresh slots for a re-render.
+        return JsonResponse({'ok': False, 'reason': 'taken', 'slot_picker': _refreshed_picker()})
+
+    who = name or email
+    desc_lines = ["Booked via Kylo chat (widget).", f"Email: {email}"]
+    if name:
+        desc_lines.insert(1, f"Name: {name}")
+    if conversation is not None:
+        desc_lines.append(f"Kylo conversation: {conversation.id}")
+    _raw_cfg = (chatbot.tool_config or {}).get('book_meeting') or {}
+    try:
+        summary = (_raw_cfg.get('event_summary') or 'Meeting with {name}').format(name=who)
+    except Exception:
+        summary = f'Meeting with {who}'
+
+    # Location: "google_meet" attaches a fresh Meet link per booking;
+    # "custom" carries a fixed address / meeting URL from the config.
+    _loc_type = str(_raw_cfg.get('location_type') or 'none').strip().lower()
+    _custom_loc = str(_raw_cfg.get('location') or '').strip()
+    result = gcal.create_event(
+        access, calendar_id, slot['start_iso'], slot['end_iso'],
+        summary, "\n".join(desc_lines),
+        attendee_email=email, timezone=str(cfg.get('timezone') or 'Asia/Kolkata'),
+        location=_custom_loc if _loc_type == 'custom' else '',
+        create_meet=(_loc_type == 'google_meet'),
+    )
+    if not result.get('ok'):
+        return JsonResponse({'ok': False, 'reason': 'taken', 'slot_picker': _refreshed_picker()})
+
+    confirmation = f"✅ Booked for {slot['label']}. You'll get an invite at {email}."
+    if result.get('meet_link'):
+        confirmation += f"\n\nJoin here: {result['meet_link']}"
+    elif _loc_type == 'custom' and _custom_loc:
+        confirmation += f"\n\nLocation: {_custom_loc}"
+
+    # Booking is also a lead — same upsert the lead form uses. Best-effort.
+    from apps.flows.models import LeadCapture
+    try:
+        LeadCapture.record_capture(
+            chatbot=chatbot, conversation=conversation,
+            data={k: v for k, v in (('name', name), ('email', email)) if v}
+            | {'notes': f"Meeting booked for {slot['label']}"},
+            source=LeadCapture.SOURCE_WIDGET,
+        )
+    except Exception:
+        logger.exception("widget_book_slot: lead capture failed (booking succeeded)")
+
+    # Persist the confirmation as an assistant message + stamp the meeting on
+    # the conversation so a returning visitor (and the agent) can see it.
+    if conversation is not None:
+        try:
+            Message.objects.create(
+                conversation=conversation, role=Message.ROLE_ASSISTANT, content=confirmation,
+            )
+            meta = dict(conversation.visitor_metadata or {})
+            meta['meeting'] = {
+                'start': slot['start_iso'],
+                'label': slot['label'],
+                'event_link': result.get('htmlLink') or '',
+                'meet_link': result.get('meet_link') or '',
+            }
+            conversation.visitor_metadata = meta
+            conversation.last_message_at = timezone.now()
+            conversation.save(update_fields=['visitor_metadata', 'last_message_at', 'updated_at'])
+        except Exception:
+            logger.exception("widget_book_slot: could not persist confirmation message")
+
+    return JsonResponse({'ok': True, 'message': confirmation, 'event_link': result.get('htmlLink') or ''})
+
+
+@csrf_exempt
 def widget_get_history(request, token):
     """Get conversation history including avatar for consistent display."""
     try:
@@ -879,9 +1071,15 @@ def widget_get_history(request, token):
             chatbot=chatbot
         )
         
-        messages = conversation.messages.all().values(
-            'id', 'role', 'content', 'cited_sources', 'created_at'
-        )
+        messages = list(conversation.messages.all().values(
+            'id', 'role', 'content', 'cited_sources', 'created_at', 'metadata'
+        ))
+        # Only expose the metadata the widget needs (catalog cards for
+        # transcript restore) — never the whole internal blob.
+        for m in messages:
+            meta = m.pop('metadata', None) or {}
+            if meta.get('catalog_cards'):
+                m['catalog_cards'] = meta['catalog_cards']
         
         # ✅ Prepare avatar data
         avatar_data = None
