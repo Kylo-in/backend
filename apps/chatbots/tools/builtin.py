@@ -868,7 +868,10 @@ class SuggestFromCatalogTool(Tool):
         "what's available and which fields can narrow results. If too many "
         "items match, ask ONE narrowing question at a time using the "
         "`qualifying_fields` in the result. Only items this tool returns "
-        "exist — NEVER describe, name or price a property it did not return."
+        "exist — NEVER describe, name or price a property it did not return. "
+        "When the visitor asks for MORE DETAILS about ONE specific item "
+        "(e.g. 'tell me more about X'), call with `item` set to that item's "
+        "name instead of filters — you'll get its full details to answer from."
     )
     parameters = {
         "type": "object",
@@ -881,6 +884,15 @@ class SuggestFromCatalogTool(Tool):
                     "Only use field keys returned in qualifying_fields."
                 ),
                 "additionalProperties": {"type": "string"},
+            },
+            "item": {
+                "type": "string",
+                "description": (
+                    "Name (or SKU) of ONE specific item the visitor wants "
+                    "more details about — e.g. after 'tell me more about "
+                    "Sobha Dream Acres'. When set, `filters` is ignored and "
+                    "the item's full details are returned."
+                ),
             },
         },
         "required": [],
@@ -954,10 +966,40 @@ class SuggestFromCatalogTool(Tool):
         # and zero-coverage fields are ignored (reported back) rather than
         # silently excluding items.
         ignored: list = []
+        unknown_keys: list = []
         applied: Dict[str, Any] = {}
-        for key, want in filters.items():
+        for key, want in list(filters.items()):
             f = by_key.get(key)
-            if f is None or _coverage(key, items) == 0:
+            if f is None:
+                # Alias rescue: the model often invents a near-key ("sector",
+                # "location") — match by normalized field key or name first.
+                nk = _norm_token(key)
+                f = next(
+                    (x for x in fields
+                     if _norm_token(x.key) == nk or _norm_token(x.name) == nk),
+                    None,
+                )
+            if f is None:
+                # Value rescue: if the VALUE matches a choice field's options
+                # ("Sector 113" → locality), the model just used a wrong key.
+                wants_probe = _choice_wants(want)
+                f = next(
+                    (x for x in fields
+                     if x.type == "choice" and x.options and wants_probe
+                     and any(_choice_match(w, o)
+                             for w in wants_probe for o in x.options)),
+                    None,
+                )
+            if f is None:
+                # Truly unresolvable key: the constraint was NOT applied.
+                # Silently dropping it makes every item "match" — the model
+                # must be told loudly (see guidance below).
+                unknown_keys.append(key)
+                continue
+            if f.key != key:
+                filters[f.key] = want   # canonical key for downstream lookups
+                key = f.key
+            if _coverage(key, items) == 0:
                 ignored.append(key)
                 continue
             if f.type == "range":
@@ -1021,7 +1063,10 @@ class SuggestFromCatalogTool(Tool):
                 return None
             f = by_key[key]
             if f.type == "range" and isinstance(v, dict):
-                return f"{v.get('min', '')} – {v.get('max', '')}".strip(" –")
+                from apps.catalog.services import format_range_half
+                lo = format_range_half(f, v.get("min", ""))
+                hi = format_range_half(f, v.get("max", ""))
+                return f"{lo} – {hi}".strip(" –")
             if f.type == "choice" and isinstance(v, list):
                 return v
             return v
@@ -1042,6 +1087,98 @@ class SuggestFromCatalogTool(Tool):
                 "chips": chips[:3],
                 "image": _slot_value(item, "image"),
                 "link": _slot_value(item, "link"),
+            }
+
+        # ── Detail mode ("tell me more about X") ──────────────────────────
+        # The visitor asked about ONE specific item: return its FULL field
+        # values as text-answerable details instead of re-running the search
+        # (which would just re-show the same card with the same one-liner).
+        item_query = str(args.get("item") or "").strip()
+
+        # The model sometimes passes an item NAME as a filter value
+        # ({"locality": "M3M St. Andrews"}). A name can never match a choice
+        # option, so that path dead-ends in "no listings tagged as X". If any
+        # filter value matches an item title, treat it as a detail request.
+        if not item_query and filters:
+            titles = {
+                _norm_token(str(_slot_value(i, "title") or "")) for i in items
+            }
+            titles.discard("")
+            for v in filters.values():
+                nv = _norm_token(v)
+                if nv and any(
+                    nv == t or (len(nv) > 4 and (nv in t or t in nv))
+                    for t in titles
+                ):
+                    item_query = v
+                    break
+
+        if item_query:
+            q = _norm_token(item_query)
+
+            def _item_name(it) -> str:
+                return str(_slot_value(it, "title") or it.sku or "")
+
+            found_item = None
+            for it in items:
+                name = _norm_token(_item_name(it))
+                sku = _norm_token(it.sku or "")
+                if q and (q == name or q == sku or q in name or name in q):
+                    found_item = it
+                    break
+
+            if found_item is None:
+                names = [_item_name(i) for i in items if _item_name(i)]
+                sample = ", ".join(names[:8]) + ("…" if len(names) > 8 else "")
+                return {
+                    "found": False, "reason": "item_not_found", "items": [],
+                    "guidance": (
+                        f"No catalog item is named '{item_query}'. Say so "
+                        f"honestly and offer the real options ({sample}). "
+                        "NEVER invent details."
+                    ),
+                }
+
+            def _fmt(f, v):
+                if v in (None, "", []):
+                    return None
+                if f.type == "range" and isinstance(v, dict):
+                    from apps.catalog.services import format_range_half
+                    lo = format_range_half(f, v.get("min", ""))
+                    hi = format_range_half(f, v.get("max", ""))
+                    return f"{lo} – {hi}".strip(" –")
+                if isinstance(v, list):
+                    return ", ".join(str(x) for x in v)
+                return str(v)
+
+            details = {}
+            for f in fields:
+                fv = _fmt(f, (found_item.values or {}).get(f.key))
+                if fv is not None:
+                    details[f.name] = fv
+
+            try:
+                await sync_to_async(_record_catalog_interest)(
+                    ctx, [_card(found_item)]
+                )
+            except Exception:
+                pass
+
+            return {
+                "found": True,
+                "mode": "detail",
+                "item": {"sku": found_item.sku, "name": _item_name(found_item),
+                         "details": details,
+                         "link": _slot_value(found_item, "link")},
+                "guidance": (
+                    "The visitor wants details about this specific item. "
+                    "Answer conversationally from `details` — cover the "
+                    "facts they'd care about in a few short lines. The item's "
+                    "card was already shown, so do NOT repeat a one-line "
+                    "'take a look below' reply and do NOT just restate the "
+                    "card's title/price. If a `link` exists you may offer it. "
+                    "Only mention facts present in `details` — NEVER invent."
+                ),
             }
 
         # Ask-enabled filterable fields the model may use to narrow, with
@@ -1259,6 +1396,20 @@ class SuggestFromCatalogTool(Tool):
                             "quick_replies": [str(o) for o in known[:6]]
                         }
 
+        # Unresolvable filter keys: the constraint was NOT applied, so the
+        # results are UNFILTERED for it — the model must not claim they fit.
+        if unknown_keys:
+            valid = ", ".join(
+                f.key for f in fields if f.filterable
+            ) or ", ".join(f.key for f in fields)
+            guidance += (
+                f" WARNING: filter key(s) {', '.join(unknown_keys)} don't "
+                "exist in this catalog — that constraint was NOT applied and "
+                "these results are NOT filtered by it. Do NOT tell the "
+                f"visitor the items match it. Valid filter keys: {valid}. "
+                "Call this tool again with the right key before answering."
+            )
+
         # Ignored constraints (no data / unparseable): give the model an
         # honest script so it stops re-asking for a field that can't filter.
         if ignored:
@@ -1302,5 +1453,6 @@ class SuggestFromCatalogTool(Tool):
             "qualifying_fields": qualifying,
             **({"ask_next": narrow_field} if narrow_field else {}),
             **({"ignored_filters": ignored} if ignored else {}),
+            **({"unknown_filter_keys": unknown_keys} if unknown_keys else {}),
             "guidance": guidance,
         }

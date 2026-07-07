@@ -25,7 +25,73 @@ def field_payload(f: CatalogField) -> dict:
         "options": f.options or [],
         "filterable": f.filterable,
         "show_on_card": f.show_on_card,
+        "unit": f.unit or {},
     }
+
+
+def clean_unit(raw):
+    """Validate a range-field unit. Returns (unit_dict, error_string|None).
+
+    Shape: {"symbol": "₹", "position": "prefix"|"suffix"} — empty/None → {}.
+    """
+    if not raw:
+        return {}, None
+    if not isinstance(raw, dict):
+        return {}, "unit must be an object like {\"symbol\": \"₹\", \"position\": \"prefix\"}."
+    symbol = str(raw.get("symbol") or "").strip()[:8]
+    if not symbol:
+        return {}, None
+    position = raw.get("position", "prefix")
+    if position not in ("prefix", "suffix"):
+        return {}, "unit.position must be 'prefix' or 'suffix'."
+    return {"symbol": symbol, "position": position}, None
+
+
+def format_range_half(field, half) -> str:
+    """One half of a range value, with the field's unit applied.
+
+    Purely numeric values get digit grouping + the unit symbol
+    ("18500" → "₹18,500"). Anything textual ("78 lakhs", "₹2Cr") is
+    returned untouched — the owner already formatted it.
+    """
+    s = str(half if half is not None else "").strip()
+    if not s:
+        return s
+    unit_cfg = getattr(field, "unit", None) or {}
+    sym_cfg = str(unit_cfg.get("symbol") or "").strip()
+    # Value already carries the symbol ("₹2Cr") → owner formatted it, leave it.
+    if sym_cfg and sym_cfg.lower() in s.lower():
+        return s
+    try:
+        n = float(s.replace(",", ""))
+    except ValueError:
+        # Not a pure number. Semi-numeric values like "6 cr" / "95 Lakh
+        # Onwards" still deserve a PREFIX symbol ("₹6 cr"); suffix units
+        # ("g", "sqft") only make sense on pure numbers, and values that
+        # don't start with a digit ("Price on request") stay untouched.
+        if sym_cfg and s[0].isdigit() and unit_cfg.get("position", "prefix") == "prefix":
+            return f"{sym_cfg}{s}"
+        return s
+    # Indian digit grouping (1,00,000) — matches the frontend's en-IN locale.
+    int_part = str(abs(int(n)))
+    if len(int_part) > 3:
+        head, tail = int_part[:-3], int_part[-3:]
+        groups = []
+        while len(head) > 2:
+            groups.insert(0, head[-2:])
+            head = head[:-2]
+        if head:
+            groups.insert(0, head)
+        int_part = ",".join(groups + [tail])
+    frac = "" if n == int(n) else f"{abs(n) % 1:.2f}"[1:]
+    num = ("-" if n < 0 else "") + int_part + frac
+    unit = getattr(field, "unit", None) or {}
+    symbol = str(unit.get("symbol") or "").strip()
+    if not symbol:
+        return num
+    if unit.get("position", "prefix") == "suffix":
+        return f"{num} {symbol}"
+    return f"{symbol}{num}"
 
 
 def item_payload(i: CatalogItem) -> dict:
@@ -87,6 +153,7 @@ def seed_from_template(catalog: Catalog, template_id: str) -> None:
             type=f["type"], options=f.get("options", []),
             filterable=f.get("filterable", False),
             show_on_card=f.get("show_on_card", True),
+            unit=f.get("unit", {}),
             order=i,
         )
         for i, f in enumerate(tpl["fields"])

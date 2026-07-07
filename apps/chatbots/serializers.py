@@ -380,15 +380,23 @@ class MessageSerializer(serializers.ModelSerializer):
     the dashboard chat log.
     """
     role_display = serializers.CharField(source="get_role_display", read_only=True)
+    # Catalog cards shown to the visitor with this reply (suggest_from_catalog)
+    # — exposed so the dashboard transcript mirrors what the visitor saw.
+    # Only this key is surfaced, never the whole internal metadata blob.
+    catalog_cards = serializers.SerializerMethodField()
 
     class Meta:
         model = Message
         fields = [
             "id", "role", "role_display", "content",
             "cited_sources", "created_at",
-            "rating", "rating_comment",
+            "rating", "rating_comment", "catalog_cards",
         ]
         read_only_fields = fields
+
+    def get_catalog_cards(self, obj):
+        meta = obj.metadata or {}
+        return meta.get("catalog_cards") or None
 
     def validate_cited_sources(self, value):
         if value and not isinstance(value, (list, dict, str)):
@@ -456,9 +464,19 @@ class ConversationListSerializer(ConversationSerializer):
     # The inbox shows and sorts by this — updated_at is unreliable (touched
     # by admin-side saves like mark-viewed/takeover/resolve).
     last_message_at      = serializers.DateTimeField(read_only=True)
+    # True when the latest message is newer than the owner's last view — the
+    # SAME definition the sidebar badge uses (ConversationCountView), so the
+    # badge count and the highlighted rows always agree.
+    unread               = serializers.SerializerMethodField()
 
     class Meta(ConversationSerializer.Meta):
-        fields = [f for f in ConversationSerializer.Meta.fields if f != "messages"] + ["last_message_at"]
+        fields = [f for f in ConversationSerializer.Meta.fields if f != "messages"] + ["last_message_at", "unread"]
+
+    def get_unread(self, obj):
+        last = obj.last_message_at
+        if last is None:
+            return False
+        return obj.last_viewed_at is None or last > obj.last_viewed_at
 
     def get_last_message_preview(self, obj):
         content = getattr(obj, "last_preview", None)

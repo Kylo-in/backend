@@ -1070,7 +1070,29 @@ def widget_get_history(request, token):
             id=conversation_id,
             chatbot=chatbot
         )
-        
+
+        # ── Transcript restore expiry ────────────────────────────────
+        # A returning visitor should get a FRESH chat after the inactivity
+        # window (same window that sessionises new messages) — not their old
+        # transcript. Only the restore pass (?restore=1) is gated; the live
+        # agent-reply polling loop keeps working on an open conversation.
+        if request.GET.get('restore') == '1':
+            from django.conf import settings as _settings
+            from datetime import timedelta
+            window = timedelta(minutes=getattr(
+                _settings, "CONVERSATION_INACTIVITY_MINUTES", 30))
+            last_active = (
+                conversation.last_message_at
+                or conversation.updated_at
+                or conversation.created_at
+            )
+            if last_active and (timezone.now() - last_active) > window:
+                return JsonResponse({
+                    'success': True,
+                    'expired': True,
+                    'messages': [],
+                })
+
         messages = list(conversation.messages.all().values(
             'id', 'role', 'content', 'cited_sources', 'created_at', 'metadata'
         ))
