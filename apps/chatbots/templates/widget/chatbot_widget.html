@@ -5,6 +5,20 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>{{ config.bot_name|default:chatbot.name }}</title>
 
+  <script>
+    /* Mark the document when it runs inside the embed loader's iframe —
+       the IFRAME defines our geometry there, so standalone-page layout
+       rules (centered card, fixed heights) must not apply. Runs before
+       the stylesheet so there's no flash of the wrong layout. */
+    try {
+      if (window.self !== window.top) {
+        document.documentElement.className += ' kylo-embedded';
+      }
+    } catch (e) {
+      document.documentElement.className += ' kylo-embedded';
+    }
+  </script>
+
   <style>
     :root {
       --primary: {{ config.primary_color|default:"#6366f1" }};
@@ -1025,15 +1039,65 @@
     /* ── Inline catalog card carousel (suggest_from_catalog skill) ──────
        Fixed card anatomy: image / title / subtitle / price / chips / link.
        Horizontal scroll-snap carousel; theme tokens like the lead form. */
+    /* Carousel shell: hosts the rail + desktop nav arrows + edge fades. */
+    .kylo-carousel { position: relative; flex: none; margin: 10px 0 6px; }
     .kylo-cards {
-      display: flex; gap: 10px; margin: 10px 0 6px;
+      display: flex; gap: 10px;
       flex: none;               /* belt & braces vs. flex squash (see .messages > *) */
       overflow-x: auto; padding: 2px 2px 8px;
-      scroll-snap-type: x mandatory;
+      scroll-snap-type: x proximity;
       -webkit-overflow-scrolling: touch;
       scrollbar-width: none;
     }
     .kylo-cards::-webkit-scrollbar { display: none; }
+    /* Desktop (fine pointer): a slim scrollbar is an honest affordance. */
+    @media (hover: hover) and (pointer: fine) {
+      .kylo-cards { scrollbar-width: thin; scrollbar-color: var(--border) transparent; }
+      .kylo-cards::-webkit-scrollbar { display: block; height: 5px; }
+      .kylo-cards::-webkit-scrollbar-track { background: transparent; }
+      .kylo-cards::-webkit-scrollbar-thumb {
+        background: var(--border); border-radius: 999px;
+      }
+      .kylo-cards::-webkit-scrollbar-thumb:hover { background: var(--muted); }
+    }
+    /* Edge fades: signal clipped content on the overflowing side only
+       (toggled from JS via .at-start / .at-end on the shell). */
+    .kylo-carousel::before, .kylo-carousel::after {
+      content: ""; position: absolute; top: 0; bottom: 10px; width: 28px;
+      pointer-events: none; z-index: 1;
+      opacity: 1; transition: opacity .18s ease;
+    }
+    .kylo-carousel::before {
+      left: 0; background: linear-gradient(90deg, var(--bg-elevated, #f8fafc), transparent);
+    }
+    .kylo-carousel::after {
+      right: 0; background: linear-gradient(270deg, var(--bg-elevated, #f8fafc), transparent);
+    }
+    .kylo-carousel.at-start::before, .kylo-carousel.at-end::after,
+    .kylo-carousel.no-overflow::before, .kylo-carousel.no-overflow::after { opacity: 0; }
+    /* Nav arrows: desktop-only (touch users swipe). */
+    .kylo-carousel__nav {
+      position: absolute; top: 50%; transform: translateY(-50%); z-index: 2;
+      width: 32px; height: 32px; border-radius: 50%;
+      border: 1px solid var(--border); background: var(--surface);
+      color: var(--text); cursor: pointer; display: none;
+      align-items: center; justify-content: center;
+      box-shadow: 0 4px 12px rgba(15, 23, 42, .16);
+      transition: opacity .18s ease, transform .12s ease;
+      font-size: 0; line-height: 0; padding: 0;
+    }
+    .kylo-carousel__nav svg { width: 16px; height: 16px; display: block; }
+    .kylo-carousel__nav:hover { transform: translateY(-50%) scale(1.08); }
+    .kylo-carousel__nav--prev { left: -4px; }
+    .kylo-carousel__nav--next { right: -4px; }
+    @media (hover: hover) and (pointer: fine) {
+      .kylo-carousel__nav { display: flex; }
+    }
+    .kylo-carousel.at-start .kylo-carousel__nav--prev,
+    .kylo-carousel.at-end .kylo-carousel__nav--next,
+    .kylo-carousel.no-overflow .kylo-carousel__nav {
+      opacity: 0; pointer-events: none;
+    }
     .kylo-card {
       flex: none; width: 224px; scroll-snap-align: start;
       border: 1px solid var(--border); border-radius: 16px;
@@ -1156,7 +1220,9 @@
     }
 
     @media (min-width: 481px) and (max-width: 768px) {
-      .chat-root { max-width: 500px; height: 700px; }
+      /* Standalone page only: centered tablet card. Inside the embed
+         iframe (.kylo-embedded) the frame defines our size — fill it. */
+      html:not(.kylo-embedded) .chat-root { max-width: 500px; height: 700px; }
     }
 
     @media (hover: none) and (pointer: coarse) {
@@ -2453,7 +2519,54 @@
           rail.appendChild(card);
         });
 
-        msgs.appendChild(rail);
+        /* Carousel shell: edge fades + desktop arrows + wheel support so
+           clipped cards are always discoverable (touch users just swipe). */
+        var shell = document.createElement('div');
+        shell.className = 'kylo-carousel';
+        shell.appendChild(rail);
+
+        function navBtn(dir) {
+          var b = document.createElement('button');
+          b.type = 'button';
+          b.className = 'kylo-carousel__nav kylo-carousel__nav--' + (dir < 0 ? 'prev' : 'next');
+          b.setAttribute('aria-label', dir < 0 ? 'Previous items' : 'More items');
+          b.innerHTML = dir < 0
+            ? '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>'
+            : '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg>';
+          b.onclick = function () {
+            // One card + gap per click.
+            rail.scrollBy({ left: dir * 234, behavior: 'smooth' });
+          };
+          return b;
+        }
+        shell.appendChild(navBtn(-1));
+        shell.appendChild(navBtn(1));
+
+        function syncCarouselState() {
+          var max = rail.scrollWidth - rail.clientWidth;
+          shell.classList.toggle('no-overflow', max <= 2);
+          shell.classList.toggle('at-start', rail.scrollLeft <= 2);
+          shell.classList.toggle('at-end', rail.scrollLeft >= max - 2);
+        }
+        rail.addEventListener('scroll', syncCarouselState, { passive: true });
+        window.addEventListener('resize', syncCarouselState);
+
+        // Mouse wheel over the rail scrolls it horizontally — without this a
+        // desktop mouse user has no way to reach the clipped cards.
+        rail.addEventListener('wheel', function (e) {
+          if (rail.scrollWidth <= rail.clientWidth) return;
+          var d = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+          var max = rail.scrollWidth - rail.clientWidth;
+          // Let vertical scrolling pass through once the rail hits its end.
+          if ((d > 0 && rail.scrollLeft >= max - 1) || (d < 0 && rail.scrollLeft <= 1)) return;
+          e.preventDefault();
+          rail.scrollLeft += d;
+        }, { passive: false });
+
+        msgs.appendChild(shell);
+        // Fades/arrows need layout to exist before measuring.
+        requestAnimationFrame(syncCarouselState);
+        setTimeout(syncCarouselState, 150);
         // Scroll now and again after layout settles — in the compact widget
         // the rating row can land after the first scroll, hiding the cards
         // a viewport-height below the fold.
@@ -2673,9 +2786,11 @@
         }
       }
 
-      function fetchHistory() {
+      function fetchHistory(restoring) {
         if (!convId) return Promise.resolve(null);
-        return fetch(HISTORY_URL + '?conversation_id=' + encodeURIComponent(convId))
+        var url = HISTORY_URL + '?conversation_id=' + encodeURIComponent(convId)
+                + (restoring ? '&restore=1' : '');
+        return fetch(url)
           .then(function (r) { return r.ok ? r.json() : null; })
           .catch(function () { return null; });
       }
@@ -2692,7 +2807,15 @@
          visitor who refreshes mid-conversation doesn't lose the thread.
          Doubles as the seen-set seeder for agent-reply polling. */
       function restoreTranscript() {
-        return fetchHistory().then(function (d) {
+        return fetchHistory(true).then(function (d) {
+          // Conversation went stale (past the inactivity window): forget it
+          // so the next message starts a fresh conversation, and show the
+          // welcome instead of the old transcript.
+          if (d && d.expired) {
+            convId = null;
+            try { localStorage.removeItem(CONV_KEY); } catch (e) {}
+            return false;
+          }
           var history = (d && d.messages) || [];
           var rendered = false;
           history.forEach(function (m) {

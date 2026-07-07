@@ -16,7 +16,7 @@ from apps.users.services.team import account_owner, can
 
 from .models import Catalog, CatalogField, CatalogItem
 from .services import (
-    catalog_payload, clean_card_slots, clean_values, field_payload,
+    catalog_payload, clean_card_slots, clean_unit, clean_values, field_payload,
     generate_sku, item_payload, seed_from_template, unique_field_key,
     used_by_map,
 )
@@ -151,6 +151,9 @@ class FieldListCreateView(APIView):
         options = request.data.get("options") or []
         if ftype == CatalogField.TYPE_CHOICE and not isinstance(options, list):
             return Response({"detail": "options must be a list."}, status=400)
+        unit, unit_err = clean_unit(request.data.get("unit"))
+        if unit_err:
+            return Response({"detail": unit_err}, status=400)
         field = CatalogField.objects.create(
             catalog=catalog,
             key=unique_field_key(catalog, name),
@@ -160,6 +163,7 @@ class FieldListCreateView(APIView):
             options=[str(o).strip() for o in options if str(o).strip()] if ftype == "choice" else [],
             filterable=bool(request.data.get("filterable", False)),
             show_on_card=bool(request.data.get("show_on_card", True)),
+            unit=unit,
             order=catalog.fields.count(),
         )
         return Response(field_payload(field), status=status.HTTP_201_CREATED)
@@ -195,6 +199,11 @@ class FieldDetailView(APIView):
             field.filterable = bool(request.data["filterable"])
         if "show_on_card" in request.data:
             field.show_on_card = bool(request.data["show_on_card"])
+        if "unit" in request.data:
+            unit, err = clean_unit(request.data["unit"])
+            if err:
+                return Response({"detail": err}, status=400)
+            field.unit = unit
         field.save()
         return Response(field_payload(field))
 

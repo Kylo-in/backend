@@ -175,9 +175,22 @@ class WidgetChatConsumer(AsyncWebsocketConsumer):
             logger.error(f"Flow engine error: {e}")
             flow_reply = None
 
+        # A flow reply is only usable directly when it is NOT an ai_response
+        # node (use_rag) and actually has something to show. An ai_response
+        # node or an empty text node must fall through to RAG — otherwise the
+        # visitor gets a blank bubble (and a blank message persisted). This
+        # mirrors the REST path in tasks._build_widget_reply.
+        use_flow_text = (
+            flow_reply is not None
+            and not flow_reply.get("use_rag")
+            and (str(flow_reply.get("text") or "").strip()
+                 or flow_reply.get("quick_replies"))
+        )
         if flow_reply is not None:
-            response_text = flow_reply.get("text", "")
             quick_replies = flow_reply.get("quick_replies", [])
+
+        if use_flow_text:
+            response_text = flow_reply.get("text", "")
         else:
             # ── 2. Fall back to RAG (streamed token-by-token) ──────────────
             # Tell the widget to turn its typing indicator into a live streaming
@@ -204,6 +217,22 @@ class WidgetChatConsumer(AsyncWebsocketConsumer):
                 quick_replies = response_data.get("quick_replies") or quick_replies
                 if response_data.get("handoff"):
                     await sync_to_async(conversation.flag_for_human)()
+
+                # ai_response flow node with a variable: store the AI answer in
+                # the flow session (parity with the REST path in tasks.py).
+                if flow_reply and flow_reply.get("use_rag") and flow_reply.get("variable"):
+                    def _save_var():
+                        from apps.flows.models import FlowSession
+                        fs = FlowSession.objects.filter(conversation=conversation).first()
+                        if fs:
+                            cd = dict(fs.collected_data)
+                            cd[flow_reply["variable"]] = response_text
+                            fs.collected_data = cd
+                            fs.save(update_fields=["collected_data", "updated_at"])
+                    try:
+                        await sync_to_async(_save_var)()
+                    except Exception:
+                        pass
 
             except Exception as e:
                 logger.error(f"Error generating response: {e}")
@@ -450,7 +479,21 @@ class WidgetChatConsumer(AsyncWebsocketConsumer):
                     id=self.conversation_id,
                     chatbot=self.chatbot,
                 )
-                return conversation, False
+                # ── Inactivity sessionisation (parity with the REST path) ──
+                # A visitor returning after the inactivity window starts a
+                # FRESH conversation instead of forever extending the old one.
+                from django.conf import settings as _settings
+                from datetime import timedelta
+                window = timedelta(minutes=getattr(
+                    _settings, "CONVERSATION_INACTIVITY_MINUTES", 30))
+                last_active = (
+                    conversation.last_message_at
+                    or conversation.updated_at
+                    or conversation.created_at
+                )
+                if not (last_active and (timezone.now() - last_active) > window):
+                    return conversation, False
+                # Stale → fall through and create a new conversation.
             except Conversation.DoesNotExist:
                 pass
 

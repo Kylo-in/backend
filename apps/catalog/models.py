@@ -70,6 +70,11 @@ class CatalogField(models.Model):
     filterable = models.BooleanField(default=False)
     # Eligible for a card slot.
     show_on_card = models.BooleanField(default=True)
+    # Display unit for RANGE fields: {"symbol": "₹", "position": "prefix"} or
+    # {"symbol": "g", "position": "suffix"}. Applied at display time to purely
+    # numeric values ("18500" → "₹18,500"); textual values ("78 lakhs") are
+    # never touched. Empty dict = no unit.
+    unit = models.JSONField(default=dict, blank=True)
     order = models.PositiveIntegerField(default=0)
 
     class Meta:

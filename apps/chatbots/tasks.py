@@ -403,6 +403,10 @@ def _build_widget_reply(conversation_id, user_msg_id, user_message, is_new_conve
                 response_text = None   # ai_response node → fall through to RAG
             else:
                 response_text = flow_reply.get("text", "")
+                # Empty flow node with nothing to show → the visitor would get
+                # a blank bubble. Fall through to RAG instead.
+                if not str(response_text or "").strip() and not quick_replies:
+                    response_text = None
     except Exception:
         logger.exception("Flow engine error for chatbot %s", chatbot.id)
         flow_reply = None

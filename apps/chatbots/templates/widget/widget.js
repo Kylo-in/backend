@@ -714,14 +714,18 @@
       if (!this.iframe) return;
 
       if (window.innerWidth <= 768 && this.isOpen) {
-        // Mobile: full screen
-        this.iframe.style.width = '100%';
-        this.iframe.style.height = '100%';
-        this.iframe.style.bottom = '0';
-        this.iframe.style.right = '0';
-        this.iframe.style.left = '0';
-        this.iframe.style.top = '0';
-        this.iframe.style.borderRadius = '0';
+        // Mobile: full screen. maxHeight must be cleared — the iframe is
+        // created with max-height: calc(100vh - 120px), which would leave a
+        // 120px gap at the bottom of the "full screen" chat.
+        var s = this.iframe.style;
+        s.maxHeight = 'none';
+        s.width = '100%';
+        s.height = '100%';
+        s.bottom = '0';
+        s.right = '0';
+        s.left = '0';
+        s.top = '0';
+        s.borderRadius = '0';
       } else if (this.isExpanded) {
         // Recompute the expanded pixel geometry for the new viewport.
         this.applyExpandedSize();
@@ -730,6 +734,16 @@
         this.applyDockedSize();
         if (this.isOpen) this.showIframe();
       }
+
+      // Full-screen chat has its own header ✕ — the floating launcher would
+      // just sit on top of the conversation. Hide it while open on mobile.
+      this.updateLauncherVisibility();
+    },
+
+    updateLauncherVisibility: function () {
+      if (!this.button) return;
+      var fullscreen = this.isOpen && window.innerWidth <= 768;
+      this.button.style.display = fullscreen ? 'none' : '';
     },
 
     // Apply expanded geometry using EXPLICIT PIXELS computed from the live

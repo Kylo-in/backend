@@ -1236,7 +1236,11 @@ class ChatbotService:
                 "requests from the knowledge base or memory, even if they "
                 "mention specific projects or prices: knowledge pages may be "
                 "outdated marketing copy. Matching items are shown to the "
-                "visitor as cards automatically."
+                "visitor as cards automatically. When the visitor asks for "
+                "more details about ONE specific item ('tell me more about "
+                "X'), call the tool with `item` set to that name — it returns "
+                "the item's full details; answer from those in text instead "
+                "of repeating the earlier card one-liner."
             )})
         if "book_meeting" in (getattr(chatbot, "enabled_tools", []) or []):
             if _meta.get("meeting"):
