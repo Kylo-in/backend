@@ -8,6 +8,7 @@ from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from apps.knowledgebase.models import (
     KnowledgeSource, CrawledPage, Embedding, WebsiteCrawl, Document,
+    ChatbotSourceAttachment,
 )
 from apps.knowledgebase.serializers import (
     KnowledgeSourceSerializer,
@@ -70,9 +71,14 @@ class KnowledgeSourceListView(generics.ListAPIView):
         if is_indexed in ["true", "false"]:
             qs = qs.filter(is_indexed=(is_indexed == "true"))
         if chatbot_id:
-            # Scope to a single bot's sources. Sources without a chatbot
-            # (legacy / orphan rows) are excluded when a filter is given.
-            qs = qs.filter(chatbot_id=chatbot_id)
+            # Library scoping: a bot's sources are its ATTACHMENTS, not FK
+            # ownership. Annotate the per-attachment pause so the tab's
+            # toggle reflects THIS bot's state, not a global one.
+            from django.db.models import F
+            qs = (
+                qs.filter(attachments__chatbot_id=chatbot_id)
+                .annotate(attachment_active=F("attachments__is_active"))
+            )
 
         return qs.order_by("-created_at")
 
@@ -148,15 +154,14 @@ class DocumentUploadView(generics.CreateAPIView):
     parser_classes     = [MultiPartParser, FormParser]
 
     def create(self, request, *args, **kwargs):
-        # Gate uploads against the plan's document cap BEFORE we accept the
-        # file. Otherwise trial users could upload unlimited PDFs and burn
-        # through embedding budget without ever hitting a limit.
         from apps.billing.services.gates_service import (
             check_documents_limit,
             check_kb_characters_limit,
-            get_subscription_status,
         )
         from django.core.exceptions import PermissionDenied as DjangoPermissionDenied
+        from apps.knowledgebase.identity import document_key
+        from apps.knowledgebase.serializers import _sha256_file
+        from apps.knowledgebase.services.library_service import reuse_if_exists
 
         # Member write-permission + tenant resolution. Gates run against the
         # ACCOUNT OWNER's plan (not the member's), and the source is created
@@ -165,33 +170,61 @@ class DocumentUploadView(generics.CreateAPIView):
         if denied:
             return denied
         owner = _owner(request)
+
+        # Validate first so we have the file + target bot to dedupe against.
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        file    = serializer.validated_data["file"]
+        chatbot = serializer.validated_data["chatbot"]
+
+        # Account-wide dedupe by file CONTENT (not name): if the same bytes are
+        # already trained, attach that source instantly. Attaching is free, so
+        # this runs BEFORE the character/document gates (a re-add of existing
+        # content must never be blocked by a full quota — edge 10).
+        file_hash = _sha256_file(file)
+        existing = reuse_if_exists(
+            owner, chatbot, document_key(file_hash), by_user=request.user
+        )
+        if existing is not None:
+            return Response(
+                {
+                    "knowledge_source": KnowledgeSourceSerializer(
+                        existing, context={"request": request}
+                    ).data,
+                    "reused": True,
+                    "message": "This document is already trained — attached instantly (no re-embedding).",
+                },
+                status=status.HTTP_200_OK,
+            )
+
+        # New content — gate against the plan caps before accepting it.
+        # chars_to_add=1 rejects when there's no headroom for even one character
+        # (used >= cap), failing fast with a clear 402 instead of a confusing
+        # failed ingest later.
         try:
             check_documents_limit(owner, documents_to_add=1)
-            # Character cap is the real KB constraint. chars_to_add=1 rejects
-            # when there's no headroom for even one character (used >= cap) —
-            # so we fail fast with a clear 402 here instead of accepting the
-            # file, queueing a job, and letting the pipeline reject it as a
-            # confusing failed ingest. Matches the frontend's used>=max gate.
             check_kb_characters_limit(owner, chars_to_add=1)
         except DjangoPermissionDenied as exc:
-            # Return a structured payload so the frontend can render an
-            # inline "delete a source to free room OR upgrade" CTA
-            # instead of a generic toast.
             return Response(
                 self._limit_payload(owner, str(exc)),
                 status=status.HTTP_402_PAYMENT_REQUIRED,
             )
 
-        serializer = self.get_serializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
+        # Reuse the hash we already computed so a 25 MB upload isn't read twice.
+        serializer._precomputed_file_hash = file_hash
         knowledge_source = serializer.save()
+        reused = getattr(serializer, "_reused", False)
         output = KnowledgeSourceSerializer(knowledge_source, context={"request": request})
         return Response(
             {
                 "knowledge_source": output.data,
-                "message": "Document uploaded. Embedding job queued.",
+                "reused": reused,
+                "message": (
+                    "This document is already trained — attached instantly."
+                    if reused else "Document uploaded. Embedding job queued."
+                ),
             },
-            status=status.HTTP_201_CREATED,
+            status=status.HTTP_200_OK if reused else status.HTTP_201_CREATED,
         )
 
     @staticmethod
@@ -259,13 +292,18 @@ class TextSourceCreateView(generics.CreateAPIView):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         knowledge_source = serializer.save()
+        reused = getattr(serializer, "_reused", False)
         output = KnowledgeSourceSerializer(knowledge_source, context={"request": request})
         return Response(
             {
                 "knowledge_source": output.data,
-                "message": "Text added. Indexing job queued.",
+                "reused": reused,
+                "message": (
+                    "This text is already in your library — attached instantly."
+                    if reused else "Text added. Indexing job queued."
+                ),
             },
-            status=status.HTTP_201_CREATED,
+            status=status.HTTP_200_OK if reused else status.HTTP_201_CREATED,
         )
 
 
@@ -365,6 +403,28 @@ class WebsiteCrawlCreateView(generics.CreateAPIView):
         serializer.is_valid(raise_exception=True)
         chatbot = serializer.validated_data.get("chatbot")
 
+        # Account-wide dedupe: if this URL is already trained for the account,
+        # attach the existing source instantly instead of crawling it again.
+        # Attaching is free, so this runs BEFORE the page/character gates (a
+        # re-add of trained content must never be blocked by a full quota).
+        from apps.knowledgebase.identity import website_key
+        from apps.knowledgebase.services.library_service import reuse_if_exists
+        existing = reuse_if_exists(
+            owner, chatbot, website_key(serializer.validated_data["base_url"]),
+            by_user=request.user,
+        )
+        if existing is not None:
+            return Response(
+                {
+                    "knowledge_source": KnowledgeSourceSerializer(
+                        existing, context={"request": request}
+                    ).data,
+                    "reused": True,
+                    "message": "This site is already trained — attached instantly (no re-crawl).",
+                },
+                status=status.HTTP_200_OK,
+            )
+
         try:
             # +1 here is a coarse pre-check; the crawler enforces the real
             # per-job page cap mid-flight via WebsiteCrawl.max_pages.
@@ -377,14 +437,19 @@ class WebsiteCrawlCreateView(generics.CreateAPIView):
             raise DRFPermissionDenied(str(exc))
 
         knowledge_source = serializer.save()
+        reused = getattr(serializer, "_reused", False)
 
-        output_serializer = KnowledgeSourceSerializer(knowledge_source)
+        output_serializer = KnowledgeSourceSerializer(knowledge_source, context={"request": request})
         return Response(
             {
                 "knowledge_source": output_serializer.data,
-                "message": "Website crawl job queued successfully.",
+                "reused": reused,
+                "message": (
+                    "This site is already trained — attached instantly (no re-crawl)."
+                    if reused else "Website crawl job queued successfully."
+                ),
             },
-            status=status.HTTP_201_CREATED,
+            status=status.HTTP_200_OK if reused else status.HTTP_201_CREATED,
         )
 
 
@@ -584,3 +649,154 @@ class CrawledPageListView(generics.ListAPIView):
             .select_related("crawl")
             .order_by("-crawled_at")
         )
+
+
+# ----------------------------------------------------------
+# Library — account-wide source list + attach/detach
+# ----------------------------------------------------------
+
+class LibraryListView(APIView):
+    """GET /knowledge-sources/library/[?chatbot=<id>]
+
+    Every trained source in the account, with which agents use it. When
+    ?chatbot is given, each row also carries `attached` (already attached to
+    that bot) so the reuse picker can offer only what's new to it.
+    """
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        from django.db.models import Prefetch
+
+        chatbot_id = request.query_params.get("chatbot")
+        sources = (
+            KnowledgeSource.objects.filter(user=_owner(request))
+            .select_related("website_crawl")
+            .prefetch_related(
+                Prefetch(
+                    "attachments",
+                    queryset=ChatbotSourceAttachment.objects.select_related("chatbot"),
+                )
+            )
+            .order_by("-updated_at")
+        )
+
+        rows = []
+        for ks in sources:
+            atts = [
+                a for a in ks.attachments.all()
+                if not getattr(a.chatbot, "is_deleted", False)
+            ]
+            crawl = getattr(ks, "website_crawl", None)
+            rows.append({
+                "id": str(ks.id),
+                "source_type": ks.source_type,
+                "title": ks.title,
+                "url": crawl.base_url if crawl else None,
+                "pages": crawl.pages_crawled if crawl else None,
+                "characters": ks.total_characters,
+                "is_processing": ks.is_processing,
+                "is_indexed": ks.is_indexed,
+                "error_message": ks.error_message or "",
+                "updated_at": ks.updated_at,
+                "used_by": [
+                    {"id": str(a.chatbot_id), "name": a.chatbot.name}
+                    for a in atts
+                ],
+                **({"attached": any(str(a.chatbot_id) == chatbot_id for a in atts)}
+                   if chatbot_id else {}),
+            })
+        # Account-level character quota for the Library gauge — same maths
+        # as the ingestion gate (gates_service), so the bar always reconciles
+        # with what check_kb_characters_limit will actually allow.
+        quota = None
+        try:
+            from apps.billing.services.gates_service import (
+                _kb_characters_used, get_subscription,
+            )
+            owner = _owner(request)
+            plan = get_subscription(owner).get_effective_plan()
+            cap = getattr(plan, "max_kb_characters", None) if plan else None
+            quota = {
+                "used": _kb_characters_used(owner),
+                "limit": None if cap in (None, -1) else cap,
+            }
+        except Exception:
+            logger.exception("Library quota lookup failed")
+
+        return Response({"sources": rows, "quota": quota})
+
+
+def _attachment_target(request, pk):
+    """Resolve (source, chatbot) for attach/detach, enforcing account scope
+    and team edit permission. Returns (source, chatbot) or raises."""
+    from rest_framework.exceptions import PermissionDenied as DRFPermissionDenied, ValidationError
+    from apps.users.services.team import can
+    from apps.chatbots.models import Chatbot
+
+    if not can(request.user, "edit"):
+        raise DRFPermissionDenied("You don't have permission to change agent sources.")
+    source = get_object_or_404(KnowledgeSource, pk=pk, user=_owner(request))
+    chatbot_id = request.data.get("chatbot_id")
+    if not chatbot_id:
+        raise ValidationError({"chatbot_id": "required"})
+    chatbot = get_object_or_404(
+        Chatbot, pk=chatbot_id, user=_owner(request), is_deleted=False
+    )
+    return source, chatbot
+
+
+class SourceAttachView(APIView):
+    """POST /knowledge-sources/<pk>/attach/ {chatbot_id}
+
+    Instant — a row insert, no retraining. Idempotent per (bot, source)."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, pk):
+        source, chatbot = _attachment_target(request, pk)
+        att, created = ChatbotSourceAttachment.objects.get_or_create(
+            chatbot=chatbot, source=source,
+            defaults={"attached_by": request.user},
+        )
+        if not created and not att.is_active:
+            att.is_active = True
+            att.save(update_fields=["is_active"])
+        return Response({
+            "attached": True, "created": created,
+            "source_id": str(source.id), "chatbot_id": str(chatbot.id),
+        })
+
+
+class SourceDetachView(APIView):
+    """POST /knowledge-sources/<pk>/detach/ {chatbot_id}
+
+    Removes the attachment only — the source and its embeddings stay in the
+    Library ("Removed from this agent. Still in your Library.")."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, pk):
+        source, chatbot = _attachment_target(request, pk)
+        deleted, _ = ChatbotSourceAttachment.objects.filter(
+            chatbot=chatbot, source=source
+        ).delete()
+        return Response({"detached": bool(deleted), "source_id": str(source.id)})
+
+
+class SourceAttachmentUpdateView(APIView):
+    """PATCH /knowledge-sources/<pk>/attachment/ {chatbot_id, is_active}
+
+    Per-attachment pause: silencing a source on one agent must not affect
+    the others (the old source-level is_active could not express that)."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def patch(self, request, pk):
+        source, chatbot = _attachment_target(request, pk)
+        att = get_object_or_404(
+            ChatbotSourceAttachment, chatbot=chatbot, source=source
+        )
+        att.is_active = bool(request.data.get("is_active", True))
+        att.save(update_fields=["is_active"])
+        return Response({"is_active": att.is_active, "source_id": str(source.id)})

@@ -239,20 +239,13 @@ def _delete_document_blobs(chatbot) -> int:
     leak. Never raises: a missing or locked blob must not block the purge.
     Returns the count of blobs removed.
     """
-    from apps.knowledgebase.models import Document
-
-    removed = 0
-    docs = Document.objects.filter(
-        knowledge_source__chatbot=chatbot
-    ).only("pk", "file")
-    for doc in docs:
-        try:
-            if doc.file:
-                doc.file.delete(save=False)
-                removed += 1
-        except Exception:
-            logger.exception("Failed to delete file blob for doc %s", doc.pk)
-    return removed
+    # Library refactor: sources are ACCOUNT-owned and survive bot deletion
+    # (KnowledgeSource.chatbot is now SET_NULL; bots merely attach sources).
+    # Deleting a bot therefore must NOT purge document files — they remain
+    # served by the Library and possibly by other attached bots. File blobs
+    # are deleted in exactly one place now: KnowledgeSourceDetailView.
+    # perform_destroy (library-level source deletion).
+    return 0
 
 
 @transaction.atomic

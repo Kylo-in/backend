@@ -129,12 +129,10 @@ class KbCharacterCapBoundaryTest(TestCase):
             self.user, chars_to_add=self.CAP, exclude_source=self.ks.id,
         )
 
-    def test_soft_deleted_chatbot_chars_excluded(self):
-        # Chars under a soft-deleted bot don't count against the live cap.
-        # (Build a bot only if the model catalogue row exists; otherwise this
-        # assertion is exercised by the orphan path above. We keep it simple:
-        # an orphan source with chatbot=None always counts, a deleted-bot
-        # source does not — covered by gates_service._kb_characters_used.)
+    def test_unattached_library_source_counts(self):
+        # Library model: an account-owned source counts against the character
+        # budget once, whether or not it's attached to a bot (story 22). An
+        # orphan/unattached source (chatbot=None) therefore counts in full.
         _add_chars(self.ks, 999)
         self.assertEqual(kb_characters_headroom(self.user), 1)
 

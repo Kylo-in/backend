@@ -70,7 +70,9 @@ def _bot_website_sources(chatbot):
     distinct site the user adds. The wizard endpoints below operate on a
     single one resolved via `_resolve_website_source`.
     """
-    return chatbot.knowledge_sources.filter(
+    # Library scoping: the bot's sources are its attachments.
+    return KnowledgeSource.objects.filter(
+        attachments__chatbot=chatbot,
         source_type=KnowledgeSource.SOURCE_TYPE_WEBSITE,
     ).order_by("-created_at")
 
@@ -192,13 +194,52 @@ class ChatbotDiscoverWebsiteView(APIView):
                 )
 
             if knowledge_source is None:
+                # Account-wide dedupe ("train once, use everywhere"): this URL
+                # may already be trained on ANOTHER bot. Attach that source
+                # instantly instead of creating a duplicate — and return WITHOUT
+                # re-crawling, since the crawl-replacement below would wipe the
+                # shared source's pages (and its other bots' content).
+                from apps.knowledgebase.identity import website_key
+                from apps.knowledgebase.services.library_service import (
+                    find_existing_source, attach_source,
+                )
+                owner = account_owner(request.user)
+                ckey = website_key(url)
+                shared = find_existing_source(owner, ckey)
+                if shared is not None:
+                    attach_source(shared, chatbot, by_user=request.user)
+                    scrawl = WebsiteCrawl.objects.filter(knowledge_source=shared).first()
+                    existing_pages = (
+                        list(
+                            CrawledPage.objects.filter(crawl=scrawl)
+                            .values_list("url", "title")
+                        )
+                        if scrawl else []
+                    )
+                    disc = [
+                        {"url": u, "is_junk": bool(t and t.startswith("[junk]")), "reason": ""}
+                        for (u, t) in existing_pages
+                    ] or discovered
+                    return Response(
+                        {
+                            "chatbot_id": str(chatbot.id),
+                            "knowledge_source_id": str(shared.id),
+                            "base_url": url,
+                            "discovered": disc,
+                            "total": len(disc),
+                            "junk_count": sum(1 for d in disc if d["is_junk"]),
+                            "reused": True,
+                        },
+                        status=status.HTTP_200_OK,
+                    )
                 knowledge_source = KnowledgeSource.objects.create(
-                    user=request.user,
+                    user=owner,
                     chatbot=chatbot,
                     source_type=KnowledgeSource.SOURCE_TYPE_WEBSITE,
                     title=f"Website: {url}",
                     is_processing=False,
                     is_indexed=False,
+                    content_key=ckey,
                 )
             else:
                 knowledge_source.title        = f"Website: {url}"

@@ -89,12 +89,47 @@ class SuggestFromCatalogToolTests(TestCase):
             sorted(i["sku"] for i in result["items"]), ["p2", "p3"]
         )
 
-    def test_narrowing_question_when_too_many(self):
+    def test_narrowing_midband_shows_cards_and_question(self):
+        # Mid-sized sets (≤ 3×max_cards): top cards AND the narrowing
+        # question ship in ONE turn — chips come from the LIVE matched set.
         result, ctx = self.run_tool(max_cards=1)
         self.assertEqual(result["total_matches"], 3)
+        self.assertEqual(len(result["items"]), 1)       # top card shown
+        self.assertEqual(result["ask_next"]["key"], "locality")
+        self.assertIsNotNone(ctx.catalog_request)
+        self.assertTrue(ctx.catalog_request.get("items"))
+        # Live options: only localities present in the matched items.
+        self.assertEqual(
+            sorted(ctx.catalog_request.get("quick_replies") or []),
+            ["HSR", "Whitefield"],
+        )
+
+    def test_narrowing_bigset_asks_before_cards(self):
+        # Huge sets (> 3×max_cards): narrow first, no cards yet.
+        for i in range(5):
+            CatalogItem.objects.create(
+                catalog=self.catalog, sku=f"x{i}",
+                values={"name": f"Extra {i}", "locality": "HSR",
+                        "price": {"min": "50 L", "max": "60 L"},
+                        "bhk": ["2 BHK"]},
+            )
+        result, ctx = self.run_tool(max_cards=1)
+        self.assertEqual(result["total_matches"], 8)
         self.assertEqual(result["items"], [])           # no cards yet
         self.assertEqual(result["ask_next"]["key"], "locality")
-        self.assertIsNone(ctx.catalog_request)
+        # Chips still offered so the visitor can tap an answer.
+        self.assertEqual(
+            sorted(ctx.catalog_request.get("quick_replies") or []),
+            ["HSR", "Whitefield"],
+        )
+
+    def test_wrong_filter_key_amount_rescued_to_price(self):
+        # Models invent keys like "budget" — an amount-shaped value must be
+        # routed to the range field instead of silently dropped.
+        result, _ = self.run_tool({"budget": "under 50 lakhs"})
+        self.assertEqual(result["total_matches"], 1)
+        self.assertEqual(result["items"][0]["sku"], "p1")
+        self.assertNotIn("unknown_filter_keys", result)
 
     def test_widget_cards_recorded_on_ctx(self):
         result, ctx = self.run_tool({"locality": "whitefield", "bhk": "2 BHK"})

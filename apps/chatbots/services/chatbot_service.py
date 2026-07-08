@@ -458,8 +458,10 @@ class ChatbotService:
                 return list(
                     Embedding.objects
                     .filter(
-                        knowledge_source__chatbot=chatbot,
-                        knowledge_source__is_active=True,   # exclude paused sources
+                        # Library scoping: sources a bot answers from are its
+                        # ATTACHMENTS (per-attachment pause), not FK ownership.
+                        knowledge_source__attachments__chatbot=chatbot,
+                        knowledge_source__attachments__is_active=True,
                     )
                     .annotate(distance=CosineDistance("embedding_vector", query_embedding))
                     .order_by("distance")[:limit]
@@ -552,8 +554,8 @@ class ChatbotService:
             def _q():
                 from django.db.models import Q
                 base = Embedding.objects.filter(
-                    knowledge_source__chatbot=chatbot,
-                    knowledge_source__is_active=True,
+                    knowledge_source__attachments__chatbot=chatbot,
+                    knowledge_source__attachments__is_active=True,
                 )
                 try:
                     from django.contrib.postgres.search import SearchQuery, SearchVector
@@ -701,8 +703,8 @@ class ChatbotService:
         """True iff at least one ACTIVE knowledge source attached to this
         bot has any embedded chunks. Paused sources are ignored."""
         return Embedding.objects.filter(
-            knowledge_source__chatbot=chatbot,
-            knowledge_source__is_active=True,
+            knowledge_source__attachments__chatbot=chatbot,
+            knowledge_source__attachments__is_active=True,
         ).exists()
 
     # -----------------------------------------------------

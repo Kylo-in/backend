@@ -85,9 +85,12 @@ def _normalize(url: str) -> str:
 
 
 def _same_host(a: str, b: str) -> bool:
-    ha = urlparse(a).netloc.lower().lstrip("www.")
-    hb = urlparse(b).netloc.lower().lstrip("www.")
-    return ha == hb
+    # Uses canonical_host (a real "www." prefix strip). The old
+    # `.lstrip("www.")` stripped a CHARACTER SET, mangling hosts such as
+    # "web.example.com" -> "eb.example.com" and "w3.org" -> "3.org", which
+    # silently dropped legitimate same-host pages during discovery.
+    from apps.knowledgebase.identity import canonical_host
+    return canonical_host(urlparse(a).hostname or "") == canonical_host(urlparse(b).hostname or "")
 
 
 class DiscoveryService:

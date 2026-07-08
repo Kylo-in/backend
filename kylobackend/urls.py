@@ -62,6 +62,9 @@ urlpatterns = [
 
     # Catalog — workspace item catalogs for the suggest_from_catalog skill
     path("api/v1/catalog/",          include("apps.catalog.urls")),
+
+    # Blog — public marketing content + newsletter lead capture
+    path("api/v1/blog/",             include("apps.blog.urls")),
 ]
 
 # Serve user-uploaded media (invoice PDFs, avatars, etc.) directly from

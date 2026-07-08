@@ -7,6 +7,12 @@ urlpatterns = [
     path("knowledge-sources/", views.KnowledgeSourceListView.as_view(), name="knowledge-source-list"),
     path("knowledge-sources/<uuid:pk>/", views.KnowledgeSourceDetailView.as_view(), name="knowledge-source-detail"),
 
+    # Library (account-wide sources + attach/detach)
+    path("knowledge-sources/library/", views.LibraryListView.as_view(), name="knowledge-source-library"),
+    path("knowledge-sources/<uuid:pk>/attach/", views.SourceAttachView.as_view(), name="knowledge-source-attach"),
+    path("knowledge-sources/<uuid:pk>/detach/", views.SourceDetachView.as_view(), name="knowledge-source-detach"),
+    path("knowledge-sources/<uuid:pk>/attachment/", views.SourceAttachmentUpdateView.as_view(), name="knowledge-source-attachment"),
+
     # Website crawling
     path("knowledge-sources/crawl/", views.WebsiteCrawlCreateView.as_view(), name="knowledge-source-crawl"),
 

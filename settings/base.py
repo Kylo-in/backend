@@ -242,6 +242,7 @@ INSTALLED_APPS = [
     "apps.analytics",
     "apps.crm",
     "apps.catalog",
+    "apps.blog",
     # "apps.api",
     "rest_framework_simplejwt.token_blacklist",
 
@@ -551,12 +552,53 @@ CACHES = {
 # ─────────────────────────────────────────────────────────────
 STATIC_URL  = "static/"
 STATIC_ROOT = BASE_DIR / "staticfiles"
-MEDIA_URL   = "/media/"
 MEDIA_ROOT  = BASE_DIR / "media"
 
 STATICFILES_DIRS = [
     BASE_DIR / "apps" / "chatbots" / "static",
 ]
+
+# ── File storage (Django 5 STORAGES API) ──────────────────────────────
+# Two storages, kept deliberately separate:
+#   • "default"      — PRIVATE uploads (invoice PDFs, KB documents). Local
+#                      filesystem in dev; invoices manage their own S3 bucket
+#                      via INVOICE_S3_BUCKET. NEVER made world-readable here.
+#   • "public_media" — PUBLIC blog assets (cover images, OG images, author
+#                      avatars) served on the marketing site. Local by default;
+#                      set AWS_PUBLIC_ASSETS_BUCKET to serve from S3/CloudFront.
+# Blog ImageFields opt into "public_media" via apps.blog.storages; everything
+# else stays on "default", so private files can never leak into a public bucket.
+STORAGES = {
+    "default": {"BACKEND": "django.core.files.storage.FileSystemStorage"},
+    "staticfiles": {"BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage"},
+    "public_media": {"BACKEND": "django.core.files.storage.FileSystemStorage"},
+}
+MEDIA_URL = "/media/"
+
+# Public assets bucket (blog images/avatars) — e.g. kylo-public-assets.
+AWS_PUBLIC_ASSETS_BUCKET = env("AWS_PUBLIC_ASSETS_BUCKET", "")
+if AWS_PUBLIC_ASSETS_BUCKET:
+    AWS_S3_REGION_NAME = env("AWS_S3_REGION_NAME", env("AWS_SES_REGION_NAME", "ap-south-1"))
+    # Serve via a CDN when given (e.g. cdn.kylo.in), else the region S3 domain.
+    # Credentials come from AWS_ACCESS_KEY_ID/SECRET or the IAM role (boto3
+    # default chain) — never hard-coded here.
+    AWS_PUBLIC_ASSETS_DOMAIN = env(
+        "AWS_PUBLIC_ASSETS_DOMAIN",
+        f"{AWS_PUBLIC_ASSETS_BUCKET}.s3.{AWS_S3_REGION_NAME}.amazonaws.com",
+    )
+    STORAGES["public_media"] = {
+        "BACKEND": "storages.backends.s3.S3Storage",
+        "OPTIONS": {
+            "bucket_name": AWS_PUBLIC_ASSETS_BUCKET,
+            "region_name": AWS_S3_REGION_NAME,
+            "custom_domain": AWS_PUBLIC_ASSETS_DOMAIN,
+            "location": "media",          # keys land under media/blog/covers/…
+            "file_overwrite": False,      # never clobber a same-named upload
+            "default_acl": None,          # no ACLs — bucket policy grants public read
+            "querystring_auth": False,    # clean, cacheable public URLs for <img>/OG tags
+            "object_parameters": {"CacheControl": "public, max-age=2592000"},
+        },
+    }
 
 STATICFILES_FINDERS = [
     "django.contrib.staticfiles.finders.FileSystemFinder",
