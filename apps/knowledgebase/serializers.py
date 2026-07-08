@@ -15,6 +15,24 @@ from apps.core.tasks import trigger_queue_processing
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 
 
+def _sha256_file(f) -> str:
+    """Streaming SHA-256 of an uploaded file's bytes (the document identity for
+    dedupe). Rewinds before and after so downstream saves still read from 0."""
+    import hashlib
+    h = hashlib.sha256()
+    try:
+        f.seek(0)
+    except Exception:
+        pass
+    for chunk in f.chunks() if hasattr(f, "chunks") else iter(lambda: f.read(1024 * 1024), b""):
+        h.update(chunk)
+    try:
+        f.seek(0)
+    except Exception:
+        pass
+    return h.hexdigest()
+
+
 def _account_owner(context):
     """Resolve the ACCOUNT OWNER for the requesting user.
 
@@ -143,6 +161,10 @@ class KnowledgeSourceSerializer(serializers.ModelSerializer):
     total_content_size  = serializers.IntegerField(read_only=True)
     total_characters    = serializers.IntegerField(read_only=True)
     latest_job          = serializers.SerializerMethodField()
+    # Per-attachment pause for THIS bot — present only when the list view is
+    # scoped with ?chatbot= (annotated there). Library refactor: is_active on
+    # the source is global; the bot tab must show the attachment's state.
+    attachment_active   = serializers.SerializerMethodField()
 
     class Meta:
         model = KnowledgeSource
@@ -151,7 +173,7 @@ class KnowledgeSourceSerializer(serializers.ModelSerializer):
             "is_processing", "is_indexed", "is_active",
             "error_message", "created_at", "updated_at",
             "website_crawl", "document", "text_snippet", "total_content_size",
-            "total_characters", "latest_job",
+            "total_characters", "latest_job", "attachment_active",
         ]
         # `is_active` is writable so the frontend can pause/resume a source.
         # Everything else stays server-managed.
@@ -159,6 +181,10 @@ class KnowledgeSourceSerializer(serializers.ModelSerializer):
             "id", "is_processing", "is_indexed", "error_message",
             "created_at", "updated_at",
         ]
+
+    def get_attachment_active(self, obj):
+        val = getattr(obj, "attachment_active", None)
+        return bool(val) if val is not None else None
 
     def get_latest_job(self, obj):
         """Surface the most recent Job row so the UI can render progress."""
@@ -246,38 +272,45 @@ class WebsiteCrawlCreateSerializer(serializers.Serializer):
             title = (hostname + path)[:500] if path and path != "/" else hostname[:500]
         chatbot = validated_data["chatbot"]
 
-        # Scope dedup to within the bot: the same site can be re-added to a
-        # different bot without colliding.
-        if KnowledgeSource.objects.filter(
-            user=user,
-            chatbot=chatbot,
-            source_type=KnowledgeSource.SOURCE_TYPE_WEBSITE,
-            title=title,
-        ).exists():
-            raise serializers.ValidationError(
-                "This website is already added to this bot."
-            )
+        # Account-wide identity. The VIEW attaches an existing same-URL source
+        # before gating, so reaching create() normally means it's new for the
+        # account; the try/except only guards the rare create-time race (two
+        # members add the same URL at once) — the loser attaches the winner's
+        # source instead of duplicating the crawl.
+        from django.db import IntegrityError
+        from apps.knowledgebase.identity import website_key
+        from apps.knowledgebase.services.library_service import reuse_if_exists
 
-        with transaction.atomic():
-            knowledge_source = KnowledgeSource.objects.create(
-                user=user,
-                chatbot=chatbot,
-                source_type=KnowledgeSource.SOURCE_TYPE_WEBSITE,
-                title=title,
-                is_processing=False,
-            )
+        content_key = website_key(base_url)
+        by_user = getattr(self.context.get("request"), "user", None)
+        self._reused = False
 
-            WebsiteCrawl.objects.create(
-                knowledge_source=knowledge_source,
-                base_url=base_url,
-                max_pages=max_pages,
-                max_depth=max_depth,
-            )
+        try:
+            with transaction.atomic():
+                knowledge_source = KnowledgeSource.objects.create(
+                    user=user,
+                    chatbot=chatbot,
+                    source_type=KnowledgeSource.SOURCE_TYPE_WEBSITE,
+                    title=title,
+                    is_processing=False,
+                    content_key=content_key,
+                )
 
-            # Legacy code path — no longer auto-queues a job. The new flow
-            # requires the client to call /discover then /build explicitly.
-            # We still create the KS + WebsiteCrawl rows so downstream code
-            # has something to look at.
+                WebsiteCrawl.objects.create(
+                    knowledge_source=knowledge_source,
+                    base_url=base_url,
+                    max_pages=max_pages,
+                    max_depth=max_depth,
+                )
+
+                # Legacy code path — no longer auto-queues a job. The new flow
+                # requires the client to call /discover then /build explicitly.
+        except IntegrityError:
+            existing = reuse_if_exists(user, chatbot, content_key, by_user=by_user)
+            if existing is None:
+                raise
+            self._reused = True
+            return existing
 
         return knowledge_source
 
@@ -321,6 +354,9 @@ class DocumentUploadSerializer(serializers.Serializer):
 
     def create(self, validated_data):
         from django.utils import timezone
+        from django.db import IntegrityError
+        from apps.knowledgebase.identity import document_key
+        from apps.knowledgebase.services.library_service import reuse_if_exists
 
         user    = _account_owner(self.context)
         file    = validated_data["file"]
@@ -334,34 +370,55 @@ class DocumentUploadSerializer(serializers.Serializer):
         if not title:
             title = file.name.rsplit(".", 1)[0][:500] or "Untitled document"
 
-        with transaction.atomic():
-            knowledge_source = KnowledgeSource.objects.create(
-                user           = user,
-                chatbot        = chatbot,
-                source_type    = KnowledgeSource.SOURCE_TYPE_DOCUMENT,
-                title          = title,
-                is_processing  = True,
-                is_indexed     = False,
-            )
+        # Content identity = SHA-256 of the file bytes, so the SAME file dedupes
+        # even under a different filename (edge 7), and two different files that
+        # happen to share a name stay distinct (edge 8). The view attaches an
+        # existing copy before gating and passes the hash it already computed so
+        # we don't re-read a large upload.
+        file_hash = getattr(self, "_precomputed_file_hash", None) or _sha256_file(file)
+        content_key = document_key(file_hash)
+        by_user = getattr(self.context.get("request"), "user", None)
+        self._reused = False
 
-            document = Document.objects.create(
-                knowledge_source = knowledge_source,
-                file             = file,
-                file_name        = file.name[:500],
-                file_type        = file_type,
-                file_size        = file.size or 0,
-            )
+        try:
+            with transaction.atomic():
+                knowledge_source = KnowledgeSource.objects.create(
+                    user           = user,
+                    chatbot        = chatbot,
+                    source_type    = KnowledgeSource.SOURCE_TYPE_DOCUMENT,
+                    title          = title,
+                    is_processing  = True,
+                    is_indexed     = False,
+                    content_key    = content_key,
+                )
 
-            job = Job.objects.create(
-                user             = user,
-                job_type         = Job.JOB_TYPE_DOCUMENT,
-                knowledge_source = knowledge_source,
-                status           = Job.STATUS_QUEUED,
-                progress_total   = 100,
-                queued_at        = timezone.now(),
-            )
-            document.job = job
-            document.save(update_fields=["job"])
+                document = Document.objects.create(
+                    knowledge_source = knowledge_source,
+                    file             = file,
+                    file_name        = file.name[:500],
+                    file_type        = file_type,
+                    file_size        = file.size or 0,
+                    file_hash        = file_hash,
+                )
+
+                job = Job.objects.create(
+                    user             = user,
+                    job_type         = Job.JOB_TYPE_DOCUMENT,
+                    knowledge_source = knowledge_source,
+                    status           = Job.STATUS_QUEUED,
+                    progress_total   = 100,
+                    queued_at        = timezone.now(),
+                )
+                document.job = job
+                document.save(update_fields=["job"])
+        except IntegrityError:
+            existing = reuse_if_exists(user, chatbot, content_key, by_user=by_user)
+            if existing is None:
+                raise
+            self._reused = True
+            self._created_source = existing
+            self._created_job    = None
+            return existing
 
         # Kick the queue after the row is committed so the worker sees it.
         def _kick():
@@ -424,6 +481,10 @@ class TextSourceCreateSerializer(serializers.Serializer):
             raise serializers.ValidationError("Chatbot not found or not owned by this user.")
 
     def create(self, validated_data):
+        from django.db import IntegrityError
+        from apps.knowledgebase.identity import text_key
+        from apps.knowledgebase.services.library_service import reuse_if_exists
+
         user    = _account_owner(self.context)
         content = validated_data["content"]   # already normalized + validated
         chatbot = validated_data["chatbot"]
@@ -434,33 +495,46 @@ class TextSourceCreateSerializer(serializers.Serializer):
             title = (first_line[:80] or "Pasted text")[:500]
 
         content_hash = TextSnippet.hash_content(content)
+        content_key  = text_key(content_hash)
+        by_user = getattr(self.context.get("request"), "user", None)
+        self._reused = False
 
-        # Dedup identical content within the same bot.
-        if TextSnippet.objects.filter(
-            knowledge_source__chatbot=chatbot,
-            knowledge_source__source_type=KnowledgeSource.SOURCE_TYPE_TEXT,
-            content_hash=content_hash,
-        ).exists():
-            raise serializers.ValidationError(
-                "This exact text is already in this bot's knowledge base."
-            )
+        # Account-wide dedupe: identical text already trained anywhere in the
+        # account → attach it to this bot instead of re-embedding (edge 7 for
+        # text). Runs before the create so it never re-indexes a duplicate.
+        existing = reuse_if_exists(user, chatbot, content_key, by_user=by_user)
+        if existing is not None:
+            self._reused = True
+            self._created_source = existing
+            self._created_job    = None
+            return existing
 
-        with transaction.atomic():
-            knowledge_source = KnowledgeSource.objects.create(
-                user          = user,
-                chatbot       = chatbot,
-                source_type   = KnowledgeSource.SOURCE_TYPE_TEXT,
-                title         = title,
-                is_processing = True,
-                is_indexed    = False,
-            )
-            snippet = TextSnippet.objects.create(
-                knowledge_source = knowledge_source,
-                content          = content,
-                content_hash     = content_hash,
-                word_count       = len(content.split()),
-            )
-            job = _queue_text_job(user, knowledge_source, snippet)
+        try:
+            with transaction.atomic():
+                knowledge_source = KnowledgeSource.objects.create(
+                    user          = user,
+                    chatbot       = chatbot,
+                    source_type   = KnowledgeSource.SOURCE_TYPE_TEXT,
+                    title         = title,
+                    is_processing = True,
+                    is_indexed    = False,
+                    content_key   = content_key,
+                )
+                snippet = TextSnippet.objects.create(
+                    knowledge_source = knowledge_source,
+                    content          = content,
+                    content_hash     = content_hash,
+                    word_count       = len(content.split()),
+                )
+                job = _queue_text_job(user, knowledge_source, snippet)
+        except IntegrityError:
+            existing = reuse_if_exists(user, chatbot, content_key, by_user=by_user)
+            if existing is None:
+                raise
+            self._reused = True
+            self._created_source = existing
+            self._created_job    = None
+            return existing
 
         self._created_source = knowledge_source
         self._created_job    = job
@@ -493,9 +567,22 @@ class TextSourceUpdateSerializer(serializers.Serializer):
                 changed_fields.append("title")
 
         if "content" in validated_data:
+            from apps.knowledgebase.identity import text_key
+            from apps.knowledgebase.services.library_service import find_existing_source
             new_content = validated_data["content"]  # normalized + validated
             new_hash = TextSnippet.hash_content(new_content)
             if new_hash != snippet.content_hash:
+                # Identity follows content. If the edited text now matches a
+                # DIFFERENT library source, refuse rather than violate the
+                # (user, content_key) uniqueness — the user should attach that
+                # source instead of duplicating it.
+                new_key = text_key(new_hash)
+                clash = find_existing_source(user, new_key)
+                if clash is not None and clash.id != instance.id:
+                    raise serializers.ValidationError(
+                        "That exact text already exists as another source in your "
+                        "library. Attach that source instead of duplicating it."
+                    )
                 snippet.content      = new_content
                 snippet.content_hash = new_hash
                 snippet.word_count   = len(new_content.split())
@@ -503,10 +590,22 @@ class TextSourceUpdateSerializer(serializers.Serializer):
                 snippet.save(update_fields=[
                     "content", "content_hash", "word_count", "is_embedded",
                 ])
+                instance.content_key = new_key
+                changed_fields.append("content_key")
                 reindex = True
 
         if changed_fields:
-            instance.save(update_fields=changed_fields + ["updated_at"])
+            from django.db import IntegrityError
+            try:
+                instance.save(update_fields=changed_fields + ["updated_at"])
+            except IntegrityError:
+                # Lost a race: another source claimed this content_key between
+                # the pre-check above and this save. Surface the same clean
+                # guidance instead of a 500.
+                raise serializers.ValidationError(
+                    "That exact text already exists as another source in your "
+                    "library. Attach that source instead of duplicating it."
+                )
 
         if reindex:
             with transaction.atomic():

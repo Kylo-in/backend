@@ -439,10 +439,19 @@ def check_documents_limit(user, documents_to_add: int = 1):
 
 
 def _kb_characters_used(user, exclude_source=None) -> int:
-    """Total characters currently stored across the user's active embeddings.
+    """Total characters stored across every source this ACCOUNT owns.
 
-    Defines "ingested" as "what's in the retrieval index right now": chunks
-    inside soft-deleted chatbots don't count, same as the page/document caps.
+    Library model ("train once, use everywhere"): a source is account-owned and
+    counts against the character budget ONCE, regardless of how many bots it's
+    attached to — or whether it's attached at all. Detaching or deleting a bot
+    never frees quota (the source stays in the Library, story 19/22); only
+    deleting the SOURCE does. So we sum over the user's sources and do NOT
+    subtract sources whose (legacy) bot was soft-deleted — those are just
+    unattached library sources now, and they still occupy the budget.
+
+    Dedupe makes this exact: merging duplicate sources deletes the losers'
+    embeddings, so freed characters show up here immediately.
+
     Computed on demand — fine at V1 volumes; if this gets hot we denormalise
     onto UsageTracker later.
 
@@ -456,11 +465,7 @@ def _kb_characters_used(user, exclude_source=None) -> int:
     from apps.knowledgebase.models import Embedding
     from django.db.models import Sum
     from django.db.models.functions import Length
-    qs = (
-        Embedding.objects
-        .filter(knowledge_source__user=user)
-        .exclude(knowledge_source__chatbot__is_deleted=True)
-    )
+    qs = Embedding.objects.filter(knowledge_source__user=user)
     if exclude_source is not None:
         qs = qs.exclude(knowledge_source_id=exclude_source)
     total = qs.aggregate(t=Sum(Length("content")))["t"]

@@ -129,18 +129,24 @@ CELERY_TASK_ROUTES = {
 # Serve static files via WhiteNoise (or your CDN/nginx).
 # Install: pip install whitenoise
 MIDDLEWARE.insert(1, "whitenoise.middleware.WhiteNoiseMiddleware")  # noqa: F405
-STATICFILES_STORAGE = "whitenoise.storage.CompressedManifestStaticFilesStorage"
 
 STATIC_URL = "/static/"
 STATIC_ROOT = BASE_DIR / "staticfiles"  # noqa: F405
 
-# Media files — use S3 or similar in production.
-# Uncomment and configure if using django-storages + S3:
-# DEFAULT_FILE_STORAGE = "storages.backends.s3boto3.S3Boto3Storage"
-# AWS_STORAGE_BUCKET_NAME = env("AWS_STORAGE_BUCKET_NAME", required=True)
-# AWS_S3_REGION_NAME = env("AWS_SES_REGION_NAME", "us-east-1")
-# AWS_S3_CUSTOM_DOMAIN = f"{AWS_STORAGE_BUCKET_NAME}.s3.amazonaws.com"
-# MEDIA_URL = f"https://{AWS_S3_CUSTOM_DOMAIN}/media/"
+# Public blog assets (cover images, OG images, avatars) go to the public S3
+# bucket. Set in the prod .env — the storage is configured in base.py §15 and
+# activates as soon as AWS_PUBLIC_ASSETS_BUCKET is present:
+#     AWS_PUBLIC_ASSETS_BUCKET=kylo-public-assets
+#     AWS_S3_REGION_NAME=ap-south-1              # optional; defaults to SES region
+#     AWS_PUBLIC_ASSETS_DOMAIN=cdn.kylo.in       # optional CloudFront/CDN domain
+# Credentials come from AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY (set below)
+# or, preferably, the instance IAM role. (Private invoice PDFs / KB documents
+# stay on the "default" storage — see INVOICE_S3_BUCKET — never the public one.)
+#
+# NOTE (Django 5): STATICFILES_STORAGE / DEFAULT_FILE_STORAGE were removed —
+# storage is the STORAGES dict in base.py. To hash + compress static assets
+# with WhiteNoise (needs a clean collectstatic), set there:
+#   STORAGES["staticfiles"] = {"BACKEND": "whitenoise.storage.CompressedManifestStaticFilesStorage"}
 
 
 # ─────────────────────────────────────────────────────────────

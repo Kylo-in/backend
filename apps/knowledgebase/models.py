@@ -36,14 +36,14 @@ class KnowledgeSource(models.Model):
     source_type = models.CharField(max_length=20, choices=SOURCE_TYPES, db_index=True)
     title = models.CharField(max_length=500)
 
-    # A bot can own many knowledge sources (a website crawl + several
-    # uploaded documents, etc.). Sources are never shared between bots — if
-    # two bots need the same content, the user uploads it twice. This was
-    # previously a OneToOne which forced "one source per bot" and forced
-    # the UI into a global, bot-agnostic list.
+    # LEGACY ownership pointer — superseded by ChatbotSourceAttachment (the
+    # Library refactor: sources are account-owned, bots ATTACH them). Kept
+    # populated for one release as the rollback path; new code must scope
+    # through `attachments`. on_delete is SET_NULL because deleting a bot
+    # must no longer delete library sources.
     chatbot = models.ForeignKey(
         "chatbots.Chatbot",
-        on_delete=models.CASCADE,
+        on_delete=models.SET_NULL,
         related_name="knowledge_sources",
         null=True,
         blank=True,
@@ -58,6 +58,17 @@ class KnowledgeSource(models.Model):
     is_active = models.BooleanField(default=True, db_index=True)
     error_message = models.TextField(blank=True)
 
+    # Account-wide identity for dedupe ("train once, use everywhere"):
+    #   website  -> "web:" + sha256(normalized_url)
+    #   document -> "doc:" + file_hash
+    #   text     -> "txt:" + content_hash
+    # Unique per (user, content_key) — re-adding the same site/file/snippet
+    # resolves to ONE source (attach, not re-train) and counts against the
+    # plan's character budget once. Built by apps.knowledgebase.identity.
+    # Nullable: legacy rows before backfill, and Postgres treats NULLs as
+    # distinct so un-keyed rows never collide.
+    content_key = models.CharField(max_length=100, null=True, blank=True)
+
     created_at = models.DateTimeField(auto_now_add=True, db_index=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -70,6 +81,15 @@ class KnowledgeSource(models.Model):
             models.Index(fields=["user", "source_type"]),
             models.Index(fields=["user", "is_indexed"]),
             models.Index(fields=["user", "is_processing"]),
+        ]
+        constraints = [
+            # One source per identity per account. The composite unique index
+            # also serves the (user, content_key) dedupe lookups, so no extra
+            # single-column index is needed on content_key.
+            models.UniqueConstraint(
+                fields=["user", "content_key"],
+                name="uniq_source_identity_per_account",
+            ),
         ]
 
     def __str__(self):
@@ -101,6 +121,56 @@ class KnowledgeSource(models.Model):
         return int(
             self.embeddings.aggregate(t=models.Sum(Length("content")))["t"] or 0
         )
+
+
+class ChatbotSourceAttachment(models.Model):
+    """Library link table — WHICH bots answer from WHICH sources.
+
+    A source is account-owned (KnowledgeSource.user) and trained once; bots
+    attach it instead of owning it ("train once, use everywhere"). Attaching
+    is instant — a row insert, no re-crawl, no re-embed. `is_active` is the
+    per-attachment pause: muting a source on bot A must not silence it on
+    bot B (the old source-level is_active couldn't express that).
+    """
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    chatbot = models.ForeignKey(
+        "chatbots.Chatbot",
+        on_delete=models.CASCADE,
+        related_name="source_attachments",
+        db_index=True,
+    )
+    source = models.ForeignKey(
+        KnowledgeSource,
+        on_delete=models.CASCADE,
+        related_name="attachments",
+        db_index=True,
+    )
+    is_active = models.BooleanField(default=True, db_index=True)
+    attached_at = models.DateTimeField(auto_now_add=True)
+    attached_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="+",
+    )
+
+    class Meta:
+        db_table = "chatbot_source_attachments"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["chatbot", "source"], name="uniq_attachment_per_pair"
+            ),
+        ]
+        indexes = [
+            # Explicit name matches migration 0007 (kb_attach_bot_active_idx);
+            # without it makemigrations perpetually proposes a rename.
+            models.Index(fields=["chatbot", "is_active"], name="kb_attach_bot_active_idx"),
+        ]
+
+    def __str__(self):
+        return f"{self.chatbot_id} ↔ {self.source_id}"
 
 
 class WebsiteCrawl(models.Model):

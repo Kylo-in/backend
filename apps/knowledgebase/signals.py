@@ -87,6 +87,24 @@ def delete_related_db_records(sender, instance, **kwargs):
         )
 
 
+def auto_attach_on_create_handler(sender, instance, created, **kwargs):
+    """Library refactor: every create flow (wizard crawl, sources tab upload,
+    pasted text) still stamps the legacy chatbot FK — mirror it into a
+    ChatbotSourceAttachment row so the source is attached to the creating bot
+    AND lands in the account Library. One signal covers all create paths."""
+    if not created or not instance.chatbot_id:
+        return
+    try:
+        from apps.knowledgebase.models import ChatbotSourceAttachment
+        ChatbotSourceAttachment.objects.get_or_create(
+            chatbot_id=instance.chatbot_id,
+            source=instance,
+            defaults={"attached_by_id": instance.user_id},
+        )
+    except Exception:
+        logger.exception("Auto-attach failed for source %s", instance.id)
+
+
 def connect_signals():
     """
     Connect all signal handlers to their respective models.
@@ -94,6 +112,12 @@ def connect_signals():
     """
     from apps.chatbots.models import Chatbot
     from apps.knowledgebase.models import KnowledgeSource
+
+    post_save.connect(
+        auto_attach_on_create_handler,
+        sender=KnowledgeSource,
+        dispatch_uid="auto_attach_on_create",
+    )
 
     # Connect Chatbot signals
     # (Auto-create-default-KS post_save handler intentionally removed —

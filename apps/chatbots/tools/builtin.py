@@ -990,6 +990,17 @@ class SuggestFromCatalogTool(Tool):
                              for w in wants_probe for o in x.options)),
                     None,
                 )
+            if f is None and _parse_constraint(str(want)) is not None:
+                # Amount rescue: models love inventing keys like "budget" or
+                # "price_range" — if the value parses as an amount constraint,
+                # route it to the catalog's range field instead of dropping it
+                # (dropping it is how "1 cr to 1.5cr" got ignored twice in a
+                # row for a visitor).
+                f = next(
+                    (x for x in fields
+                     if x.type == "range" and _coverage(x.key, items) > 0),
+                    None,
+                )
             if f is None:
                 # Truly unresolvable key: the constraint was NOT applied.
                 # Silently dropping it makes every item "match" — the model
@@ -1209,7 +1220,27 @@ class SuggestFromCatalogTool(Tool):
         should_narrow = len(matched) > max_cards and bool(unused)
         narrow_field = unused[0] if should_narrow else None
 
-        show_cards = bool(matched) and not should_narrow
+        # Mid-sized sets (≤ 3×max_cards): show the top cards AND ask the
+        # narrowing question in the same turn — an interrogation of one
+        # question per round before anything appears loses visitors. Huge
+        # sets still narrow first (3 cards out of 40 is noise).
+        narrow_with_cards = should_narrow and len(matched) <= max_cards * 3
+
+        # The narrowing options offered must come from the items STILL IN
+        # PLAY, not the field's full schema list — offering "Bangalore" when
+        # every remaining match is in Noida is a dead-end tap.
+        def _live_options(field_key, pool, limit=6):
+            counts = {}
+            for it in pool:
+                v = (it.values or {}).get(field_key)
+                vals = v if isinstance(v, list) else ([v] if v not in (None, "", []) else [])
+                for x in vals:
+                    sx = str(x).strip()
+                    if sx:
+                        counts[sx] = counts.get(sx, 0) + 1
+            return [s for s, _ in sorted(counts.items(), key=lambda t: (-t[1], t[0]))[:limit]]
+
+        show_cards = bool(matched) and (not should_narrow or narrow_with_cards)
         # When there are more matches than card slots (narrowing exhausted or
         # skipped), show the most recently updated items first (brief: top N
         # by recency). Small match sets keep the owner's catalog order.
@@ -1300,12 +1331,21 @@ class SuggestFromCatalogTool(Tool):
             }
             ctx.events.append({"type": "catalog_suggested", "skus": [c["sku"] for c in display_cards]})
 
-        # Narrowing: surface the choice options as tappable quick-reply chips
-        # on channels that support them.
-        if should_narrow and ctx.channel in card_channels:
-            chip_opts = [str(o) for o in (narrow_field.get("options") or [])[:6]]
-            if chip_opts:
-                ctx.catalog_request = {"quick_replies": chip_opts}
+        # Narrowing: surface the options as tappable quick-reply chips on
+        # channels that support them — from the LIVE matched set, falling
+        # back to the schema list. Merged (not overwriting) so mid-band
+        # narrowing ships cards + chips in one turn.
+        live_narrow_opts = []
+        if should_narrow:
+            live_narrow_opts = (
+                _live_options(narrow_field["key"], matched)
+                or [str(o) for o in (narrow_field.get("options") or [])[:6]]
+            )
+            if live_narrow_opts and ctx.channel in card_channels:
+                if ctx.catalog_request:
+                    ctx.catalog_request["quick_replies"] = live_narrow_opts
+                else:
+                    ctx.catalog_request = {"quick_replies": live_narrow_opts}
 
         # Leads tie-in: remember what the visitor was shown so the lead record
         # (timeline + CRM push) carries "Asked about X". Best-effort — a
@@ -1320,20 +1360,33 @@ class SuggestFromCatalogTool(Tool):
                 )
 
         if should_narrow:
-            opts = narrow_field.get("options") or []
+            opts = live_narrow_opts or narrow_field.get("options") or []
             opts_note = (
-                " offering a few of these options: " + ", ".join(opts[:8])
+                " offering a few of these options: " + ", ".join(str(o) for o in opts[:8])
                 + ("…" if len(opts) > 8 else "")
                 if opts else ""
             )
-            guidance = (
-                f"{len(matched)} items match — too many to list. Your reply "
-                f"must be exactly: the match count in one friendly line, then "
-                f"ONE question about '{narrow_field['name']}'{opts_note}. "
-                "Ask about NOTHING else. Do not list or invent items yet. "
-                "When the visitor answers, call this tool again with ALL "
-                "constraints gathered so far."
-            )
+            if widget_cards and cards:
+                guidance = (
+                    f"{len(matched)} items match — the top {len(cards)} are "
+                    "already displayed as cards below your reply. Your ENTIRE "
+                    "reply must be: one friendly line with the match count, "
+                    f"then ONE question about '{narrow_field['name']}'"
+                    f"{opts_note} to narrow further (the options are also "
+                    "attached as tappable chips). NO item names, prices or "
+                    "details in text — the cards show that. When the visitor "
+                    "answers, call this tool again with ALL constraints "
+                    "gathered so far."
+                )
+            else:
+                guidance = (
+                    f"{len(matched)} items match — too many to list. Your reply "
+                    f"must be exactly: the match count in one friendly line, then "
+                    f"ONE question about '{narrow_field['name']}'{opts_note}. "
+                    "Ask about NOTHING else. Do not list or invent items yet. "
+                    "When the visitor answers, call this tool again with ALL "
+                    "constraints gathered so far."
+                )
         elif widget_cards and cards:
             guidance = (
                 "The matching items are displayed as visual cards below your "
