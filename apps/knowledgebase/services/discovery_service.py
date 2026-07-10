@@ -93,6 +93,55 @@ def _same_host(a: str, b: str) -> bool:
     return canonical_host(urlparse(a).hostname or "") == canonical_host(urlparse(b).hostname or "")
 
 
+def _registrable_domain(host: str) -> str:
+    """Best-effort eTLD+1 so subdomains of the same site match.
+
+    Handles the common two-part public suffixes (co.uk, com.au, …). This is a
+    heuristic — not the full Public Suffix List — but covers the vast majority
+    of real customer domains without pulling in an extra dependency.
+    """
+    host = (host or "").strip().lower().rstrip(".")
+    if host.startswith("www."):
+        host = host[4:]
+    parts = host.split(".")
+    if len(parts) <= 2:
+        return host
+    two_part_tlds = {
+        "co.uk", "org.uk", "gov.uk", "ac.uk", "me.uk",
+        "com.au", "net.au", "org.au", "co.nz", "co.in",
+        "co.jp", "com.br", "co.za", "com.sg", "com.mx",
+    }
+    if ".".join(parts[-2:]) in two_part_tlds:
+        return ".".join(parts[-3:])
+    return ".".join(parts[-2:])
+
+
+def _same_domain(a: str, b: str) -> bool:
+    """True if a and b share a registrable domain (subdomains included).
+
+    Unlike `_same_host` (exact host match), this keeps blog./docs./help./
+    support. subdomains — a frequent home for the very pages users complain go
+    missing — while still dropping genuinely unrelated cross-domain entries.
+    """
+    ra = _registrable_domain(urlparse(a).hostname or "")
+    rb = _registrable_domain(urlparse(b).hostname or "")
+    return bool(ra) and ra == rb
+
+
+async def _get_with_retry(client: "httpx.AsyncClient", url: str, retries: int = 1):
+    """GET with a single retry on transient failure so a flaky fetch doesn't
+    permanently drop a sitemap (and every URL inside it)."""
+    last_exc = None
+    for attempt in range(retries + 1):
+        try:
+            return await client.get(url)
+        except Exception as exc:  # noqa: BLE001 — retry any transport error once
+            last_exc = exc
+            if attempt < retries:
+                await asyncio.sleep(0.5)
+    raise last_exc
+
+
 class DiscoveryService:
     """Discovers indexable URLs for a website. Cap to `max_urls` results."""
 
@@ -143,16 +192,23 @@ class DiscoveryService:
                 except Exception as exc:
                     logger.debug("[Discovery] sitemap %s failed: %s", sm, exc)
 
-            # Filter to same-host: cross-host sitemap entries (kylo.ai vs kylo.in
-            # robots) are useless to us.
-            urls = {u for u in urls if _same_host(u, self.base_url)}
+            # Filter to the same registrable domain — this keeps subdomains
+            # (blog./docs./help./support.) which are common knowledge homes,
+            # while still dropping unrelated cross-domain sitemap entries.
+            urls = {u for u in urls if _same_domain(u, self.base_url)}
 
-            # 3. Fallback: shallow same-domain crawl + SPA tricks
-            if len(urls) <= 1:
-                logger.info(
-                    "[Discovery] No usable sitemap for %s (got %d) — falling back to crawl/SPA mode",
-                    self.base_url, len(urls),
-                )
+            # 3. Fallback / augmentation: shallow same-domain crawl + SPA tricks.
+            # Run this even when a sitemap WAS found (as long as we still have
+            # budget) — sitemaps are frequently stale or partial, so unioning a
+            # bounded crawl catches pages the sitemap omits. _crawl_fallback only
+            # pays the heavy SPA/Playwright cost when the root looks like an
+            # empty SPA shell, so it stays cheap for ordinary sites.
+            if len(urls) < self.max_urls:
+                if len(urls) <= 1:
+                    logger.info(
+                        "[Discovery] No usable sitemap for %s (got %d) — "
+                        "falling back to crawl/SPA mode", self.base_url, len(urls),
+                    )
                 try:
                     urls.update(await self._crawl_fallback(client))
                 except Exception as exc:
@@ -161,10 +217,17 @@ class DiscoveryService:
             # Always include the root itself
             urls.add(_normalize(self.base_url))
 
-        # Filter to same host + cap
-        same_host = [u for u in urls if _same_host(u, self.base_url)]
-        same_host.sort()
-        capped = same_host[: self.max_urls]
+        # Filter to the same registrable domain, then order by importance so a
+        # cap trims low-value deep pages rather than whatever sorts first
+        # alphabetically. Depth = number of non-empty path segments, so the
+        # home page and top-level sections rank first.
+        same_site = [u for u in urls if _same_domain(u, self.base_url)]
+
+        def _depth(u: str) -> int:
+            return len([seg for seg in urlparse(u).path.split("/") if seg])
+
+        same_site.sort(key=lambda u: (_depth(u), len(u), u))
+        capped = same_site[: self.max_urls]
 
         results = []
         for u in capped:
@@ -184,7 +247,7 @@ class DiscoveryService:
     # ------------------------------------------------------------------
     async def _sitemaps_from_robots(self, client: httpx.AsyncClient) -> List[str]:
         try:
-            resp = await client.get(urljoin(self.root, "/robots.txt"))
+            resp = await _get_with_retry(client, urljoin(self.root, "/robots.txt"))
             if resp.status_code != 200:
                 return []
             sitemaps = []
@@ -200,7 +263,7 @@ class DiscoveryService:
         """Fetch a sitemap; expand sitemap-index files recursively (one level)."""
         urls: Set[str] = set()
         try:
-            resp = await client.get(sitemap_url)
+            resp = await _get_with_retry(client, sitemap_url)
             if resp.status_code != 200 or not resp.text.strip():
                 return urls
 
@@ -217,8 +280,10 @@ class DiscoveryService:
                     for el in root.iter()
                     if el.tag.split("}")[-1] == "loc" and el.text
                 ]
-                # Limit recursion to avoid blowing budget on huge indexes
-                child_sitemaps = child_sitemaps[:25]
+                # Cap child-sitemap expansion. Raised 25 → 200 so large,
+                # sharded sitemaps (news / e-commerce) don't lose most of their
+                # URLs; the overall list is still bounded by max_urls.
+                child_sitemaps = child_sitemaps[:200]
                 results = await asyncio.gather(
                     *[self._expand_sitemap(client, sm) for sm in child_sitemaps],
                     return_exceptions=True,

@@ -531,7 +531,8 @@ class KnowledgeSourceRecrawlView(APIView):
                 )
             try:
                 discovered = async_to_sync(
-                    DiscoveryService(crawl.base_url, max_urls=200).discover
+                    # Discover generously; the plan cap is enforced at build time.
+                    DiscoveryService(crawl.base_url, max_urls=10000).discover
                 )()
             except Exception as exc:
                 logger.exception("Re-scan failed for %s: %s", crawl.base_url, exc)

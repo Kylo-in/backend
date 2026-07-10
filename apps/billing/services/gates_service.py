@@ -14,6 +14,7 @@ Paid state:
   - cancelled     → access until current_period_end, then trial_expired-like lockout
 """
 import logging
+import os
 from datetime import timedelta
 from django.core.exceptions import PermissionDenied
 from django.db import models as db_models, transaction, IntegrityError
@@ -402,6 +403,70 @@ def _page_count(user) -> int:
         crawl__knowledge_source__user=user,
         status="success",
     ).exclude(crawl__knowledge_source__chatbot__is_deleted=True).count()
+
+
+# Pricing describes each plan's KB allowance as "~N pages", derived as
+# max_kb_characters / CHARS_PER_PAGE. Keep this in sync with the frontend
+# (SubscriptionSection shows `chars / 2000`). Characters are the REAL bound;
+# pages is an estimate for the discovery UI.
+CHARS_PER_PAGE = 2000
+
+
+def page_limit_info(user, chatbot=None) -> dict:
+    """How many more pages the user can add — for the discovery UI.
+
+    The binding KB limit on every paid plan is CHARACTERS, account-wide and
+    shared across all agents (`max_pages_scraped` is a legacy belt-and-
+    suspenders cap, usually -1). So "pages you can still add" is derived from
+    the remaining character budget (chars / CHARS_PER_PAGE — the SAME estimate
+    the pricing page shows), then bounded by any explicit page cap and the
+    per-build safety backstop. This is an ESTIMATE surfaced upfront; the exact
+    limit is enforced by the character gate at build time.
+
+    Earlier this returned the raw per-build backstop (10000) for any plan whose
+    `max_pages_scraped` was -1 — which is why a Growth user (10M chars ≈ 5,000
+    pages) saw a bogus "10000". `remaining` is always a concrete integer so the
+    client can show + enforce it.
+    """
+    build_cap = int(os.getenv("KYLO_MAX_URLS_PER_BUILD", "10000"))
+
+    sub = get_subscription(user)
+    plan = sub.get_effective_plan() if sub else None
+    char_cap = getattr(plan, "max_kb_characters", None) if plan else None
+    page_cap = getattr(plan, "max_pages_scraped", None) if plan else None
+
+    # 1) Pages the remaining CHARACTER budget can hold (account-wide, the real
+    #    limit). -1/None = unlimited characters (Enterprise).
+    if char_cap is None or char_cap == -1:
+        chars_used = 0
+        char_pages = build_cap
+        approx = False
+    else:
+        chars_used = _kb_characters_used(user)
+        char_pages = max(0, (char_cap - chars_used) // CHARS_PER_PAGE)
+        approx = True
+
+    # 2) Legacy explicit page cap, if the plan sets a finite one (rare).
+    if page_cap is None or page_cap == -1:
+        page_pages = build_cap
+    else:
+        page_pages = max(0, page_cap - _page_count(user))
+
+    remaining = min(char_pages, page_pages, build_cap)
+    return {
+        "remaining": remaining,     # concrete integer the UI shows/enforces
+        "unlimited": False,
+        "approx": approx,           # True → chars→pages estimate (show "~N")
+        "shared": True,             # KB quota is account-wide across agents
+        "char_cap": char_cap,
+        "chars_used": chars_used,
+        "chars_per_page": CHARS_PER_PAGE,
+        "page_cap": page_cap,
+        "per_build_cap": build_cap,
+        # Back-compat aliases for any existing reader.
+        "cap": char_cap if char_cap not in (None, -1) else -1,
+        "used": chars_used,
+    }
 
 
 def check_documents_limit(user, documents_to_add: int = 1):

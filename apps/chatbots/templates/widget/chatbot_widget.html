@@ -19,6 +19,18 @@
     }
   </script>
 
+  <script>
+    /* Resolve the colour theme BEFORE the stylesheet paints (no flash).
+       'auto' follows the visitor's OS/browser preference — the same signal a
+       site's own dark mode uses — so the widget matches the host page. */
+    (function () {
+      var t = "{{ config.theme|default:'light' }}";
+      var dark = t === 'dark' || (t === 'auto' && window.matchMedia &&
+                 window.matchMedia('(prefers-color-scheme: dark)').matches);
+      document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+    })();
+  </script>
+
   <style>
     :root {
       --primary: {{ config.primary_color|default:"#6366f1" }};
@@ -56,8 +68,7 @@
       --glow-primary-strong: 0 10px 26px color-mix(in srgb, var(--primary) 38%, transparent);
     }
 
-    {% if config.theme == "dark" %}
-    :root {
+    :root[data-theme="dark"] {
       --bg: #020617;
       --bg-elevated: #020617;
       --surface: #020617;
@@ -67,7 +78,6 @@
       --muted: #9ca3af;
       --bot-bubble: #111827;
     }
-    {% endif %}
 
     * { box-sizing: border-box; margin: 0; padding: 0; }
     /* The iframe document must never scroll — only the .messages list does.
@@ -356,13 +366,11 @@
     }
 
     /* Dark theme code inline */
-    {% if config.theme == "dark" %}
-    .md-content code {
+    :root[data-theme="dark"] .md-content code {
       background: var(--primary-a16);
       border-color: var(--primary-a30);
       color: #a5b4fc;
     }
-    {% endif %}
 
     .md-content pre {
       background: #1e293b;
@@ -834,13 +842,10 @@
 
     .input-inner:focus-within {
       border-color: var(--primary-soft);
-      {% if config.theme == "dark" %}
-      background: #020617;
-      {% else %}
       background: #ffffff;
-      {% endif %}
       box-shadow: 0 0 0 3px var(--primary-a16);
     }
+    :root[data-theme="dark"] .input-inner:focus-within { background: #020617; }
 
     .input {
       border: none;
@@ -882,13 +887,9 @@
     }
 
     .send-icon {
-      width: 16px;
-      height: 16px;
-      border-radius: 2px;
-      border: 2.5px solid #ffffff;
-      border-left: none;
-      border-bottom: none;
-      transform: rotate(45deg) translate(1px, -1px);
+      width: 18px;
+      height: 18px;
+      display: block;
     }
 
     .send-btn[disabled] {
@@ -898,7 +899,10 @@
     }
 
     .branding {
-      text-align: center;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
       font-size: 12px;
       color: var(--muted);
       padding: 10px 0 12px;
@@ -907,14 +911,11 @@
       font-weight: 500;
     }
 
-    .branding a {
-      color: var(--primary);
-      text-decoration: none;
-      font-weight: 600;
-      transition: color 0.2s ease;
-    }
+    .branding .kylo-text { color: var(--muted); }
+    .branding .kylo-name { color: var(--muted); font-weight: 600; text-decoration: none; cursor: pointer; }
+    .branding .kylo-name:hover { color: var(--primary); }
 
-    .branding a:hover { color: var(--accent); }
+    .branding .kylo-logo { display: block; flex-shrink: 0; height: 14px; width: auto; border-radius: 3px; }
 
     /* ── Inline lead-capture form ──────────────────────────────────────
        Uses the same theme tokens as the rest of the widget (--surface,
@@ -1395,14 +1396,14 @@
             placeholder="{{ config.placeholder|default:'Type your message...' }}"
           ></textarea>
           <button id="send" class="send-btn" aria-label="Send">
-            <div class="send-icon"></div>
+            <svg class="send-icon" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 2 11 13"/><path d="M22 2 15 22 11 13 2 9 22 2Z"/></svg>
           </button>
         </div>
       </div>
 
       {% if config.show_branding|default:True %}
       <div class="branding">
-        Powered by <a href="#" target="_blank">Kylo</a>
+        <img class="kylo-logo" src="data:image/png;base64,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" alt="Kylo" /><span class="kylo-text">Powered by <a class="kylo-name" href="https://kylo.in" target="_blank" rel="noopener noreferrer">Kylo</a></span>
       </div>
       {% endif %}
     </div>
@@ -2619,7 +2620,8 @@
       /* ── Sending state ───────────────────────────────────────── */
       function setSending(s) {
         sending = s;
-        send.disabled = s;          // block sending; the input stays editable
+        // Disabled while a reply is in flight OR when the composer is empty.
+        send.disabled = s || !(input.value || '').trim();
         if (!s && replyTimer) { clearTimeout(replyTimer); replyTimer = null; }
       }
 
@@ -3142,6 +3144,8 @@
 
       /* ── Event listeners ─────────────────────────────────────── */
       send.onclick = function () { sendText(input.value); };
+      // Start disabled — nothing to send until the user types something.
+      send.disabled = !(input.value || '').trim();
 
       input.onkeydown = function (e) {
         if (e.key === 'Enter' && !e.shiftKey) {
@@ -3153,6 +3157,8 @@
       input.oninput = function () {
         input.style.height = 'auto';
         input.style.height = Math.min(input.scrollHeight, 100) + 'px';
+        // Enable Send only when there's text to send (and not mid-reply).
+        send.disabled = sending || !(input.value || '').trim();
       };
 
       close.onclick = function () {
@@ -3162,6 +3168,21 @@
           window.close();
         }
       };
+
+      /* ── Colour theme (light / dark / auto) ───────────────────── */
+      var kyloThemePref = "{{ config.theme|default:'light' }}";
+      var kyloThemeMql = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+      function applyKyloTheme(pref) {
+        if (pref) kyloThemePref = pref;
+        var dark = kyloThemePref === 'dark' ||
+                   (kyloThemePref === 'auto' && kyloThemeMql && kyloThemeMql.matches);
+        document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+      }
+      if (kyloThemeMql) {
+        var _kyloOnScheme = function () { if (kyloThemePref === 'auto') applyKyloTheme(); };
+        if (kyloThemeMql.addEventListener) kyloThemeMql.addEventListener('change', _kyloOnScheme);
+        else if (kyloThemeMql.addListener) kyloThemeMql.addListener(_kyloOnScheme);
+      }
 
       /* ── Live config updates ─────────────────────────────────── */
       window.addEventListener('message', function (event) {
@@ -3175,6 +3196,8 @@
 
         var c = event.data.config;
         var root = document.documentElement;
+
+        if (c.theme) applyKyloTheme(c.theme);
 
         if (c.primary_color) {
           root.style.setProperty('--primary', c.primary_color);
@@ -3224,7 +3247,7 @@
         if (c.placeholder) input.placeholder = c.placeholder;
 
         var branding = document.querySelector('.branding');
-        if (branding) branding.style.display = c.show_branding === false ? 'none' : 'block';
+        if (branding) branding.style.display = c.show_branding === false ? 'none' : 'flex';
       });
 
       /* ── Bootstrap ───────────────────────────────────────────── */
