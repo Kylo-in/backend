@@ -74,10 +74,15 @@ def playwright_enabled() -> bool:
 # embedding calls. These are deliberately conservative defaults; ops can
 # raise them via env once we have per-customer cost telemetry.
 #
-#   • MAX_URLS_PER_BUILD — protects against the "discovery returned 5000
-#     URLs, user clicked Build all" scenario. Even at $0.02/1k tokens
-#     for text-embedding-3-small, 5000 pages × ~5 chunks each runs into
-#     real money. 300 is comfortably above any normal SMB site.
+#   • MAX_URLS_PER_BUILD — absolute per-build safety backstop (cost ceiling).
+#     This is NOT the user-facing limit: the real per-user cap is the plan's
+#     max_pages_scraped, which is surfaced at discovery time and enforced in
+#     ChatbotBuildView, and gates_service.page_limit_info folds THIS backstop
+#     into the number shown to the user — so the pages a user selects always
+#     equal the pages that get scraped (no silent trim below their selection).
+#     Set to 10,000 to match the discovery ceiling; only unlimited-plan users
+#     can reach it. Historically this was 300, which silently truncated large
+#     selections and made the flow inaccurate.
 #   • MAX_CHARS_PER_PAGE — caps the content text we feed into chunking
 #     per page. A single 10MB HTML page (think auto-generated archive
 #     listing) would otherwise produce thousands of chunks. 200k chars
@@ -86,7 +91,7 @@ def playwright_enabled() -> bool:
 #   • MAX_CHUNKS_PER_BUILD — final safety net. If something slips past
 #     the above two, this stops the embedding phase cold instead of
 #     letting a runaway burn through OpenAI credits.
-MAX_URLS_PER_BUILD     = int(os.getenv("KYLO_MAX_URLS_PER_BUILD",     "300"))
+MAX_URLS_PER_BUILD     = int(os.getenv("KYLO_MAX_URLS_PER_BUILD",     "10000"))
 MAX_CHARS_PER_PAGE     = int(os.getenv("KYLO_MAX_CHARS_PER_PAGE",     "200000"))
 MAX_CHUNKS_PER_BUILD   = int(os.getenv("KYLO_MAX_CHUNKS_PER_BUILD",   "2000"))
 

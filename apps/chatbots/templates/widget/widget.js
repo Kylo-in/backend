@@ -45,6 +45,7 @@
         .then(() => {
           this.createWidget();
           this.setupMessageListener();
+          this.setupHostThemeSync();
         })
         .catch(err => {
           // Widget unavailable — the chatbot doesn't exist, is disabled, was
@@ -391,6 +392,83 @@
           this.toggleExpand(event.data.expanded);
         }
       });
+    },
+
+    /* ── Host-page theme sync (theme: "auto") ──────────────────────────
+       The chat panel lives in an iframe, so its own prefers-color-scheme only
+       tracks the visitor's OS — not the host page's manual light/dark toggle.
+       When the agent's theme is "auto", the loader (which CAN read the page)
+       detects the page's effective theme, pushes it into the widget, and keeps
+       it in sync as the page toggles. */
+    detectHostTheme: function () {
+      try {
+        var de = document.documentElement, b = document.body;
+        var attrs = ['data-theme', 'data-bs-theme', 'data-color-mode', 'data-mode', 'color-scheme'];
+        for (var i = 0; i < attrs.length; i++) {
+          var v = ((de.getAttribute(attrs[i]) || (b && b.getAttribute(attrs[i])) || '') + '').toLowerCase();
+          if (v.indexOf('dark') > -1) return 'dark';
+          if (v.indexOf('light') > -1) return 'light';
+        }
+        if (de.classList.contains('dark') || (b && b.classList.contains('dark'))) return 'dark';
+        if (de.classList.contains('light') || (b && b.classList.contains('light'))) return 'light';
+        // Fallback: luminance of the page's actual background colour — works
+        // no matter how the site implements dark mode.
+        var bg = this._bgColor(b) || this._bgColor(de);
+        if (bg) {
+          var m = bg.match(/rgba?\(([^)]+)\)/);
+          if (m) {
+            var p = m[1].split(',');
+            var r = parseFloat(p[0]) / 255, g = parseFloat(p[1]) / 255, bl = parseFloat(p[2]) / 255;
+            var luma = 0.2126 * r + 0.7152 * g + 0.0722 * bl;
+            return luma < 0.5 ? 'dark' : 'light';
+          }
+        }
+      } catch (e) {}
+      return (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) ? 'dark' : 'light';
+    },
+
+    _bgColor: function (el) {
+      if (!el) return null;
+      var c = getComputedStyle(el).backgroundColor;
+      if (!c || c === 'transparent' || c === 'rgba(0, 0, 0, 0)') return null;
+      return c;
+    },
+
+    setupHostThemeSync: function () {
+      if ((this.config.theme || 'light') !== 'auto') return;  // only in "auto"
+      var self = this;
+      var push = function () {
+        var t = self.detectHostTheme();
+        if (t === self._lastHostTheme) return;
+        self._lastHostTheme = t;
+        if (self.iframe && self.iframe.contentWindow) {
+          self.iframe.contentWindow.postMessage(
+            { type: 'kylo_update_config', config: { theme: t }, source: 'kylo-host-theme' }, '*'
+          );
+        }
+      };
+      // Push once the iframe can receive messages (plus a short retry).
+      if (this.iframe) {
+        this.iframe.addEventListener('load', push);
+        setTimeout(push, 400);
+      }
+      // Re-sync when the host toggles its theme (attribute / class changes)…
+      try {
+        var mo = new MutationObserver(push);
+        mo.observe(document.documentElement, {
+          attributes: true,
+          attributeFilter: ['class', 'style', 'data-theme', 'data-bs-theme', 'data-color-mode', 'data-mode'],
+        });
+        if (document.body) {
+          mo.observe(document.body, { attributes: true, attributeFilter: ['class', 'style', 'data-theme'] });
+        }
+      } catch (e) {}
+      // …or when the OS preference changes (pages that follow the system).
+      if (window.matchMedia) {
+        var mql = window.matchMedia('(prefers-color-scheme: dark)');
+        if (mql.addEventListener) mql.addEventListener('change', push);
+        else if (mql.addListener) mql.addListener(push);
+      }
     },
 
     /* ── Unread badge ──────────────────────────────────────────────── */

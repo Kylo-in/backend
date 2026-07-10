@@ -124,7 +124,9 @@ class ChatbotDiscoverWebsiteView(APIView):
 
     def post(self, request, chatbot_id):
         from apps.knowledgebase.services.discovery_service import DiscoveryService
-        from apps.billing.services.gates_service import check_can_create_or_edit_chatbot
+        from apps.billing.services.gates_service import (
+            check_can_create_or_edit_chatbot, page_limit_info,
+        )
         from django.core.exceptions import PermissionDenied as DjangoPermissionDenied
 
         # Discovery rewrites the bot's knowledge source — treat it as an edit.
@@ -150,7 +152,20 @@ class ChatbotDiscoverWebsiteView(APIView):
         except UnsafeURLError as exc:
             return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
-        max_urls = int(request.data.get("max_urls", 200))
+        # Discover generously — well above any plan's page cap — so the user
+        # can SEE everything the crawler found and choose which pages to keep.
+        # Only the pages they SELECT are scraped/embedded at build time (where
+        # the plan cap is enforced), so listing extra candidate URLs is cheap.
+        DISCOVERY_HARD_CAP = 10000
+        try:
+            requested = int(request.data.get("max_urls") or DISCOVERY_HARD_CAP)
+        except (TypeError, ValueError):
+            requested = DISCOVERY_HARD_CAP
+        max_urls = max(1, min(requested, DISCOVERY_HARD_CAP))
+
+        # Plan page-quota snapshot (bot-scoped) so the response can tell the UI
+        # "found N, plan allows M" without a second round-trip.
+        cap_info = page_limit_info(account_owner(request.user), chatbot=chatbot)
 
         try:
             discovered = async_to_sync(DiscoveryService(url, max_urls=max_urls).discover)()
@@ -228,6 +243,7 @@ class ChatbotDiscoverWebsiteView(APIView):
                             "discovered": disc,
                             "total": len(disc),
                             "junk_count": sum(1 for d in disc if d["is_junk"]),
+                            "page_limit": cap_info,
                             "reused": True,
                         },
                         status=status.HTTP_200_OK,
@@ -292,12 +308,14 @@ class ChatbotDiscoverWebsiteView(APIView):
                 "discovered":          discovered,
                 "total":               len(discovered),
                 "junk_count":          sum(1 for d in discovered if d["is_junk"]),
+                "page_limit":          cap_info,
             },
             status=status.HTTP_200_OK,
         )
 
     def get(self, request, chatbot_id):
         from apps.knowledgebase.services.discovery_service import classify
+        from apps.billing.services.gates_service import page_limit_info
 
         chatbot = get_object_or_404(Chatbot, id=chatbot_id, user=request.user, is_deleted=False)
 
@@ -358,6 +376,7 @@ class ChatbotDiscoverWebsiteView(APIView):
                 "active_job_id":        str(active_job.id) if active_job else None,
                 "active_job_status":    active_job.status if active_job else None,
                 "active_job_progress":  active_job.progress_percentage if active_job else 0,
+                "page_limit":           page_limit_info(account_owner(request.user), chatbot=chatbot),
                 "sources":              sources_summary,
             },
             status=status.HTTP_200_OK,

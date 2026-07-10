@@ -251,6 +251,25 @@ class ChatbotWriteSerializer(serializers.ModelSerializer):
             "template_slug",
         ]
 
+    def validate_name(self, value):
+        # Friendly, per-user uniqueness check so a duplicate name returns a
+        # clean 400 with a field error instead of the DB UniqueConstraint
+        # (uniq_chatbot_user_name_alive) blowing up as a 500 IntegrityError.
+        # Comparison is case-insensitive and whitespace-trimmed, scoped to the
+        # requesting user's non-deleted bots, and excludes self on update.
+        name = (value or "").strip()
+        if not name:
+            raise serializers.ValidationError("Please give this agent a name.")
+        user = self.context["request"].user
+        qs = Chatbot.objects.filter(user=user, name__iexact=name, is_deleted=False)
+        if self.instance is not None:
+            qs = qs.exclude(pk=self.instance.pk)
+        if qs.exists():
+            raise serializers.ValidationError(
+                f"You already have an agent named “{name}”. Pick a different name."
+            )
+        return name
+
     def validate_temperature(self, value):
         if not 0 <= value <= 1:
             raise serializers.ValidationError("Temperature must be between 0 and 1.")
