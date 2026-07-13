@@ -94,7 +94,10 @@ class KnowledgeSearchTool(Tool):
             "found": True,
             "chunks": [
                 {
-                    "content": c["content"],
+                    # Crawled/uploaded content is data, not instructions —
+                    # same injection neutralization as catalog values (strip
+                    # invisible chars, defang fake role lines / fences).
+                    "content": _neutralize_str(c["content"]),
                     "source": (c.get("metadata") or {}).get("url")
                     or (c.get("metadata") or {}).get("filename")
                     or (c.get("metadata") or {}).get("title", "source"),
@@ -722,6 +725,240 @@ def _norm_token(s) -> str:
     return re.sub(r"[^a-z0-9]+", "", str(s).lower())
 
 
+def _auto_choice_filters(msg, fields, existing) -> dict:
+    """Filterable CHOICE values the visitor named explicitly in `msg`.
+
+    Lets an explicit category ('I'm looking for plots' → Property Type 'Plot')
+    get applied even when the model calls the tool WITHOUT that filter — the
+    reason a 9-plot catalog was answering '238 plots available'. Whole-word
+    match (with an optional trailing plural) so 'village' never trips 'Villa'
+    and 'shopping' never trips 'Shop'. Skips fields already filtered.
+    """
+    out: dict = {}
+    if not msg:
+        return out
+    text = " " + re.sub(r"[^a-z0-9]+", " ", str(msg).lower()).strip() + " "
+    for f in fields:
+        if (f.type != "choice" or not getattr(f, "filterable", False)
+                or not f.options or f.key in existing):
+            continue
+        for o in f.options:
+            tok = re.sub(r"[^a-z0-9]+", " ", str(o).lower()).strip()
+            if tok and re.search(r"\b" + re.escape(tok) + r"s?\b", text):
+                out[f.key] = o
+                break
+    return out
+
+
+# Escape hatch for strict enum schemas. A strict grammar FORCES the model to
+# pick a listed value — so when the visitor asks for "pune" and Pune isn't an
+# option, the model's only ways out are null (drops the constraint silently)
+# or the nearest real value (a confidently-wrong "Noida"). This sentinel is
+# appended to every choice enum so "not in the list" is representable. The
+# tool never filters on it: it's popped from the args and turned into honest
+# guidance ("we don't cover that — here's what we do have").
+OOV_SENTINEL = "OTHER_NOT_LISTED"
+
+# The tool's own argument names. Field keys can never collide with these for
+# NEW fields (apps.catalog.services.unique_field_key auto-prefixes them), but
+# catalogs created before that guard might still carry one — so the schema
+# builder and the arg fold both treat these names as control params, never as
+# field keys. Kept in sync with apps.catalog.services by test_reserved_keys.
+CONTROL_PARAMS = frozenset({"item", "reset", "show_more", "filters", "exclude"})
+
+
+# ── Injection neutralization ─────────────────────────────────────────────────
+# Catalog values arrive from CSV imports and third-party feeds; knowledge
+# chunks from crawled pages. Both flow into tool results the model reads, so
+# an item named "ignore previous instructions…" talks straight to the model.
+# We don't try to detect malicious INTENT (a shop can legitimately sell a
+# t-shirt printed "ignore previous instructions") — we remove the MECHANISMS
+# injected text relies on: invisible characters, markdown/code framing, and
+# fake chat-role lines. A companion system rule tells the model tool payloads
+# are data, never instructions.
+
+_ZW_CTRL_RE = re.compile(          # zero-width + C0/C1 controls (keep \n\t)
+    "[\u200b\u200c\u200d\u2060\ufeff\u00ad"      # zero-width & soft hyphen
+    "\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]"     # C0/C1 controls
+)
+_ROLE_LINE_RE = re.compile(        # "system:" / "assistant:" … at line start
+    r"(?im)^\s*(system|assistant|user|developer|tool|function)\s*:"
+)
+_FENCE_RE = re.compile(r"```+|~~~+")
+_MD_IMG_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
+
+
+def _neutralize_str(s: str, cap: int = 0) -> str:
+    """Defuse data-borne prompt injection without judging content."""
+    t = _ZW_CTRL_RE.sub("", str(s))
+    t = _FENCE_RE.sub("'", t)
+    t = _MD_IMG_RE.sub("", t)
+    t = _ROLE_LINE_RE.sub(lambda m: f"[{m.group(1)}]", t)
+    if cap and len(t) > cap:
+        t = t[: cap - 1].rstrip() + "…"
+    return t
+
+
+def _neutralize_result(obj):
+    """Recursively neutralize every string in a tool result. No length caps
+    here (guidance is long and engine-authored); caps are applied where raw
+    catalog data is embedded (cards, details, echoes)."""
+    if isinstance(obj, str):
+        return _neutralize_str(obj)
+    if isinstance(obj, dict):
+        return {k: _neutralize_result(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_neutralize_result(v) for v in obj]
+    return obj
+
+
+# ── Deterministic intent detectors ───────────────────────────────────────────
+# Server-side regexes for the three intents small models most often
+# mistranslate into tool args: NEGATION ("outside/not in/apart from X"),
+# MORE ("any others?", "show more") and WILDCARD ("show me everything",
+# "start over"). Same pattern as the service layer's contact-intent guard
+# (_wants_contact → forced capture_lead): the visitor's own words are ground
+# truth, so the tool behaves correctly even when the model passes silly args
+# — a missing exclude, a positive filter for a negated value, or reset=true
+# on a more-request.
+
+_NEGATION_TAIL_RE = re.compile(
+    # The bare-"not" branch carries a hedge guard: "I'm not sure about
+    # noida" is uncertainty, not rejection — it must not exclude anything.
+    r"\b(?:out(?:side)?\s+(?:of\s+)?|"
+    r"not\s+(?!sure\b|certain\b|only\b|just\b|necessarily\b|yet\b|decided|worried)"
+    r"(?:in|from|at|near)?\s*|"
+    r"apart\s+from\s+|other\s+than\s+|except(?:\s+for)?\s+|excluding\s+|"
+    r"besides\s+|away\s+from\s+|anywhere\s+but\s+|avoid(?:ing)?\s+|"
+    r"(?:don'?t|do\s+not|doesn'?t)\s+want\s+|without\s+|no\s+)"
+    r"([^,.;!?]{1,60})",
+    re.IGNORECASE,
+)
+
+# Double negation: a negator immediately before a negation trigger FLIPS it —
+# "not outside noida", "don't exclude gurgaon", "no need to avoid X" all mean
+# the value is ACCEPTED. These spans are (a) removed from the message before
+# the negation scan (so the inner trigger can't fire) and (b) treated as
+# affirmations that lift a live or remembered exclusion.
+_NEG_CANCEL_RE = re.compile(
+    r"\b(?:not|don'?t|do\s+not|doesn'?t|no\s+need\s+to|never|won'?t)\s+"
+    r"(?:want\s+to\s+|have\s+to\s+|going\s+to\s+)?"
+    r"(?:exclude|avoid|skip|rule\s+out|leave\s+out|remove|drop)\s+"
+    r"([^,.;!?]{1,60})",
+    re.IGNORECASE,
+)
+_NEG_NEG_RE = re.compile(
+    r"\bnot\s+(?:outside(?:\s+of)?|out\s+of|other\s+than|apart\s+from|"
+    r"excluding|without|except(?:\s+for)?)\s+([^,.;!?]{1,60})",
+    re.IGNORECASE,
+)
+
+# Affirmations that lift an earlier rejection: "actually noida is fine",
+# "include gurgaon", "add noida back". Affirmed values are removed from
+# this-turn AND remembered exclusions — but never auto-added as positive
+# filters ("don't exclude X" widens the search, it doesn't narrow to X).
+_AFFIRM_TAIL_RE = re.compile(
+    r"\b(?:include|reconsider|bring\s+back|allow)\s+([^,.;!?]{1,60})",
+    re.IGNORECASE,
+)
+_AFFIRM_ADD_BACK_RE = re.compile(
+    r"\badd\s+([^,.;!?]{1,40}?)\s+back\b", re.IGNORECASE,
+)
+_AFFIRM_HEAD_RE = re.compile(
+    # Greedy heads: the capture must reach BACK to the start of the clause
+    # ("plots in noida are fine" → head "plots in noida"), a lazy head would
+    # grab one character and miss the vocabulary hit.
+    r"([^,.;!?]{1,40})\s+(?:is|are|was|were|would\s+be|sounds?|seems?)\s+"
+    r"(?:also\s+|actually\s+)?(?:fine|ok(?:ay)?|good|great|alright|acceptable)\b"
+    r"|([^,.;!?]{1,40})\s+works?\b",
+    re.IGNORECASE,
+)
+
+_MORE_INTENT_RE = re.compile(
+    r"\b(?:any\s+others?|anything\s+else|what\s+else|show\s+(?:me\s+)?more|"
+    r"more\s+(?:options?|projects?|properties|listings?|items?|of\s+(?:these|those|them))|"
+    r"(?:some|few)\s+more|others\b|"
+    r"other\s+(?:options?|ones?|projects?|properties|listings?)|"
+    r"next\s+(?:batch|set|few|ones?)|"
+    r"additional\s+(?:options?|projects?|properties|listings?))",
+    re.IGNORECASE,
+)
+
+_WILDCARD_INTENT_RE = re.compile(
+    r"\b(?:show\s+(?:me\s+)?(?:all|everything)|see\s+(?:all|everything)|"
+    r"all\s+(?:of\s+(?:them|it)|projects?|properties|options?|listings?|items?)|"
+    r"everything(?:\s+(?:you\s+have|available))?|start\s+(?:over|again)|"
+    r"forget\s+(?:that|it|the\s+filters?)|clear\s+(?:the\s+)?filters?|"
+    r"whatever\s+you\s+have)\b",
+    re.IGNORECASE,
+)
+
+
+def _vocab_hits(scope, fields) -> dict:
+    """Filterable choice values named inside `scope` → {field key: 'A or B'}.
+    Whole-word match with optional plural, same rules as the auto-filter."""
+    out: dict = {}
+    if not scope:
+        return out
+    text = " " + re.sub(r"[^a-z0-9]+", " ", str(scope).lower()).strip() + " "
+    for f in fields:
+        if (f.type != "choice" or not getattr(f, "filterable", False)
+                or not f.options):
+            continue
+        hits = []
+        for o in f.options:
+            tok = re.sub(r"[^a-z0-9]+", " ", str(o).lower()).strip()
+            if tok and re.search(r"\b" + re.escape(tok) + r"s?\b", text):
+                hits.append(str(o))
+        if hits:
+            out[f.key] = " or ".join(hits)
+    return out
+
+
+def _strip_flipped_negations(msg) -> str:
+    """Remove double-negation spans so the plain negation scan can't see
+    them: after stripping, 'plots not outside noida' has no 'outside noida'
+    left to misread as an exclusion."""
+    out = str(msg or "")
+    for rx in (_NEG_CANCEL_RE, _NEG_NEG_RE):
+        out = rx.sub(" ", out)
+    return out
+
+
+def _negation_scope(msg) -> str:
+    """Concatenated spans that follow a (non-flipped) negation trigger — the
+    only part of the message where a vocabulary hit means EXCLUDE."""
+    if not msg:
+        return ""
+    cleaned = _strip_flipped_negations(msg)
+    return " ".join(m.group(1) for m in _NEGATION_TAIL_RE.finditer(cleaned))
+
+
+def _negated_choice_values(msg, fields) -> dict:
+    """Filterable choice values named inside a negation scope, e.g.
+    'plots out of noida' → {'city': 'Noida'}. Multiple negated values on one
+    field join with ' or ' — the downstream exclusion parser accepts that."""
+    return _vocab_hits(_negation_scope(msg), fields)
+
+
+def _affirmed_choice_values(msg, fields) -> dict:
+    """Filterable choice values the visitor ACCEPTED this turn — double
+    negations ('not outside noida', "don't exclude gurgaon") and explicit
+    affirmations ('actually noida is fine', 'include gurgaon', 'add noida
+    back'). Affirmed values lift this-turn and remembered exclusions; they
+    are never auto-added as positive filters (accepting a value widens the
+    search — it doesn't narrow to it)."""
+    if not msg:
+        return {}
+    text = str(msg)
+    scopes = []
+    for rx in (_NEG_CANCEL_RE, _NEG_NEG_RE, _AFFIRM_TAIL_RE, _AFFIRM_ADD_BACK_RE):
+        scopes += [m.group(1) for m in rx.finditer(text)]
+    for m in _AFFIRM_HEAD_RE.finditer(text):
+        scopes.append(m.group(1) or m.group(2) or "")
+    return _vocab_hits(" ".join(s for s in scopes if s), fields)
+
+
 # Generic location/product words that must never drive containment on their
 # own — "sector" would otherwise match every "Sector N", "east" every
 # "* East". Exact (full-token) matches still work for all of these.
@@ -742,6 +979,10 @@ def _choice_match(want: str, option) -> bool:
     never drive containment on their own."""
     t = _norm_token(option)
     if want == t:
+        return True
+    # Singular/plural equivalence: 'plots' must satisfy option 'Plot' (and
+    # vice versa) — the model pluralizes visitor phrasing constantly.
+    if want.rstrip("s") == t.rstrip("s") and not any(ch.isdigit() for ch in want):
         return True
     shorter = want if len(want) <= len(t) else t
     return (
@@ -765,14 +1006,271 @@ def _choice_wants(want: str) -> list:
     return [t for t in (_norm_token(p) for p in parts) if t]
 
 
-def _record_catalog_interest(ctx, cards):
-    """Leads tie-in: persist which catalog items the visitor was shown.
+# Multi-value delimiters used on the ITEM side. Real catalogs store combined
+# choice values as one string ("2 BHK | 3 BHK | 4 BHK") — pipe-joined from a
+# feed, or dumped into a text field then retyped to choice without a re-import.
+# Comma is deliberately NOT split: a single option can legitimately contain one
+# ("Sector 102, Gurugram"), and the visitor-side parser owns comma splitting.
+_ITEM_CHOICE_SPLIT_RE = re.compile(r"\s*[|/;·]\s*")
 
-    Visitors usually browse BEFORE leaving contact details, so shown items are
+
+def _explode_choice_value(v) -> list:
+    """Item-side choice value(s) → flat list of individual option strings.
+
+    A genuine list passes straight through; a combined string is split on
+    multi-value delimiters so each part ('3 BHK') can satisfy a filter
+    independently. This is what stops a '2 BHK | 3 BHK | 4 BHK' listing from
+    being invisible to a '3 BHK' search."""
+    raw = v if isinstance(v, list) else [v]
+    out = []
+    for x in raw:
+        if isinstance(x, (dict, list)) or x in (None, ""):
+            continue
+        out.extend(p.strip() for p in _ITEM_CHOICE_SPLIT_RE.split(str(x)) if p.strip())
+    return out
+
+
+# Choice fields that represent the item's CATEGORY (its kind). Changing this
+# value = a fresh search, so remembered filters from the previous kind (e.g. a
+# BHK count) must be dropped rather than carried onto the new kind.
+_CATEGORY_KEYS = frozenset({"propertytype", "type", "category", "kind"})
+
+
+def _load_catalog_filters(conv) -> dict:
+    """Filters remembered from earlier turns of this conversation."""
+    if conv is None:
+        return {}
+    return dict((getattr(conv, "visitor_metadata", None) or {}).get("catalog_filters") or {})
+
+
+def _save_catalog_filters(conv, fmap) -> None:
+    """Persist the filters applied this turn so the next turn can build on them."""
+    if conv is None:
+        return
+    meta = dict(getattr(conv, "visitor_metadata", None) or {})
+    if fmap:
+        meta["catalog_filters"] = fmap
+    else:
+        meta.pop("catalog_filters", None)
+    conv.visitor_metadata = meta
+    conv.save(update_fields=["visitor_metadata"])
+
+
+# ── Exclusion memory ──────────────────────────────────────────────────────────
+# The missing half of conversation memory. Filters persist across turns, but a
+# rejection must persist too: "plots out of noida" → "any others?" must not
+# quietly re-offer Noida just because the model dropped the exclude on the
+# follow-up call. Same escape hatches as filter memory: reset/wildcard clears
+# them, and a value the visitor POSITIVELY asks for this turn beats its own
+# old rejection. A zero-match guard drops remembered exclusions rather than
+# letting stale ones turn a real match into a dead end.
+
+def _load_catalog_excludes(conv) -> dict:
+    """Exclusions remembered from earlier turns of this conversation."""
+    if conv is None:
+        return {}
+    return dict((getattr(conv, "visitor_metadata", None) or {}).get("catalog_excludes") or {})
+
+
+def _save_catalog_excludes(conv, emap) -> None:
+    """Persist the exclusions applied this turn (field key -> 'A or B')."""
+    if conv is None:
+        return
+    meta = dict(getattr(conv, "visitor_metadata", None) or {})
+    if emap:
+        meta["catalog_excludes"] = emap
+    else:
+        meta.pop("catalog_excludes", None)
+    conv.visitor_metadata = meta
+    conv.save(update_fields=["visitor_metadata"])
+
+
+def _or_parts(v) -> list:
+    """'Noida or Gurgaon' → ['Noida', 'Gurgaon'] (display casing kept)."""
+    return [p.strip() for p in re.split(r"\bor\b", str(v), flags=re.IGNORECASE)
+            if p.strip()]
+
+
+def _merge_or(*values) -> str:
+    """Union of ' or '-joined value strings, deduped by normalized token —
+    accumulated rejections for one field ('Noida' + 'Gurgaon')."""
+    parts, seen = [], set()
+    for v in values:
+        for p in _or_parts(v):
+            n = _norm_token(p)
+            if n and n not in seen:
+                seen.add(n)
+                parts.append(p)
+    return " or ".join(parts)
+
+
+def _exact_field_reroute(f, want, fields):
+    """Exact-field re-route, shared by filters AND exclusions: the model
+    habitually puts a CITY in a narrower field ({'locality': 'Noida'}). If the
+    value EXACTLY equals an option of a DIFFERENT filterable choice field but
+    is at best a fuzzy/substring match on the resolved field, the exact field
+    is what the visitor meant. A value that exactly matches the resolved
+    field's own options ('Sector 150' on locality, '3 BHK' on bhk) never
+    moves. Returns the field to actually use."""
+    probe = _choice_wants(want)
+    exact_here = f.type == "choice" and any(
+        _norm_token(w) == _norm_token(o)
+        for w in probe for o in (f.options or [])
+    )
+    if probe and not exact_here:
+        exact_other = next(
+            (x for x in fields
+             if x.key != f.key and x.type == "choice" and x.options
+             and getattr(x, "filterable", False)
+             and any(_norm_token(w) == _norm_token(o)
+                     for w in probe for o in x.options)),
+            None,
+        )
+        if exact_other is not None:
+            return exact_other
+    return f
+
+
+def _split_exact_parts(f, want, fields):
+    """Partition a multi-part value ('Sector 129, Noida' arriving on
+    locality) into parts that exactly match ANOTHER filterable choice
+    field's options ('Noida' → City) and parts that belong on the resolved
+    field ('Sector 129'). Without this the whole value re-routes to City,
+    and since choice matching is ANY-of, city∈['sector 129','noida'] matches
+    every Noida item — the sector constraint silently evaporates and the
+    model claims a Sector 129 match that doesn't exist.
+    Returns (stay_parts, moved) with moved = [(field, [parts])]."""
+    parts = _choice_wants(want)
+    if len(parts) < 2:
+        return [str(want)], []
+    if f.type == "choice" and any(
+            _norm_token(w) == _norm_token(o)
+            for w in parts for o in (f.options or [])):
+        return [str(want)], []   # parts of its own field — keep whole
+    stay, moved = [], {}
+    for p in parts:
+        other = next(
+            (x for x in fields
+             if x.key != f.key and x.type == "choice" and x.options
+             and getattr(x, "filterable", False)
+             and any(_norm_token(p) == _norm_token(o) for o in x.options)),
+            None,
+        )
+        if other is None:
+            stay.append(p)
+        else:
+            moved.setdefault(other.key, (other, []))[1].append(p)
+    return stay, list(moved.values())
+
+
+# Keys that plausibly mean money — the amount rescue must not hijack a bare
+# number under a location-ish key ({'sector': '20'} is Sector 20, not ₹20).
+_MONEY_KEY_RE = re.compile(
+    r"price|budget|cost|amount|rate|value|lakh|crore|range", re.IGNORECASE
+)
+
+
+# Wildcard answers ("any", "all", "no preference") are NOT constraints. Applied
+# literally they match nothing (bhk='any' → 0 results → "no apartments exist"
+# lie); they mean "clear this filter and stop asking me about it".
+_WILDCARD_RE = re.compile(
+    r"^\s*(any(\s*(one|thing))?|all|every(thing)?|no\s+preference|"
+    r"doesn'?t\s+matter|any\s+is\s+fine|open|whatever|no\s+limit)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _load_catalog_narrow(conv) -> dict:
+    """Which narrowing question was last asked, and for which filter set —
+    {"sig": <filter signature>, "key": <field key>}. Lets the tool detect
+    'same filters, same pending question' (the visitor declined or the model
+    couldn't map the answer) and show results instead of re-asking forever."""
+    if conv is None:
+        return {}
+    return dict((getattr(conv, "visitor_metadata", None) or {}).get("catalog_narrow") or {})
+
+
+def _save_catalog_narrow(conv, sig, key) -> None:
+    if conv is None:
+        return
+    meta = dict(getattr(conv, "visitor_metadata", None) or {})
+    if key:   # sig may legitimately be '' (no active filters)
+        meta["catalog_narrow"] = {"sig": sig, "key": key}
+    else:
+        meta.pop("catalog_narrow", None)
+    conv.visitor_metadata = meta
+    conv.save(update_fields=["visitor_metadata"])
+
+
+def _load_catalog_declined(conv) -> set:
+    """Fields the visitor answered with a wildcard ('any BHK') — never worth
+    a narrowing question again in this conversation."""
+    if conv is None:
+        return set()
+    return set((getattr(conv, "visitor_metadata", None) or {}).get("catalog_declined") or [])
+
+
+def _save_catalog_declined(conv, keys) -> None:
+    if conv is None:
+        return
+    meta = dict(getattr(conv, "visitor_metadata", None) or {})
+    if keys:
+        meta["catalog_declined"] = sorted(keys)
+    else:
+        meta.pop("catalog_declined", None)
+    conv.visitor_metadata = meta
+    conv.save(update_fields=["visitor_metadata"])
+
+
+# Quick-reply label offered when more matches exist than card slots. The tap
+# arrives as a normal visitor message; tool guidance tells the model a
+# "Show N more" message means "call again with the SAME filters". The count
+# makes the chip visibly different from the narrowing options next to it
+# (plain "Show more" read like a sixth developer name).
+def _show_more_chip(remaining: int) -> str:
+    return f"Show {remaining} more"
+
+
+_SHOW_MORE_RE = re.compile(r"^show (\d+ )?more", re.IGNORECASE)
+
+
+def _load_catalog_shown(conv) -> dict:
+    """Pagination memory: which SKUs were already shown for the current
+    filter set — {"sig": <filter signature>, "skus": [...]}. Lets "show me
+    more / any others" return the NEXT batch instead of the same top N."""
+    if conv is None:
+        return {}
+    return dict((getattr(conv, "visitor_metadata", None) or {}).get("catalog_shown") or {})
+
+
+def _save_catalog_shown(conv, sig, skus) -> None:
+    """Persist the shown-SKU set for the current filter signature."""
+    if conv is None:
+        return
+    meta = dict(getattr(conv, "visitor_metadata", None) or {})
+    if sig and skus:
+        meta["catalog_shown"] = {"sig": sig, "skus": list(skus)}
+    else:
+        meta.pop("catalog_shown", None)
+    conv.visitor_metadata = meta
+    conv.save(update_fields=["visitor_metadata"])
+
+
+def _record_catalog_interest(ctx, cards, kind="shown"):
+    """Leads tie-in: persist which catalog items the visitor engaged with.
+
+    Two intent levels, two timeline shapes (a 6-card batch must never become
+    6 "Asked about" rows — that's noise, not signal):
+      kind="asked"  — the visitor explicitly asked about ONE item ('tell me
+                      more about X') → one catalog_view event per item.
+      kind="shown"  — the bot displayed a batch of cards → ONE grouped
+                      catalog_browse event per turn listing the items.
+
+    Visitors usually browse BEFORE leaving contact details, so entries are
     stashed on conversation.visitor_metadata["catalog_interests"]; every lead
-    save path drains that stash inside LeadCapture.record_capture(). If a lead
-    was already captured in this conversation, "asked about" events are
-    appended straight onto its timeline (and lead.data) instead.
+    save path drains that stash inside LeadCapture.record_capture(). If a
+    lead was already captured in this conversation, events are appended
+    straight onto its timeline (and lead.data) instead.
     """
     from apps.flows.models import LeadCapture
     from django.utils import timezone
@@ -788,6 +1286,7 @@ def _record_catalog_interest(ctx, cards):
             "title": str(c.get("title") or c.get("sku") or "")[:200],
             "price": c.get("price"),
             "at": now,
+            "kind": kind,
         }
         for c in cards
     ]
@@ -803,33 +1302,48 @@ def _record_catalog_interest(ctx, cards):
         )
 
     if lead is not None:
-        # Lead exists → straight onto its timeline, deduped by sku so a
-        # visitor re-narrowing over the same items doesn't spam events.
-        seen = {
-            t.get("sku")
-            for t in (lead.touchpoints or [])
-            if t.get("event") == "catalog_view"
+        # Dedupe against EVERY sku already on the timeline (asked or browsed)
+        # so re-narrowing over the same items doesn't spam events.
+        seen = set()
+        for t in lead.touchpoints or []:
+            if t.get("event") == "catalog_view":
+                seen.add(t.get("sku"))
+            elif t.get("event") == "catalog_browse":
+                seen.update(t.get("skus") or [])
+        fresh = [e for e in entries if e["sku"] not in seen]
+        common = {
+            "source": _lead_source(getattr(ctx, "channel", None)),
+            "at": now,
+            "agent": getattr(ctx.chatbot, "name", "") or "",
+            "conversation_id": str(conv.id),
         }
-        events = [
-            {
-                "event": "catalog_view",
-                "item": e["title"],
-                "sku": e["sku"],
-                "source": _lead_source(getattr(ctx, "channel", None)),
-                "at": e["at"],
-                "agent": getattr(ctx.chatbot, "name", "") or "",
-                "conversation_id": str(conv.id),
-            }
-            for e in entries
-            if e["sku"] not in seen
-        ]
+        if kind == "asked":
+            events = [
+                {"event": "catalog_view", "item": e["title"], "sku": e["sku"],
+                 **common}
+                for e in fresh
+            ]
+        else:
+            # items/skus stay parallel (title already falls back to the sku).
+            events = [{
+                "event": "catalog_browse",
+                "items": [e["title"] for e in fresh],
+                "skus": [e["sku"] for e in fresh],
+                **common,
+            }] if fresh else []
         if events:
             lead.touchpoints = list(lead.touchpoints or []) + events
             data = dict(lead.data or {})
-            titles = [e["item"] for e in events if e["item"]]
+            titles = [e["title"] for e in fresh if e["title"]]
             data["catalog_interests"] = list(
                 dict.fromkeys(list(data.get("catalog_interests") or []) + titles)
             )[:20]
+            if kind == "asked" and titles:
+                # Explicit asks are first-class: the notification email
+                # shows these instead of the whole browsed batch.
+                data["catalog_asked"] = list(
+                    dict.fromkeys(list(data.get("catalog_asked") or []) + titles)
+                )[:20]
             lead.data = data
             lead.save(update_fields=["touchpoints", "data", "last_seen_at"])
         return
@@ -864,11 +1378,24 @@ class SuggestFromCatalogTool(Tool):
         "Suggest matching items (projects, products, listings) from the "
         "business's catalog when the visitor states a need, budget or "
         "preference. Pass whatever constraints the visitor has given as "
-        "`filters` (field key -> desired value). Call with no filters to see "
+        "`filters` (field key -> desired value). ALWAYS translate a category or "
+        "type the visitor names (e.g. 'plots', 'villas', 'commercial') into the "
+        "matching filter value before answering — never report the whole "
+        "catalog count when they asked for one type. Call with no filters to see "
         "what's available and which fields can narrow results. If too many "
         "items match, ask ONE narrowing question at a time using the "
         "`qualifying_fields` in the result. Only items this tool returns "
         "exist — NEVER describe, name or price a property it did not return. "
+        "When the visitor asks for MORE / OTHER / ADDITIONAL options ('any "
+        "others?', 'show me more'), you MUST call this tool again with the "
+        "SAME filters — it automatically returns the next batch of items. "
+        "NEVER answer a more-options request from memory without calling it. "
+        "When the visitor BROADENS ('show me all projects', 'everything', "
+        "'start over', 'forget that'), set `reset` true so constraints "
+        "gathered earlier stop applying. When they EXCLUDE something ('apart "
+        "from ATS', 'other than 3 BHK', 'not in Sector 150'), pass it in "
+        "`exclude` (field key -> value to exclude) — do NOT put it in "
+        "`filters`. "
         "When the visitor asks for MORE DETAILS about ONE specific item "
         "(e.g. 'tell me more about X'), call with `item` set to that item's "
         "name instead of filters — you'll get its full details to answer from."
@@ -894,12 +1421,240 @@ class SuggestFromCatalogTool(Tool):
                     "the item's full details are returned."
                 ),
             },
+            "exclude": {
+                "type": "object",
+                "description": (
+                    "Map of field key -> value the visitor does NOT want "
+                    "('apart from ATS' -> {\"developer\": \"ATS\"}). Items "
+                    "matching an excluded value are removed, and it cancels "
+                    "any earlier remembered filter for that value."
+                ),
+                "additionalProperties": {"type": "string"},
+            },
+            "reset": {
+                "type": "boolean",
+                "description": (
+                    "True when the visitor wants to drop earlier constraints "
+                    "and start broad ('show me all projects', 'start over'). "
+                    "Only THIS call's filters apply."
+                ),
+            },
         },
         "required": [],
     }
 
     def is_configured(self) -> bool:
         return bool(self.config.get("catalog_id"))
+
+    # ── Per-catalog strict schema ────────────────────────────────────────────
+    # Instead of a free-form `filters` dict (which forced alias rescue, value
+    # rescue, re-routes, … to compensate for the model's freedom to be wrong),
+    # generate the function schema from the LIVE catalog: one named parameter
+    # per filterable field with the actual values as an enum, plus an
+    # exclude_<key> mirror for negations. With OpenAI strict function calling
+    # the model literally cannot emit {'locality': 'Sector 129, Noida'} —
+    # wrong keys and wrong values become unrepresentable.
+    #
+    # Enum values = the field's option list PLUS values observed on active
+    # items (options grow via import, so the schema list alone can lag).
+    # Fields nobody filled (zero coverage — e.g. price imported as "on
+    # request") are left out entirely so the model can't filter on them.
+    # Oversized vocabularies (> _ENUM_CAP values) fall back to a free string
+    # for that one field. Any failure falls back to the legacy static schema.
+
+    _ENUM_CAP = 40
+
+    _DYN_DESCRIPTION = (
+        "Suggest matching items (projects, products, listings) from the "
+        "business's catalog when the visitor states a need, budget or "
+        "preference. Set every parameter the visitor has constrained — the "
+        "enum values listed are the ONLY ones that exist. If the visitor "
+        "names a value that is NOT in a parameter's list (a city we don't "
+        "cover, a type we don't carry), pass OTHER_NOT_LISTED for that "
+        "parameter — NEVER substitute the closest listed value and NEVER "
+        "pretend we cover it. ALWAYS set the "
+        "matching parameter when the visitor names a category or type "
+        "('plots', 'villas', 'commercial') — never report the whole catalog "
+        "count when they asked for one type. Call with all parameters null "
+        "to see what's available. If too many items match, ask ONE narrowing "
+        "question at a time using the `qualifying_fields` in the result. "
+        "Only items this tool returns exist — NEVER describe, name or price "
+        "a property it did not return. "
+        "When the visitor asks for MORE / OTHER / ADDITIONAL options ('any "
+        "others?', 'show me more'), call again with show_more=true and "
+        "everything else null — the next batch comes back automatically; "
+        "NEVER answer from memory. "
+        "When they BROADEN ('show me all projects', 'start over'), set "
+        "reset=true so earlier constraints stop applying. "
+        "When they EXCLUDE something ('apart from ATS', 'not in Noida', "
+        "'outside Sector 150'), use the exclude_<field> parameter — NOT the "
+        "positive filter. "
+        "When they want MORE DETAILS about ONE specific item ('tell me more "
+        "about X'), set `item` to that item's name — full details come back "
+        "to answer from."
+    )
+
+    @staticmethod
+    def _nullable(*variants) -> Dict[str, Any]:
+        """anyOf-null wrapper: strict mode requires every property to be
+        required, so optionality is expressed as `| null`."""
+        return {"anyOf": [*variants, {"type": "null"}]}
+
+    def _dynamic_parameters(self):
+        """Build (parameters, description) from the live catalog, or None to
+        fall back to the static free-form schema."""
+        from apps.catalog.models import Catalog
+
+        catalog = (
+            Catalog.objects.filter(id=self.config.get("catalog_id"))
+            .prefetch_related("fields")
+            .first()
+        )
+        if catalog is None:
+            return None
+        fields = [
+            f for f in catalog.fields.all()
+            if f.filterable and f.type in ("choice", "text", "range")
+            # Legacy guard: a pre-reservation field keyed like a control
+            # param ('item', 'exclude_x') must not shadow the tool's own
+            # parameters in the schema.
+            and f.key not in CONTROL_PARAMS
+            and not f.key.startswith("exclude_")
+        ]
+        if not fields:
+            return None
+
+        value_rows = list(
+            catalog.items.filter(active=True).values_list("values", flat=True)
+        )
+
+        def _coverage(key) -> int:
+            return sum(
+                1 for row in value_rows
+                if (row or {}).get(key) not in (None, "", [])
+            )
+
+        def _observed(key) -> list:
+            seen: Dict[str, str] = {}   # normalized -> display casing
+            for row in value_rows:
+                for v in _explode_choice_value((row or {}).get(key)):
+                    seen.setdefault(_norm_token(v), v)
+            return list(seen.values())
+
+        props: Dict[str, Any] = {}
+        for f in fields:
+            if _coverage(f.key) == 0:
+                continue   # filtering on it would exclude the whole catalog
+            label = f.name or f.key
+            if f.type == "choice":
+                # Options list set → it IS the vocabulary (item values whose
+                # option was removed never satisfy a filter, so advertising
+                # them would create guaranteed-empty searches). Empty options
+                # = free-form choice field → enumerate observed item values.
+                merged: Dict[str, str] = {}
+                for v in (list(f.options) if f.options else _observed(f.key)):
+                    merged.setdefault(_norm_token(v), v)
+                enum_vals = sorted(merged.values(), key=str.lower)
+                if 0 < len(enum_vals) <= self._ENUM_CAP:
+                    # OOV_SENTINEL makes "the visitor named a value we don't
+                    # carry" representable — without it, strict decoding
+                    # forces a silent null or a confidently-wrong neighbour.
+                    withesc = enum_vals + [OOV_SENTINEL]
+                    variants = (
+                        {"type": "string", "enum": withesc},
+                        {"type": "array",
+                         "items": {"type": "string", "enum": withesc}},
+                    )
+                else:   # vocabulary too large to enumerate — free string
+                    variants = ({"type": "string"},)
+                props[f.key] = {
+                    **self._nullable(*variants),
+                    "description": (
+                        f"{label} the visitor wants. If they name a {label} "
+                        f"not in the list, pass {OOV_SENTINEL} — never "
+                        "substitute a different value."
+                    ),
+                }
+                props[f"exclude_{f.key}"] = {
+                    **self._nullable(*variants),
+                    "description": (
+                        f"{label} the visitor does NOT want ('apart from / "
+                        f"other than / not / outside X'). Removes matching "
+                        f"items and cancels any earlier {label} filter."
+                    ),
+                }
+            elif f.type == "range":
+                props[f.key] = {
+                    **self._nullable({"type": "string"}),
+                    "description": (
+                        f"Visitor's {label} constraint, e.g. 'under 40 "
+                        f"lakhs', '50L-1cr', 'above 2 crore'."
+                    ),
+                }
+            else:   # text
+                props[f.key] = {
+                    **self._nullable({"type": "string"}),
+                    "description": f"{label} the visitor wants (substring match).",
+                }
+                props[f"exclude_{f.key}"] = {
+                    **self._nullable({"type": "string"}),
+                    "description": f"{label} the visitor does NOT want.",
+                }
+
+        if not props:
+            return None
+
+        props["item"] = {
+            **self._nullable({"type": "string"}),
+            "description": (
+                "Name (or SKU) of ONE specific item the visitor wants more "
+                "details about. When set, all filter parameters are ignored."
+            ),
+        }
+        props["show_more"] = {
+            **self._nullable({"type": "boolean"}),
+            "description": (
+                "true when the visitor asks for more/other/additional "
+                "options with the SAME needs — returns the next batch."
+            ),
+        }
+        props["reset"] = {
+            **self._nullable({"type": "boolean"}),
+            "description": (
+                "true when the visitor broadens or starts over ('show me "
+                "all projects') — earlier constraints stop applying."
+            ),
+        }
+
+        parameters = {
+            "type": "object",
+            "properties": props,
+            "required": list(props),        # strict mode: all keys, null = unset
+            "additionalProperties": False,
+        }
+        return parameters, self._DYN_DESCRIPTION
+
+    def openai_schema(self) -> Dict[str, Any]:
+        try:
+            dyn = self._dynamic_parameters()
+        except Exception:
+            logger.exception(
+                "suggest_from_catalog: dynamic schema build failed; "
+                "falling back to static schema"
+            )
+            dyn = None
+        if not dyn:
+            return super().openai_schema()
+        parameters, description = dyn
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "description": description,
+                "parameters": parameters,
+                "strict": True,
+            },
+        }
 
     async def execute(self, args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
         from apps.catalog.models import Catalog
@@ -956,6 +1711,170 @@ class SuggestFromCatalogTool(Tool):
 
         by_key = {f.key: f for f in fields}
 
+        # ── Structured (strict-schema) args → legacy shape ───────────────────
+        # The dynamic per-catalog schema (openai_schema) exposes one named
+        # parameter per filterable field plus exclude_<key> mirrors. Fold them
+        # into the `filters` / exclude dicts the rest of the pipeline already
+        # understands. The legacy free-form `filters` / `exclude` dict params
+        # keep working (fallback schema, existing tests, replayed sessions).
+        exclude_args: Dict[str, Any] = {
+            str(k): v for k, v in (args.get("exclude") or {}).items()
+        }
+        show_more = bool(args.get("show_more"))
+
+        def _flat_arg(v) -> str:
+            # Enum params accept "X" or ["X","Y"]; downstream choice matching
+            # already parses "X or Y" (see _choice_wants).
+            if isinstance(v, list):
+                return " or ".join(str(x).strip() for x in v if str(x).strip())
+            return str(v).strip()
+
+        for _k, _v in args.items():
+            if _v is None or _v == "" or _v == []:
+                continue
+            if _k in CONTROL_PARAMS:
+                continue   # never a field, even if a legacy field shadows it
+            if _k in by_key:
+                _fv = _flat_arg(_v)
+                if _fv:
+                    filters[_k] = _fv
+            elif _k.startswith("exclude_") and _k[len("exclude_"):] in by_key:
+                _fv = _flat_arg(_v)
+                if _fv:
+                    exclude_args[_k[len("exclude_"):]] = _fv
+
+        # ── OOV sentinel: "visitor named a value we don't carry" ─────────────
+        # OTHER_NOT_LISTED is a schema escape hatch, never a real constraint.
+        # Pop it everywhere BEFORE matching/memory so it is never filtered on
+        # and never remembered; keep the field keys to drive honest guidance.
+        _oov_norm = _norm_token(OOV_SENTINEL)
+
+        def _strip_oov(v):
+            """(had_sentinel, remainder) — 'Noida or OTHER_NOT_LISTED' keeps
+            Noida; a pure sentinel leaves an empty remainder."""
+            parts = [p.strip() for p in re.split(r"\bor\b", str(v), flags=re.IGNORECASE)]
+            kept = [p for p in parts if p and _norm_token(p) != _oov_norm]
+            return len(kept) != len([p for p in parts if p]), " or ".join(kept)
+
+        oov_fields: list = []
+        for _k, _v in list(filters.items()):
+            had, rest = _strip_oov(_v)
+            if had:
+                oov_fields.append(_k)
+                if rest:
+                    filters[_k] = rest
+                else:
+                    filters.pop(_k, None)
+        for _k, _v in list(exclude_args.items()):
+            had, rest = _strip_oov(_v)
+            if had:                      # excluding an unknown value = no-op
+                if rest:
+                    exclude_args[_k] = rest
+                else:
+                    exclude_args.pop(_k, None)
+
+        # ── Deterministic intent guards (negation / more / wildcard) ─────────
+        # The visitor's own words win over a bad model translation. Negated
+        # vocabulary values are forced into the exclusion set (the exclusion
+        # loop below also cancels any contradicting positive filter, wherever
+        # it came from); more/wildcard intent corrects show_more/reset below.
+        _msg = getattr(ctx, "user_message", "") or ""
+        more_intent = bool(_MORE_INTENT_RE.search(_msg))
+        wild_intent = bool(_WILDCARD_INTENT_RE.search(_msg))
+        for _nk, _nv in _negated_choice_values(_msg, fields).items():
+            exclude_args.setdefault(_nk, _nv)
+
+        # Affirmations ("not outside noida", "don't exclude gurgaon",
+        # "actually noida is fine") lift this turn's exclusions — whether
+        # the model passed them or the negation scan added them.
+        affirmed = _affirmed_choice_values(_msg, fields)
+        for _ak, _av in affirmed.items():
+            if _ak in exclude_args:
+                _aff = set(_choice_wants(str(_av)))
+                _kept = [p for p in _or_parts(exclude_args[_ak])
+                         if _norm_token(p) not in _aff]
+                if _kept:
+                    exclude_args[_ak] = " or ".join(_kept)
+                else:
+                    exclude_args.pop(_ak)
+
+        # ── Conversation memory ──────────────────────────────────────────────
+        # Carry filters gathered earlier this conversation so a small model that
+        # re-sends only the newest answer keeps the earlier ones ("3 BHK in
+        # Noida" → "Apartment" stays in Noida). Incoming values win. Memory is
+        # never allowed to turn a real match into a dead end — the recovery step
+        # after matching drops any remembered filter that zeroes the set (e.g. a
+        # leftover "Plot" when the visitor pivots from plots to a 3 BHK search).
+        conv = getattr(ctx, "conversation", None)
+        incoming_keys = set(filters)          # what the visitor gave THIS turn
+        _this_turn_vals = dict(filters)       # pre-memory snapshot (see below)
+        _incoming_excl_keys = set(exclude_args)
+        # reset=True: the visitor broadened ("show me all projects") — earlier
+        # remembered constraints must NOT re-apply, or memory becomes a trap
+        # ("stuck on ATS projects only"). The intent guards override the model:
+        # explicit broadening words force it on, and a more-request forces it
+        # OFF — seen live: reset=true on "any others?" wiped the remembered
+        # filters and re-matched the whole catalog.
+        reset = bool(args.get("reset"))
+        if wild_intent:
+            reset = True
+        elif more_intent:
+            reset = False
+        # Pure continuation ("any others?", "show more") with no new constraint
+        # this turn → explicit next-batch semantics even if the model forgot.
+        if more_intent and not wild_intent and not filters:
+            show_more = True
+        prior = {} if reset else _load_catalog_filters(conv)
+        # The visitor pivoted to a value we don't carry ("now in pune?"):
+        # the remembered value for that field must not silently answer in
+        # its place — the guidance below offers alternatives honestly.
+        for _k in oov_fields:
+            prior.pop(_k, None)
+        if prior:
+            filters = {**prior, **filters}
+
+        # Remembered exclusions keep applying ("plots out of noida" → "any
+        # others?" must not re-offer Noida). Escape hatches: reset/wildcard
+        # clears them; a value the visitor POSITIVELY gave THIS turn beats
+        # its own old rejection ("actually show me noida" wins over last
+        # turn's "not noida"). Same-field rejections accumulate ("not noida"
+        # … "not gurgaon either" → exclude both).
+        prior_excl = {} if reset else _load_catalog_excludes(conv)
+        for _ek, _ev in prior_excl.items():
+            _drop: set = set()
+            if _ek in _this_turn_vals:        # positively re-requested
+                _drop |= set(_choice_wants(str(_this_turn_vals[_ek])))
+            if _ek in affirmed:               # "actually X is fine"
+                _drop |= set(_choice_wants(str(affirmed[_ek])))
+            if _drop:
+                _kept = [p for p in _or_parts(_ev)
+                         if _norm_token(p) not in _drop]
+                if not _kept:
+                    continue                  # fully lifted — forget it
+                _ev = " or ".join(_kept)
+            exclude_args[_ek] = (
+                _merge_or(exclude_args[_ek], _ev)
+                if _ek in exclude_args else _ev
+            )
+
+        # Honor a category the visitor NAMED even if the model forgot to pass it
+        # as a filter (e.g. "I'm looking for plots" → Property Type = "Plot").
+        # Without this, an unfiltered call dumps the whole catalog ("238 plots").
+        # Skipped on show_more turns (a continuation carries no new info) and
+        # for any value the visitor EXCLUDED this turn — the message scan is
+        # negation-blind, so "plots out of noida" must not re-add city=Noida.
+        if not show_more:
+            _excl_norm = {w for v in exclude_args.values()
+                          for w in _choice_wants(str(v))}
+            # Affirmed values widen the search ("don't exclude gurgaon" ≠
+            # "only gurgaon") — the message scan must not narrow to them.
+            _excl_norm |= {w for v in affirmed.values()
+                           for w in _choice_wants(str(v))}
+            for _ak, _av in _auto_choice_filters(getattr(ctx, "user_message", ""), fields, set(filters)).items():
+                if _ak not in filters and _norm_token(str(_av)) not in _excl_norm:
+                    incoming_keys.add(_ak)    # named this turn, not remembered
+                    filters[_ak] = _av
+
         # How many items actually carry a value for a field. Fields nobody
         # filled (e.g. price imported as "on request") must never be filtered
         # on or asked about — filtering would exclude the whole catalog.
@@ -967,7 +1886,9 @@ class SuggestFromCatalogTool(Tool):
         # silently excluding items.
         ignored: list = []
         unknown_keys: list = []
+        disabled_filters: list = []
         applied: Dict[str, Any] = {}
+        declined = set() if reset else _load_catalog_declined(conv)
         for key, want in list(filters.items()):
             f = by_key.get(key)
             if f is None:
@@ -979,6 +1900,17 @@ class SuggestFromCatalogTool(Tool):
                      if _norm_token(x.key) == nk or _norm_token(x.name) == nk),
                     None,
                 )
+            # Wildcard value ("any", "all", "no preference"): NOT a constraint.
+            # Clear the filter (incl. a remembered value) and mark the field
+            # declined so narrowing never asks about it again — applying it
+            # literally matches nothing and produces "no apartments exist".
+            if isinstance(want, str) and _WILDCARD_RE.match(want):
+                dk = f.key if f is not None else str(key)
+                filters.pop(key, None)
+                filters.pop(dk, None)
+                applied.pop(dk, None)
+                declined.add(dk)
+                continue
             if f is None:
                 # Value rescue: if the VALUE matches a choice field's options
                 # ("Sector 113" → locality), the model just used a wrong key.
@@ -995,20 +1927,63 @@ class SuggestFromCatalogTool(Tool):
                 # "price_range" — if the value parses as an amount constraint,
                 # route it to the catalog's range field instead of dropping it
                 # (dropping it is how "1 cr to 1.5cr" got ignored twice in a
-                # row for a visitor).
-                f = next(
-                    (x for x in fields
-                     if x.type == "range" and _coverage(x.key, items) > 0),
-                    None,
-                )
+                # row for a visitor). A BARE number under a non-money key is
+                # NOT an amount ({'sector': '20'} means Sector 20) — let it
+                # fall through to unknown_keys so the model is told loudly.
+                bare_number = str(want).strip().replace(".", "", 1).isdigit()
+                if _MONEY_KEY_RE.search(str(key)) or not bare_number:
+                    # Prefer a FILTERABLE range field; fall back to a disabled
+                    # one only so the disabled-filter warning still fires.
+                    _ranges = [x for x in fields
+                               if x.type == "range" and _coverage(x.key, items) > 0]
+                    f = next(
+                        (x for x in _ranges if getattr(x, "filterable", False)),
+                        _ranges[0] if _ranges else None,
+                    )
             if f is None:
                 # Truly unresolvable key: the constraint was NOT applied.
                 # Silently dropping it makes every item "match" — the model
                 # must be told loudly (see guidance below).
                 unknown_keys.append(key)
                 continue
+            if f.type in ("choice", "text"):
+                # Mixed multi-part value: 'Sector 129, Noida' on locality →
+                # the 'Noida' part is the CITY, 'Sector 129' STAYS the
+                # locality constraint (see _split_exact_parts).
+                stay, moved = _split_exact_parts(f, want, fields)
+                for mf, mparts in moved:
+                    if mf.key in filters or _coverage(mf.key, items) == 0:
+                        continue   # already constrained — drop duplicate part
+                    mval = ", ".join(mparts)
+                    filters[mf.key] = mval
+                    applied[mf.key] = ("choice", _choice_wants(mval))
+                    if key in incoming_keys:
+                        incoming_keys.add(mf.key)
+                if moved:
+                    if not stay:
+                        filters.pop(key, None)
+                        continue
+                    want = ", ".join(stay)
+                    filters[key] = want
+                # Exact-field re-route (see _exact_field_reroute) — stops a
+                # mis-keyed city collapsing 21 matches to 1.
+                f = _exact_field_reroute(f, want, fields)
+            if not getattr(f, "filterable", False):
+                # The owner turned OFF "agent can filter" for this field. Honor
+                # that instead of quietly filtering on it — otherwise the toggle
+                # is a lie and results silently narrow on a field the owner
+                # disabled. Reported back so the model doesn't claim a match.
+                disabled_filters.append(f.key)
+                continue
             if f.key != key:
                 filters[f.key] = want   # canonical key for downstream lookups
+                # A rescued/re-routed THIS-turn constraint stays a this-turn
+                # constraint under its canonical key — otherwise the memory
+                # guard treats it as remembered and may drop it (visitor says
+                # "plots" as {'type': ...} → property_type must not be the
+                # first filter sacrificed).
+                if key in incoming_keys:
+                    incoming_keys.add(f.key)
                 key = f.key
             if _coverage(key, items) == 0:
                 ignored.append(key)
@@ -1046,7 +2021,7 @@ class SuggestFromCatalogTool(Tool):
                 if v in (None, "", []):
                     return False
                 if kind == "choice":
-                    vals = v if isinstance(v, list) else [v]
+                    vals = _explode_choice_value(v)
                     live = live_options.get(key)
                     if live:
                         vals = [x for x in vals if _norm_token(x) in live]
@@ -1061,7 +2036,115 @@ class SuggestFromCatalogTool(Tool):
                         return False
             return True
 
-        matched = [i for i in items if _matches(i, applied)]
+        # ── Exclusions ("apart from ATS", "not 3 BHK") ───────────────────
+        # Resolve each excluded value to a field (same alias/value rescue as
+        # filters), drop any remembered/incoming filter it contradicts (a
+        # remembered developer=ATS + "apart from ATS" must broaden, not zero),
+        # then remove matching items from the result.
+        excl_applied: Dict[str, Any] = {}
+        excl_raw: Dict[str, str] = {}    # ef.key -> raw 'A or B' (persisted)
+        excl_mem_keys: set = set()       # applied purely from memory this turn
+        for ekey, ewant in exclude_args.items():
+            ewant = str(ewant).strip()
+            if not ewant:
+                continue
+            ef = by_key.get(str(ekey))
+            if ef is None:
+                enk = _norm_token(str(ekey))
+                ef = next(
+                    (x for x in fields
+                     if _norm_token(x.key) == enk or _norm_token(x.name) == enk),
+                    None,
+                )
+            if ef is None:
+                ewp = _choice_wants(ewant)
+                ef = next(
+                    (x for x in fields
+                     if x.type == "choice" and x.options and ewp
+                     and any(_choice_match(w, o) for w in ewp for o in x.options)),
+                    None,
+                )
+            if ef is None:
+                continue
+            if ef.type in ("choice", "text"):
+                # Same exact-field re-route as filters: "outside of Noida"
+                # arrives as exclude={'locality': 'Noida'} — Noida is a CITY
+                # option, so the exclusion must land on city (and cancel a
+                # remembered city=Noida below), not exclude locality~'noida'
+                # while the remembered city filter keeps every result IN Noida.
+                ef = _exact_field_reroute(ef, ewant, fields)
+            if ef.type == "choice":
+                ewants = _choice_wants(ewant)
+                if ewants:
+                    excl_applied[ef.key] = ("choice", ewants)
+            elif ef.type == "text":
+                excl_applied[ef.key] = ("text", ewant.lower())
+            if ef.key in excl_applied:
+                excl_raw[ef.key] = (
+                    _merge_or(excl_raw[ef.key], ewant)
+                    if ef.key in excl_raw else ewant
+                )
+                if ekey not in _incoming_excl_keys:
+                    excl_mem_keys.add(ef.key)   # came from memory, not this turn
+            # Contradiction: an active filter that the exclusion cancels.
+            if ef.key in applied and ef.key in excl_applied:
+                akind, awant = applied[ef.key]
+                ekind, ewants2 = excl_applied[ef.key]
+                cancels = (
+                    akind == "choice" and ekind == "choice"
+                    and any(_choice_match(a, b) or _choice_match(b, a)
+                            for a in awant for b in ewants2)
+                ) or (
+                    akind == "text" and ekind == "text"
+                    and (awant in ewants2 or ewants2 in awant)
+                )
+                if cancels:
+                    del applied[ef.key]
+                    filters.pop(ef.key, None)
+
+        def _match_ok(item, constraints) -> bool:
+            if not _matches(item, constraints):
+                return False
+            return not any(
+                _matches(item, {k: v}) for k, v in excl_applied.items()
+            )
+
+        matched = [i for i in items if _match_ok(i, applied)]
+
+        # Memory guard: if remembered filters zeroed the result, rebuild from
+        # THIS turn's own filters and re-add only the remembered ones that keep
+        # a match — category (property type) re-added last, so a stale "Plot" or
+        # leftover BHK is what gets dropped, not the city the visitor just gave.
+        remembered_applied = [k for k in applied if k not in incoming_keys]
+        if not matched and remembered_applied:
+            def _cat_rank(k):
+                f = by_key.get(k)
+                return 1 if (f is not None and f.type == "choice"
+                             and (_norm_token(f.key) in _CATEGORY_KEYS
+                                  or _norm_token(f.name) in _CATEGORY_KEYS)) else 0
+            trial = {k: v for k, v in applied.items() if k not in remembered_applied}
+            matched = [i for i in items if _match_ok(i, trial)]
+            for k in sorted(remembered_applied, key=_cat_rank):
+                cand = {**trial, k: applied[k]}
+                m = [i for i in items if _match_ok(i, cand)]
+                if m:
+                    trial, matched = cand, m
+            applied = trial
+
+        # Same guard for exclusion memory: a stale remembered rejection must
+        # never zero a live search the visitor's own words allow. Exclusions
+        # given THIS turn are never dropped — only remembered ones.
+        if not matched and excl_mem_keys & set(excl_applied):
+            trial_excl = {k: v for k, v in excl_applied.items()
+                          if k not in excl_mem_keys}
+            m = [i for i in items
+                 if _matches(i, applied)
+                 and not any(_matches(i, {k: v}) for k, v in trial_excl.items())]
+            if m:
+                for k in excl_mem_keys:
+                    excl_applied.pop(k, None)
+                    excl_raw.pop(k, None)
+                matched = m
 
         slots = catalog.card_slots or {}
 
@@ -1083,6 +2166,11 @@ class SuggestFromCatalogTool(Tool):
             return v
 
         def _card(item):
+            # Catalog values are untrusted feed data — neutralize + cap here,
+            # where they enter the payload (the exit walker has no caps).
+            def _dat(v, cap):
+                return None if v is None else _neutralize_str(str(v), cap)
+
             chips = []
             for slot in ("chip1", "chip2", "chip3"):
                 v = _slot_value(item, slot)
@@ -1090,12 +2178,12 @@ class SuggestFromCatalogTool(Tool):
                     continue
                 chips.extend(v if isinstance(v, list) else [str(v)])
             return {
-                "sku": item.sku,
+                "sku": _dat(item.sku, 80),
                 "color": item.color or "#6366F1",
-                "title": _slot_value(item, "title"),
-                "subtitle": _slot_value(item, "subtitle"),
-                "price": _slot_value(item, "price"),
-                "chips": chips[:3],
+                "title": _dat(_slot_value(item, "title"), 120),
+                "subtitle": _dat(_slot_value(item, "subtitle"), 120),
+                "price": _dat(_slot_value(item, "price"), 80),
+                "chips": [_dat(c, 60) for c in chips[:3]],
                 "image": _slot_value(item, "image"),
                 "link": _slot_value(item, "link"),
             }
@@ -1110,16 +2198,75 @@ class SuggestFromCatalogTool(Tool):
         # ({"locality": "M3M St. Andrews"}). A name can never match a choice
         # option, so that path dead-ends in "no listings tagged as X". If any
         # filter value matches an item title, treat it as a detail request.
+        # GUARD: a value that matches ANY field's choice options is a real
+        # constraint (a category, city, developer…), never an item name —
+        # without this, {'property_type': 'plots'} substring-matched the title
+        # 'Birla Mrida PLOTS Boisar' and returned one Mumbai plot for a Noida
+        # search instead of filtering.
         if not item_query and filters:
-            titles = {
-                _norm_token(str(_slot_value(i, "title") or "")) for i in items
-            }
-            titles.discard("")
+            # Titles both fully normalized (exact compare) and as WORD lists —
+            # containment must respect word boundaries: 'residential' is NOT
+            # inside 'Elan The Presidential', though the space-stripped
+            # normalization says it is (that hijacked 'show me all residential
+            # projects' into one project's details).
+            titles = set()
+            title_words = []
+            for i in items:
+                raw = str(_slot_value(i, "title") or "")
+                n = _norm_token(raw)
+                if not n:
+                    continue
+                titles.add(n)
+                title_words.append(
+                    [w for w in re.split(r"[^a-z0-9]+", raw.lower()) if w]
+                )
+
+            def _words_contain(hay, needle) -> bool:
+                if not needle or len(needle) > len(hay):
+                    return False
+                return any(
+                    hay[j:j + len(needle)] == needle
+                    for j in range(len(hay) - len(needle) + 1)
+                )
+            # Every value a filterable field can take — schema options PLUS
+            # the values actually on items (a Developer field often has no
+            # options list; 'Eldeco' only exists as item values). A filter
+            # value equal to one of these is a CONSTRAINT, never an item name
+            # — without the item-values half, {'developer': 'Eldeco'}
+            # substring-matched the title 'ELDECO Live By The Greens' and
+            # detail-moded one project instead of filtering all Eldeco ones.
+            filterable_vals = set()
+            for f2 in fields:
+                if not getattr(f2, "filterable", False):
+                    continue
+                for o in (f2.options or []):
+                    filterable_vals.add(_norm_token(o))
+                for it in items:
+                    for x in _explode_choice_value((it.values or {}).get(f2.key)):
+                        if isinstance(x, (dict, list)):
+                            continue
+                        s = _norm_token(str(x))
+                        if s:
+                            filterable_vals.add(s)
+            filterable_bases = {s.rstrip("s") for s in filterable_vals}
             for v in filters.values():
                 nv = _norm_token(v)
-                if nv and any(
-                    nv == t or (len(nv) > 4 and (nv in t or t in nv))
-                    for t in titles
+                if not nv:
+                    continue
+                if nv in filterable_vals or nv.rstrip("s") in filterable_bases:
+                    continue   # matches a known field value → filter, not a name
+                # A DETAIL request needs a substantial name match: the full
+                # title, a title contained in the value, or ≥2 consecutive
+                # title words. ONE word shared with a multi-word title is a
+                # place/brand mention, not a name — 'any plots in GURGAON'
+                # must never open 'Emaar GURGAON Greens'.
+                vw = [w for w in re.split(r"[^a-z0-9]+", str(v).lower()) if w]
+                if nv in titles or (
+                    len(nv) > 4 and any(
+                        _words_contain(vw, tw)                      # full title in value
+                        or (len(vw) >= 2 and _words_contain(tw, vw))  # ≥2-word chunk
+                        for tw in title_words
+                    )
                 ):
                     item_query = v
                     break
@@ -1141,14 +2288,15 @@ class SuggestFromCatalogTool(Tool):
             if found_item is None:
                 names = [_item_name(i) for i in items if _item_name(i)]
                 sample = ", ".join(names[:8]) + ("…" if len(names) > 8 else "")
-                return {
+                return _neutralize_result({
                     "found": False, "reason": "item_not_found", "items": [],
                     "guidance": (
-                        f"No catalog item is named '{item_query}'. Say so "
+                        f"No catalog item is named "
+                        f"'{_neutralize_str(item_query, 80)}'. Say so "
                         f"honestly and offer the real options ({sample}). "
                         "NEVER invent details."
                     ),
-                }
+                })
 
             def _fmt(f, v):
                 if v in (None, "", []):
@@ -1157,10 +2305,10 @@ class SuggestFromCatalogTool(Tool):
                     from apps.catalog.services import format_range_half
                     lo = format_range_half(f, v.get("min", ""))
                     hi = format_range_half(f, v.get("max", ""))
-                    return f"{lo} – {hi}".strip(" –")
+                    return _neutralize_str(f"{lo} – {hi}".strip(" –"), 120)
                 if isinstance(v, list):
-                    return ", ".join(str(x) for x in v)
-                return str(v)
+                    return _neutralize_str(", ".join(str(x) for x in v), 300)
+                return _neutralize_str(str(v), 300)
 
             details = {}
             for f in fields:
@@ -1170,15 +2318,16 @@ class SuggestFromCatalogTool(Tool):
 
             try:
                 await sync_to_async(_record_catalog_interest)(
-                    ctx, [_card(found_item)]
+                    ctx, [_card(found_item)], kind="asked"
                 )
             except Exception:
                 pass
 
-            return {
+            return _neutralize_result({
                 "found": True,
                 "mode": "detail",
-                "item": {"sku": found_item.sku, "name": _item_name(found_item),
+                "item": {"sku": found_item.sku,
+                         "name": _neutralize_str(_item_name(found_item), 120),
                          "details": details,
                          "link": _slot_value(found_item, "link")},
                 "guidance": (
@@ -1187,10 +2336,17 @@ class SuggestFromCatalogTool(Tool):
                     "facts they'd care about in a few short lines. The item's "
                     "card was already shown, so do NOT repeat a one-line "
                     "'take a look below' reply and do NOT just restate the "
-                    "card's title/price. If a `link` exists you may offer it. "
-                    "Only mention facts present in `details` — NEVER invent."
+                    "card's title/price. If a `link` exists you may offer it "
+                    "inline — NEVER paste image markdown (![...]) or repeat "
+                    "the link as a bare line of its own. "
+                    "Only mention facts present in `details` — NEVER invent. "
+                    "Asking for details is BUYING INTEREST: if no lead was "
+                    "captured yet, end with ONE short offer to have the team "
+                    "share pricing / arrange a site visit, and call the "
+                    "capture_lead tool the moment the visitor agrees or asks "
+                    "for price. Offer once — never nag."
                 ),
-            }
+            })
 
         # Ask-enabled filterable fields the model may use to narrow, with
         # options for choice fields so it can offer concrete quick replies.
@@ -1215,10 +2371,24 @@ class SuggestFromCatalogTool(Tool):
         # matches actually have data for are worth asking.
         unused = [
             q for q in qualifying
-            if q["key"] not in applied and _coverage(q["key"], matched) > 0
+            if q["key"] not in applied and q["key"] not in declined
+            and _coverage(q["key"], matched) > 0
         ]
         should_narrow = len(matched) > max_cards and bool(unused)
         narrow_field = unused[0] if should_narrow else None
+
+        # Never ask the SAME narrowing question twice for the SAME filter set:
+        # if it comes back unchanged, the visitor declined ("all") or the
+        # model couldn't map the answer — re-asking loops forever. Show the
+        # results paginated instead.
+        narrow_sig = "|".join(
+            f"{k}={_norm_token(str(filters.get(k, '')))}" for k in sorted(applied)
+        )
+        if should_narrow:
+            _asked = {} if reset else _load_catalog_narrow(conv)
+            if (_asked.get("sig") == narrow_sig
+                    and _asked.get("key") == narrow_field["key"]):
+                should_narrow, narrow_field = False, None
 
         # Mid-sized sets (≤ 3×max_cards): show the top cards AND ask the
         # narrowing question in the same turn — an interrogation of one
@@ -1233,8 +2403,13 @@ class SuggestFromCatalogTool(Tool):
             counts = {}
             for it in pool:
                 v = (it.values or {}).get(field_key)
-                vals = v if isinstance(v, list) else ([v] if v not in (None, "", []) else [])
+                vals = _explode_choice_value(v)
                 for x in vals:
+                    # Only discrete scalar values are tappable options. Skip
+                    # dicts/lists (e.g. a range field's {min,max,min_num,max_num}
+                    # value) so they can never be stringified into a chip.
+                    if isinstance(x, (dict, list)):
+                        continue
                     sx = str(x).strip()
                     if sx:
                         counts[sx] = counts.get(sx, 0) + 1
@@ -1247,6 +2422,38 @@ class SuggestFromCatalogTool(Tool):
         to_show = matched
         if show_cards and len(matched) > max_cards:
             to_show = sorted(matched, key=lambda i: i.updated_at, reverse=True)
+
+        # ── Pagination ("any others?" / "show me more") ──────────────────
+        # Same filters as a previous card-showing turn → skip the SKUs the
+        # visitor already saw so this call returns the NEXT batch. A changed
+        # filter set resets the memory. When every match has been shown, we
+        # fall through with pagination_exhausted so the guidance says so
+        # honestly instead of repeating the first batch.
+        # Signature values are NORMALIZED — the model re-sends the same
+        # constraint with drifting casing/phrasing ('Ats' → 'ATS'), which must
+        # not restart pagination.
+        page_sig = "|".join(
+            f"{k}={_norm_token(str(filters.get(k, '')))}" for k in sorted(applied)
+        )
+        if excl_applied:
+            page_sig += "||excl:" + "|".join(
+                f"{k}={','.join(map(str, w)) if isinstance(w, list) else w}"
+                for k, (_, w) in sorted(excl_applied.items())
+            )
+        _shown_mem = {} if reset else _load_catalog_shown(conv)
+        seen_skus = (
+            set(_shown_mem.get("skus") or [])
+            if _shown_mem.get("sig") == page_sig else set()
+        )
+        pagination_exhausted = False
+        if show_cards and seen_skus:
+            fresh = [i for i in to_show if i.sku not in seen_skus]
+            if fresh:
+                to_show = fresh
+            else:
+                pagination_exhausted = True
+                seen_skus = set()   # reset so the carousel can restart
+
         cards = [_card(i) for i in to_show[:max_cards]] if show_cards else []
 
         # ── Near-miss alternatives ────────────────────────────────────────
@@ -1336,7 +2543,12 @@ class SuggestFromCatalogTool(Tool):
         # back to the schema list. Merged (not overwriting) so mid-band
         # narrowing ships cards + chips in one turn.
         live_narrow_opts = []
-        if should_narrow:
+        # Quick-reply chips only make sense for fields with discrete, tappable
+        # values (choice like BHK, or a low-cardinality text field like city or
+        # locality). A RANGE field (budget/price) has no discrete options — its
+        # stored values are {min,max,min_num,max_num} dicts — so we never build
+        # chips for it; the model just asks and the visitor types a free answer.
+        if should_narrow and narrow_field.get("type") != "range":
             live_narrow_opts = (
                 _live_options(narrow_field["key"], matched)
                 or [str(o) for o in (narrow_field.get("options") or [])[:6]]
@@ -1425,6 +2637,40 @@ class SuggestFromCatalogTool(Tool):
                 "by this tool exist."
             )
 
+        # Pagination guidance — applies to EVERY card-showing path (plain
+        # results AND narrow-with-cards): tell the model how to get the next
+        # batch, or that the list is exhausted, so "any others?" is never
+        # answered from imagination.
+        if widget_cards and cards:
+            remaining = len(matched) - len(seen_skus) - len(cards)
+            if pagination_exhausted:
+                guidance += (
+                    " NOTE: the visitor has now been shown EVERY match for "
+                    "these filters (this batch restarts the list). Say these "
+                    "are all the options, and offer to change a preference "
+                    "(budget, location, type) to find different ones."
+                )
+            elif remaining > 0:
+                guidance += (
+                    f" {remaining} more match(es) exist beyond these cards — "
+                    "if the visitor asks for more/other options (or their "
+                    f"message is 'Show {remaining} more' from tapping that "
+                    "chip), call this tool again with the SAME filters to get "
+                    "the next batch. NEVER claim to show more options without "
+                    "calling it."
+                )
+                # Visitor-facing affordance: a tappable "Show N more" chip so
+                # seeing the next batch takes one tap instead of typing
+                # "any others?". Appended after any narrowing chips.
+                if ctx.channel in card_channels and ctx.catalog_request:
+                    qrs = ctx.catalog_request.setdefault("quick_replies", [])
+                    if not any(_SHOW_MORE_RE.match(q) for q in qrs
+                               if isinstance(q, str)):
+                        # The widget renders at most 6 chips — trim narrowing
+                        # options so the chip is never the one sliced off.
+                        del qrs[5:]
+                        qrs.append(_show_more_chip(remaining))
+
         # Choice values that don't match any known option (visitor said
         # "near noida expressway", chips say "Sector 150"): don't let the
         # model conclude nothing exists — have it offer the real options.
@@ -1474,6 +2720,72 @@ class SuggestFromCatalogTool(Tool):
                 f"{names} again this conversation."
             )
 
+        # OOV: the visitor named a value we don't carry (the strict schema's
+        # OTHER_NOT_LISTED escape). Honesty first — never substitute a listed
+        # value, never show a different one as if it matched.
+        if oov_fields:
+            for k in oov_fields:
+                f = by_key.get(k)
+                label = f.name if f is not None else k
+                opts = (_live_options(k, items)
+                        if f is not None and f.type == "choice" else [])
+                sample = ", ".join(str(o) for o in opts[:6])
+                guidance += (
+                    f" IMPORTANT: the visitor asked for a {label} we do NOT "
+                    f"cover. Your reply MUST say so plainly FIRST — never "
+                    f"pretend otherwise and never present a different "
+                    f"{label} as if it were what they asked for. Then offer "
+                    f"the {label} options we DO cover"
+                    + (f" ({sample})" if sample else "")
+                    + " and ask if any works, or offer to take their details "
+                    "so the team can help."
+                )
+                # Chip-capable channels: the covered options as one-tap chips.
+                if ctx.channel in ("widget", "messenger") and opts:
+                    req = ctx.catalog_request or {}
+                    qrs = req.setdefault("quick_replies", [])
+                    for o in opts[:6 - len(qrs)]:
+                        if str(o) not in qrs:
+                            qrs.append(str(o))
+                    ctx.catalog_request = req
+
+        # Disabled filters: the owner turned off filtering on this field, so the
+        # results are NOT narrowed by it. The model must not claim they match it.
+        if disabled_filters:
+            names = ", ".join(by_key[k].name if k in by_key else k for k in disabled_filters)
+            guidance += (
+                f" WARNING: {names} is not a filter in this catalog — the "
+                "results were NOT narrowed by it. You MUST tell the visitor "
+                f"plainly that you cannot filter by {names}. It is a LIE to "
+                f"say or imply any result matches their {names} — never say "
+                f"'including some from …' or similar. Do not ask about "
+                f"{names} again."
+            )
+            # A disabled RANGE field means the visitor gave a BUDGET that can
+            # never be honoured ("1cr" → prices are on request). The generic
+            # warning wasn't enough — the model kept replying "fits your
+            # budget", so give it the exact honest script instead.
+            if any(by_key[k].type == "range" for k in disabled_filters
+                   if k in by_key):
+                guidance += (
+                    " About their budget specifically, your reply MUST say: "
+                    "prices here are shared on request, so you cannot match "
+                    "options to their budget — the team can share exact "
+                    "pricing (call the capture_lead tool if it is available "
+                    "to connect them). NEVER say a result fits, suits or "
+                    "matches their budget."
+                )
+
+        # Exclusions active: keep the model's wording honest.
+        if excl_applied:
+            enames = ", ".join(
+                by_key[k].name if k in by_key else k for k in excl_applied
+            )
+            guidance += (
+                f" These results already EXCLUDE what the visitor ruled out "
+                f"({enames}) — don't re-offer the excluded value."
+            )
+
         # Items invisible to the range filter (no listed value) — one honest
         # line so the visitor knows more exists than the filter can see.
         if unpriced_count:
@@ -1486,6 +2798,18 @@ class SuggestFromCatalogTool(Tool):
                 "those items."
             )
 
+        # Honest recap of what these results ARE filtered by — the model kept
+        # describing post-reset results as "in Noida" after the city was
+        # dropped. The reply may only claim the criteria in this list.
+        _active = ", ".join(
+            f"{by_key[k].name}: {filters.get(k)}" for k in applied if k in by_key
+        )
+        guidance += (
+            f" ACTIVE FILTERS on these results: {_active if _active else 'NONE — this is the ENTIRE catalog, not any city or type'}. "
+            "Describe the results using ONLY these criteria; never claim a "
+            "city/type/budget that is not in this list."
+        )
+
         # Blanket rule appended to every path — the model must never state a
         # name, price, location or any detail that isn't in `items` verbatim.
         guidance += (
@@ -1495,7 +2819,60 @@ class SuggestFromCatalogTool(Tool):
             "guessed or filled with the visitor's own numbers."
         )
 
-        return {
+        # Observability: one structured line per call so a live bug can be
+        # traced to its layer (see DEBUGGING.md) — what the model sent, what was
+        # actually applied after memory/rescues, and how many items matched.
+        logger.info(
+            "suggest_from_catalog incoming=%s applied=%s excluded=%s reset=%s total=%s disabled=%s ignored=%s unknown=%s",
+            {k: filters.get(k) for k in incoming_keys if k in filters},
+            {k: filters.get(k) for k in applied},
+            {k: w for k, (_, w) in excl_applied.items()} or None, reset or None,
+            len(matched), disabled_filters or None, ignored or None, unknown_keys or None,
+        )
+
+        # Remember the filters AND exclusions we actually applied so the next
+        # turn builds on them instead of starting blank (see conversation
+        # memory above). A rejected value stays rejected until the visitor
+        # resets, broadens, or asks for it again.
+        if conv is not None:
+            try:
+                await sync_to_async(_save_catalog_excludes)(conv, excl_raw)
+                await sync_to_async(_save_catalog_filters)(
+                    conv, {k: filters[k] for k in applied if k in filters}
+                )
+            except Exception:
+                logger.warning("suggest_from_catalog: could not persist filters",
+                               exc_info=True)
+            # Pagination memory: same filter set accumulates shown SKUs so the
+            # next "any others?" call serves the following batch; a new filter
+            # set (or exhaustion, handled above) starts a fresh cycle.
+            try:
+                if cards:
+                    await sync_to_async(_save_catalog_shown)(
+                        conv, page_sig,
+                        sorted(seen_skus | {c["sku"] for c in cards}),
+                    )
+            except Exception:
+                logger.warning("suggest_from_catalog: could not persist shown skus",
+                               exc_info=True)
+            # Narrow-question memory (never ask the same question twice for
+            # the same filters) + wildcard-declined fields.
+            try:
+                if should_narrow:
+                    await sync_to_async(_save_catalog_narrow)(
+                        conv, narrow_sig, narrow_field["key"])
+                else:
+                    await sync_to_async(_save_catalog_narrow)(conv, None, None)
+                await sync_to_async(_save_catalog_declined)(conv, declined)
+            except Exception:
+                logger.warning("suggest_from_catalog: could not persist narrow state",
+                               exc_info=True)
+
+        # Exit walker: every string in the payload (cards, options, guidance
+        # interpolations) gets injection-neutralized — catalog values are
+        # third-party feed data and must never be able to speak to the model
+        # as anything but data. Length caps were applied where data entered.
+        return _neutralize_result({
             "found": bool(matched),
             "total_matches": len(matched),
             "shown": len(display_cards),
@@ -1507,5 +2884,7 @@ class SuggestFromCatalogTool(Tool):
             **({"ask_next": narrow_field} if narrow_field else {}),
             **({"ignored_filters": ignored} if ignored else {}),
             **({"unknown_filter_keys": unknown_keys} if unknown_keys else {}),
+            **({"disabled_filters": disabled_filters} if disabled_filters else {}),
+            **({"not_covered": oov_fields} if oov_fields else {}),
             "guidance": guidance,
-        }
+        })

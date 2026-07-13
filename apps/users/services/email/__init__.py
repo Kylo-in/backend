@@ -58,10 +58,14 @@ def send_chatbot_created_notification(email: str, full_name: str, chatbot_name: 
 def send_new_lead_notification(
     email: str, full_name: str, lead_name: str, lead_email: str, lead_phone: str,
     source_label: str, agent_name: str, notes: str, leads_url: str,
+    conversation_url: str = "", captured_label: str = "",
+    asked_text: str = "", asked_meta: str = "", interests: list = None,
 ) -> bool:
     return NewLeadEmail().send(
         email, full_name, lead_name, lead_email, lead_phone,
         source_label, agent_name, notes, leads_url,
+        conversation_url=conversation_url, captured_label=captured_label,
+        asked_text=asked_text, asked_meta=asked_meta, interests=interests,
     )
 
 

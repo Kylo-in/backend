@@ -37,7 +37,8 @@ class ToolCatalogTests(SimpleTestCase):
     def test_only_shipped_skills_registered(self):
         self.assertEqual(
             set(all_tool_keys()),
-            {"knowledge_search", "capture_lead", "book_meeting"},
+            {"knowledge_search", "capture_lead", "book_meeting",
+             "suggest_from_catalog"},
         )
 
     def test_knowledge_search_is_baseline_capture_lead_is_optional(self):
@@ -152,3 +153,73 @@ class ContactIntentTests(SimpleTestCase):
             "do you support refunds?",
         ]:
             self.assertFalse(_wants_contact(m), msg=m)
+
+
+class CardEchoScrubTests(SimpleTestCase):
+    """_scrub_card_echoes: the reply text must not duplicate the card
+    carousel (numbered item lists, markdown images, 'View More' links)."""
+
+    CARDS = {"items": [
+        {"title": "Birla Mrida Plots Boisar", "link": "https://x.com/birla"},
+        {"title": "Sukoon by Pardos", "link": "https://x.com/sukoon"},
+    ]}
+
+    def _scrub(self, answer):
+        from apps.chatbots.services.chatbot_service import _scrub_card_echoes
+        return _scrub_card_echoes(answer, self.CARDS)
+
+    def test_item_lines_images_and_links_stripped(self):
+        answer = (
+            "We have 8 plot options available outside of Noida. Here are the top 6:\n"
+            "1. **Birla Mrida Plots Boisar** by Birla Estate\n"
+            "![Birla Mrida Plots Boisar](https://img/1.jpg) [View More](https://x.com/birla)\n"
+            "1. **Sukoon by Pardos** by Pardos Real Estate\n"
+            "[View More](https://x.com/sukoon)\n"
+            "To narrow it down further, could you specify a developer?"
+        )
+        out = self._scrub(answer)
+        self.assertNotIn("Birla Mrida", out)
+        self.assertNotIn("Sukoon", out)
+        self.assertNotIn("View More", out)
+        self.assertNotIn("![", out)
+        self.assertIn("8 plot options", out)
+        self.assertIn("specify a developer", out)
+
+    def test_clean_reply_untouched(self):
+        answer = "Found 6 options that fit — take a look below."
+        self.assertEqual(self._scrub(answer), answer)
+
+    def test_fully_stripped_reply_gets_fallback(self):
+        out = self._scrub("![x](https://i.jpg)\nBirla Mrida Plots Boisar")
+        self.assertTrue(out)
+        self.assertNotIn("Birla", out)
+
+
+class MdImageStripTests(SimpleTestCase):
+    """_strip_md_images: no channel renders markdown images — the widget
+    degrades '![Name](url)' to a broken '!Name' link, so they are stripped
+    from EVERY reply (detail replies included, which carry no carousel)."""
+
+    def _strip(self, answer):
+        from apps.chatbots.services.chatbot_service import _strip_md_images
+        return _strip_md_images(answer)
+
+    def test_image_only_line_dropped_entirely(self):
+        answer = (
+            "Gulshan Bellina is a new launch by Gulshan in Sector 16.\n\n"
+            "For more information, you can visit [Gulshan Bellina](https://x.com/gb).\n"
+            "![Gulshan Bellina](https://x.com/gb.jpg)"
+        )
+        out = self._strip(answer)
+        self.assertNotIn("![", out)
+        self.assertNotIn("gb.jpg", out)
+        self.assertIn("[Gulshan Bellina](https://x.com/gb)", out)  # real link kept
+        self.assertTrue(out.endswith("visit [Gulshan Bellina](https://x.com/gb)."))
+
+    def test_inline_image_removed_text_kept(self):
+        out = self._strip("Here is the tower ![img](https://a/b.png) beside the park.")
+        self.assertEqual(out, "Here is the tower  beside the park.")
+
+    def test_no_image_untouched(self):
+        answer = "Plain reply with a [link](https://x.com) only."
+        self.assertEqual(self._strip(answer), answer)

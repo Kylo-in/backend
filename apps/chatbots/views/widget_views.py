@@ -778,20 +778,26 @@ def widget_submit_lead(request, token):
             data.pop('email')
     phone = data.get('phone')
     if phone:
-        digits = re.sub(r"[\s().+\-]", "", phone)
-        if not (digits.isdigit() and 7 <= len(digits) <= 15):
+        # Optional leading +, then 7–15 digits with only space/dot/dash/paren
+        # separators. An internal '+' or any stray character (e.g. "946142+23")
+        # fails the pattern and the phone is dropped as invalid.
+        if re.match(r"^\+?[\d(][\d\s().\-]{5,}$", phone.strip()):
+            digits = re.sub(r"\D", "", phone)
+            if not (7 <= len(digits) <= 15):
+                data.pop('phone')
+        else:
             data.pop('phone')
 
     # Enforce the SAME required fields the rendered form uses — defense-in-depth
     # and keeps the widget consistent with Messenger/Instagram, which require the
     # same set. (A bypassed/old client can otherwise submit partial data.)
+    # Resolve required fields from the SAME canonical helper the form renderer
+    # uses, so server validation and the rendered form can never disagree.
+    # (`capture_lead.fields` is a {field: mode} dict — iterating it as a list of
+    # field objects was the AttributeError: 'str' object has no attribute 'get'.)
+    from apps.chatbots.channels.adapters import resolve_required_lead_keys
     _cfg = (chatbot.tool_config or {}).get('capture_lead') or {}
-    _fields = _cfg.get('fields') or [
-        {"key": "name",  "required": False},
-        {"key": "email", "required": True},
-        {"key": "phone", "required": True},
-    ]
-    _required = [f.get('key') for f in _fields if f.get('required') and f.get('key')]
+    _required = resolve_required_lead_keys(_cfg)
     _missing = [k for k in _required if not data.get(k)]
     if _missing:
         return JsonResponse(

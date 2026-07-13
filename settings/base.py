@@ -66,6 +66,13 @@ GOOGLE_OAUTH_CLIENT_ID = env("GOOGLE_OAUTH_CLIENT_ID")
 GOOGLE_OAUTH_CLIENT_SECRET = env("GOOGLE_OAUTH_CLIENT_SECRET", "")
 GOOGLE_OAUTH_REDIRECT_URI = env("GOOGLE_OAUTH_REDIRECT_URI", "")
 OPENAI_API_KEY = env("OPENAI_API_KEY", "")
+# Per-attempt cap on OpenAI calls. Default was 90s — when DNS/network stalls
+# (seen live: "httpx.ConnectError: Temporary failure in name resolution"), one
+# stalled attempt pinned the reply for 90s before the retry. 30s per attempt ×
+# 3 attempts (2 retries) keeps the worst case at ~90s while letting a healthy
+# retry answer in seconds.
+OPENAI_TIMEOUT = float(env("OPENAI_TIMEOUT", "30"))
+OPENAI_MAX_RETRIES = int(env("OPENAI_MAX_RETRIES", "2"))
 
 # ── Meta (Messenger + Instagram messaging) ────────────────────
 # One app serves all customers; each connects their own Page/IG via OAuth.

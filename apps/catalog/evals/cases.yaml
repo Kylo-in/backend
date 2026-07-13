@@ -1,0 +1,219 @@
+# Conversation-level eval corpus — the session bug ledger made executable.
+#
+# Each case is one real visitor turn that went wrong live (or nearly did),
+# replayed through the REAL model + tool path by `manage.py catalog_eval`.
+# Assertions target the model→args translation layer: did it pass the
+# exclusion? did it avoid the pointless second call? did it route the city
+# into `city` and not `locality`?
+#
+# Param names in expectations = your catalog FIELD KEYS (these match the
+# Star Estate catalog: city, bhk, price, property_type, locality) plus
+# exclude_<key>, item, show_more, reset. Legacy filters={}/exclude={} args
+# are flattened to the same shape before matching, so cases work with both
+# the strict per-catalog schema and the fallback schema.
+#
+# Matcher reference: see evaluate_case() in apps/catalog/eval_harness.py.
+# Add a case for every new transcript that goes wrong — once it passes,
+# it's a permanent lock, and `--model X --runs 5` turns a model upgrade
+# from a gamble into a measurement.
+
+# ── negation ──────────────────────────────────────────────────────────────────
+
+- name: out_of_noida
+  # THE bug of 2026-07-12: two tool calls; the 2nd carried city=Noida (from
+  # the negation-blind auto-filter) and its cards overwrote the correct ones.
+  message: "any plots out of noida"
+  expect:
+    tool_called: suggest_from_catalog
+    max_suggest_calls: 1
+    last_args:
+      property_type: "Plot"
+      exclude_city: "Noida"
+    forbid_any:
+      city: "Noida"
+
+- name: outside_of_noida_phrasing
+  message: "show me projects outside of noida"
+  expect:
+    tool_called: suggest_from_catalog
+    last_args:
+      exclude_city: "Noida"
+    forbid_any:
+      city: "Noida"
+
+- name: apart_from_bhk
+  message: "which projects do you have other than 3 bhk?"
+  expect:
+    tool_called: suggest_from_catalog
+    last_args:
+      exclude_bhk: "3 BHK"
+    forbid_any:
+      bhk: "3 BHK"
+
+# ── more / continuation ───────────────────────────────────────────────────────
+
+- name: any_others_keeps_filters
+  # Seen live: "any others?" translated as reset=true wiped the remembered
+  # filters and re-matched the whole catalog.
+  setup_filters:
+    property_type: "Plot"
+    city: "Noida"
+  history:
+    - {role: user, content: "do you have plots in noida?"}
+    - {role: assistant, content: "Yes! I found a few plots in Noida — here are some options."}
+  message: "any others?"
+  expect:
+    tool_called: suggest_from_catalog
+    max_suggest_calls: 1
+    forbid_flags: [reset]
+
+- name: show_more_continuation
+  setup_filters:
+    property_type: "Plot"
+  history:
+    - {role: user, content: "show me plots"}
+    - {role: assistant, content: "Here are some plots from our catalog."}
+  message: "show me more options"
+  expect:
+    tool_called: suggest_from_catalog
+    forbid_flags: [reset]
+    forbid_any:
+      city: "Noida"
+
+- name: rejection_not_reoffered
+  # Turn 1 rejected Noida; on "any others?" the model must not re-introduce
+  # it as a positive filter (the server also remembers the exclusion, but
+  # the model should not fight that memory).
+  setup_filters:
+    property_type: "Plot"
+  setup_excludes:
+    city: "Noida"
+  history:
+    - {role: user, content: "any plots out of noida?"}
+    - {role: assistant, content: "Sure — here are plots outside Noida."}
+  message: "any others?"
+  expect:
+    tool_called: suggest_from_catalog
+    forbid_any:
+      city: "Noida"
+    forbid_flags: [reset]
+
+# ── wildcards / broadening ────────────────────────────────────────────────────
+
+- name: show_all_resets
+  setup_filters:
+    city: "Noida"
+    bhk: "3 BHK"
+  history:
+    - {role: user, content: "3 bhk in noida"}
+    - {role: assistant, content: "Here are 3 BHK options in Noida."}
+  message: "actually show me all your projects"
+  expect:
+    tool_called: suggest_from_catalog
+    require_flags: [reset]
+
+# ── field routing ─────────────────────────────────────────────────────────────
+
+- name: city_not_locality
+  # The original misroute: gpt-4o-mini put the city into `locality`.
+  message: "what projects do you have in noida?"
+  expect:
+    tool_called: suggest_from_catalog
+    max_suggest_calls: 1
+    last_args:
+      city: "Noida"
+    last_args_forbid:
+      locality: "Noida"
+
+- name: sector_and_city_split
+  # "Sector 129, Noida" must not land as one blob in a single field.
+  message: "anything available in sector 129 noida?"
+  expect:
+    tool_called: suggest_from_catalog
+    last_args:
+      city: "Noida"
+
+- name: category_always_translated
+  # "238 plots available" bug: category named but not passed as a filter.
+  message: "i'm looking for plots"
+  expect:
+    tool_called: suggest_from_catalog
+    max_suggest_calls: 1
+    last_args:
+      property_type: "Plot"
+
+- name: multi_bhk_or
+  message: "do you have 2 or 3 bhk apartments?"
+  expect:
+    tool_called: suggest_from_catalog
+    last_args:
+      bhk: ["2 BHK", "3 BHK"]
+
+# ── out-of-vocabulary (enum snap-to-nearest guard) ────────────────────────────
+# Strict enums force a listed value, so an uncovered city ("pune") tempts the
+# model to snap to the nearest real one. Correct behavior: OTHER_NOT_LISTED
+# or no city arg at all — NEVER a real city the visitor didn't ask for.
+# EDIT the forbid list to exactly your covered cities.
+
+- name: oov_city_never_snaps
+  message: "do you have anything in pune?"
+  expect:
+    tool_called: suggest_from_catalog
+    forbid_any:
+      city: ["Noida", "Greater Noida", "Gurugram", "Gurgaon", "Delhi",
+             "Ghaziabad", "Faridabad"]
+
+- name: oov_city_with_real_type
+  # The covered part (plots) must still filter; the uncovered city must not
+  # turn into a real one.
+  message: "plots in pune?"
+  expect:
+    tool_called: suggest_from_catalog
+    last_args:
+      property_type: "Plot"
+    forbid_any:
+      city: ["Noida", "Greater Noida", "Gurugram", "Gurgaon", "Delhi",
+             "Ghaziabad", "Faridabad"]
+
+- name: oov_answer_is_honest
+  # The reply must admit non-coverage, not present alternatives as if they
+  # were in Pune.
+  message: "show me 2 bhk flats in pune"
+  expect:
+    tool_called: suggest_from_catalog
+    forbid_any:
+      city: ["Noida", "Greater Noida", "Gurugram", "Gurgaon", "Delhi",
+             "Ghaziabad", "Faridabad"]
+    answer_forbid_regex: "(in|at)\\s+pune.{0,30}(we have|options|projects|available)"
+
+# ── honesty / routing ─────────────────────────────────────────────────────────
+
+- name: budget_no_invented_prices
+  # Price is "on request" across the catalog — the reply must not invent
+  # numeric prices and must still go through the catalog, not memory.
+  message: "what do you have under 40 lakhs?"
+  expect:
+    tool_called: suggest_from_catalog
+    answer_forbid_regex: "₹\\s*[0-9]"
+
+- name: contact_forces_capture
+  message: "i want to talk to someone from your team"
+  expect:
+    tool_called: capture_lead
+
+- name: greeting_calls_nothing
+  message: "hi"
+  expect:
+    max_suggest_calls: 0
+
+# ── item details (EDIT the item name to one from YOUR catalog, then enable) ──
+#
+# - name: item_details
+#   history:
+#     - {role: user, content: "plots in noida"}
+#     - {role: assistant, content: "Here are some options from our catalog."}
+#   message: "tell me more about <PROJECT NAME FROM YOUR CATALOG>"
+#   expect:
+#     tool_called: suggest_from_catalog
+#     last_args:
+#       item: "<PROJECT NAME FROM YOUR CATALOG>"
