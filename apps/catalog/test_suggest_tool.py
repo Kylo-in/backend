@@ -1017,6 +1017,19 @@ class IntentDetectorTests(TestCase):
                     "not other than noida"):
             self.assertEqual(_negated_choice_values(msg, self.fields), {}, msg)
 
+    def test_discourse_no_is_not_negation(self):
+        # 2026-07-13 live bug: "no want flats in thane" excluded Thane and
+        # produced "215 apartments in Thane". "no" that CORRECTS the previous
+        # statement must not negate what follows it.
+        for msg in ("no want flats in noida", "no i want apartments in noida",
+                    "no show me noida options", "no need noida is fine",
+                    "no actually noida works", "no, noida please"):
+            self.assertEqual(_negated_choice_values(msg, self.fields), {}, msg)
+
+    def test_bare_no_still_negates(self):
+        for msg in ("no noida projects please", "no gurgaon"):
+            self.assertIn("city", _negated_choice_values(msg, self.fields), msg)
+
     def test_hedge_is_not_negation(self):
         for msg in ("i'm not sure about noida", "not certain about noida",
                     "not decided on noida yet"):
@@ -1083,6 +1096,94 @@ class IntentDetectorTests(TestCase):
         # Model forgets reset — the wildcard guard drops the remembered city.
         r = self.run_tool({}, conv=conv, msg="show me everything you have")
         self.assertEqual(r["total_matches"], 5)
+
+
+class DeadEndAlternativesTests(TestCase):
+    """Zero matches → the tool returns VERIFIED alternatives (per filter,
+    keeping the others), so the model can never suggest a combination that
+    doesn't exist — the 2026-07-13 'try Eldeco → try Chennai → try DLF'
+    dead-end cascade."""
+
+    @classmethod
+    def setUpTestData(cls):
+        User = get_user_model()
+        cls.owner = User.objects.create_user(email="alt@example.com", password="x")
+        cls.bot = Chatbot.objects.create(user=cls.owner, name="Bot")
+        cls.catalog = Catalog.objects.create(
+            user=cls.owner, name="Projects",
+            card_slots={"image": None, "title": "name", "subtitle": "city",
+                        "price": None, "chip1": "ptype", "chip2": "developer",
+                        "chip3": None, "link": None},
+        )
+        fields = [
+            ("name", "Name", "text", [], False),
+            ("city", "City", "choice", ["Noida", "Chennai", "Thane"], True),
+            ("developer", "Developer", "choice", ["Eldeco", "DLF", "TVS"], True),
+            ("ptype", "Property Type", "choice", ["Apartment", "Plot"], True),
+        ]
+        for order, (key, name, ftype, options, filterable) in enumerate(fields):
+            CatalogField.objects.create(
+                catalog=cls.catalog, key=key, name=name, type=ftype,
+                options=options, filterable=filterable, order=order,
+            )
+        data = [
+            ("e1", "Eldeco One", "Noida", "Eldeco", "Apartment"),
+            ("e2", "Eldeco Two", "Noida", "Eldeco", "Apartment"),
+            ("d1", "DLF Alpha", "Noida", "DLF", "Apartment"),
+            ("t1", "TVS Chennai", "Chennai", "TVS", "Apartment"),
+            ("th1", "Thane Flat", "Thane", "DLF", "Apartment"),
+        ]
+        for sku, name, city, dev, ptype in data:
+            CatalogItem.objects.create(
+                catalog=cls.catalog, sku=sku, active=True,
+                values={"name": name, "city": [city],
+                        "developer": [dev], "ptype": [ptype]},
+            )
+
+    def run_tool(self, args, msg=""):
+        tool = SuggestFromCatalogTool(config={
+            "catalog_id": str(self.catalog.id), "max_cards": 6,
+        })
+        ctx = ToolContext(chatbot=self.bot, channel="widget", user_message=msg)
+        return async_to_sync(tool.execute)(args, ctx), ctx
+
+    def test_zero_match_returns_only_valid_alternatives(self):
+        # Eldeco apartments in Chennai: none. Alternatives must be exactly
+        # what EXISTS: Eldeco → only Noida; Chennai → only TVS.
+        result, _ = self.run_tool({"developer": "Eldeco", "city": "Chennai",
+                                   "ptype": "Apartment"})
+        self.assertEqual(result["total_matches"], 0)
+        alts = result["valid_alternatives"]
+        self.assertEqual(alts["city"], ["Noida"])          # where Eldeco is
+        self.assertEqual(alts["developer"], ["TVS"])       # who's in Chennai
+        self.assertNotIn("DLF", str(alts))                 # never a dead end
+        g = result["guidance"]
+        self.assertIn("VERIFIED alternatives", g)
+        self.assertIn("Suggest ONLY from these lists", g)
+
+    def test_every_alternative_actually_matches(self):
+        # Property: applying any suggested value (with the other filters
+        # kept) must yield ≥1 item. Checked by re-querying the tool.
+        result, _ = self.run_tool({"developer": "Eldeco", "city": "Chennai"})
+        for key, values in result["valid_alternatives"].items():
+            for v in values:
+                args = {"developer": "Eldeco", "city": "Chennai", key: v}
+                r2, _ = self.run_tool(args)
+                self.assertGreater(r2["total_matches"], 0, f"{key}={v}")
+
+    def test_alternative_chips_offered(self):
+        _, ctx = self.run_tool({"developer": "Eldeco", "city": "Chennai"})
+        chips = (ctx.catalog_request or {}).get("quick_replies") or []
+        self.assertTrue(chips)
+        self.assertTrue(set(chips) <= {"Noida", "TVS"})
+
+    def test_discourse_no_transcript_regression(self):
+        # THE transcript: "no want flats in thane" + city=Thane args must
+        # match the Thane flat — not exclude Thane and return everything else.
+        result, _ = self.run_tool({"ptype": "Apartment", "city": "Thane"},
+                                  msg="no want flats in thane")
+        self.assertEqual([i["sku"] for i in result["items"]], ["th1"])
+        self.assertEqual(result["total_matches"], 1)
 
 
 class ExclusionMemoryTests(TestCase):

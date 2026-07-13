@@ -1,0 +1,147 @@
+
+
+
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Your Page</title>
+
+  <!-- ===== THEME: block flash of wrong theme (runs before paint) ===== -->
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('theme');
+        var theme = saved || (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        document.documentElement.setAttribute('data-theme', theme);
+      } catch (e) {}
+    })();
+  </script>
+
+  <!-- ===== THEME: color variables for both themes ===== -->
+  <style>
+    :root {
+      --radius: 8px;
+      --transition: 0.2s ease;
+    }
+    /* Light theme (default) */
+    :root[data-theme="light"] {
+      --bg: #ffffff;
+      --surface: #f5f5f4;
+      --text: #1c1c1a;
+      --text-muted: #6b6b66;
+      --border: #e2e2dd;
+      --accent: #185fa5;
+    }
+    /* Dark theme */
+    :root[data-theme="dark"] {
+      --bg: #1a1a19;
+      --surface: #262625;
+      --text: #ececea;
+      --text-muted: #a0a09b;
+      --border: #3a3a38;
+      --accent: #5da8f0;
+    }
+
+    html, body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: system-ui, -apple-system, sans-serif;
+      transition: background var(--transition), color var(--transition);
+    }
+
+    /* ===== THEME: the switcher button ===== */
+    .theme-toggle {
+      position: fixed;
+      top: 1rem;
+      right: 1rem;
+      z-index: 1000;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 14px;
+      background: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      font: inherit;
+      font-size: 14px;
+      cursor: pointer;
+      transition: background var(--transition), border-color var(--transition);
+    }
+    .theme-toggle:hover { border-color: var(--accent); }
+    .theme-toggle .icon-sun { display: none; }
+    .theme-toggle .icon-moon { display: inline; }
+    :root[data-theme="dark"] .theme-toggle .icon-sun { display: inline; }
+    :root[data-theme="dark"] .theme-toggle .icon-moon { display: none; }
+
+    /* demo content only — delete when you paste into your page */
+    .demo { max-width: 640px; margin: 4rem auto; padding: 0 1.5rem; line-height: 1.7; }
+    .demo a { color: var(--accent); }
+    .demo .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1.25rem 1.5rem;
+      margin-top: 1.5rem;
+    }
+  </style>
+</head>
+<body>
+
+  <!-- ===== THEME: switcher markup ===== -->
+  <button class="theme-toggle" id="themeToggle" aria-label="Toggle color theme">
+    <span class="icon-moon" aria-hidden="true">&#9789;</span>
+    <span class="icon-sun" aria-hidden="true">&#9788;</span>
+    <span id="themeLabel">Dark</span>
+  </button>
+
+  <!-- ==== your actual page content goes here ==== -->
+  <main class="demo">
+    <h1>Your page content</h1>
+    <p>This is placeholder content. Replace everything inside <code>&lt;main&gt;</code>
+       with your real markup. The theme system and the switcher above work with any layout.</p>
+    <div class="card">
+      <p>Cards, text, and borders all use CSS variables, so they recolor automatically
+         when the theme switches.</p>
+    </div>
+  </main>
+
+  <!-- ===== THEME: switcher logic ===== -->
+  <script>
+    (function () {
+      var root = document.documentElement;
+      var btn = document.getElementById('themeToggle');
+      var label = document.getElementById('themeLabel');
+
+      function sync() {
+        var isDark = root.getAttribute('data-theme') === 'dark';
+        // label shows the theme you'll switch TO
+        label.textContent = isDark ? 'Light' : 'Dark';
+      }
+      sync();
+
+      btn.addEventListener('click', function () {
+        var next = root.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+        root.setAttribute('data-theme', next);
+        try { localStorage.setItem('theme', next); } catch (e) {}
+        sync();
+      });
+    })();
+  </script>
+
+  <!-- ===== your embed script — unchanged ===== -->
+  <!-- <script src="http://localhost:8000/embed/Kk58fi1Nq2aaeNdNZHLKrLerMHn81ge-K8bD6nOKUiY.js" async></script> -->
+
+<script src="https://api.kylo.in/embed/4ZzxotYS119hztvhe3BMy-95Ko9N5BWuHvD65bpKo2c.js" async></script>
+<!-- <script>
+    (function(){if(!window.chatbase||window.chatbase("getState")!=="initialized"){window.chatbase=(...arguments)=>{if(!window.chatbase.q){window.chatbase.q=[]}window.chatbase.q.push(arguments)};window.chatbase=new Proxy(window.chatbase,{get(target,prop){if(prop==="q"){return target.q}return(...args)=>target(prop,...args)}})}const onLoad=function(){const script=document.createElement("script");script.src="https://www.chatbase.co/embed.min.js";script.id="T6xKHpfJWRUiQcMS-xEoO";script.domain="www.chatbase.co";document.body.appendChild(script)};if(document.readyState==="complete"){onLoad()}else{window.addEventListener("load",onLoad)}})();
+    </script> -->
+</body>
+</html>
+
+
+
+

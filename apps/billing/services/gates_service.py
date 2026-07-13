@@ -1043,19 +1043,34 @@ _PLAN_FEATURES = ("white_label", "team_management", "api_access", "priority_supp
                   "analytics", "conversations", "leads")
 
 
+def _overrides(sub) -> dict:
+    """Admin comps (Subscription.feature_overrides): {flag: bool} entries
+    that WIN over the plan, restricted to known flags. Applied regardless of
+    plan/status so a comp survives trial expiry and billing reconciliation."""
+    raw = getattr(sub, "feature_overrides", None) or {}
+    return {f: bool(raw[f]) for f in _PLAN_FEATURES if f in raw}
+
+
 def plan_features(user) -> dict:
     """The user's current feature entitlements as {flag: bool}. Locked-out /
-    no effective plan → every feature False."""
+    no effective plan → every feature False, except admin overrides."""
     sub = get_subscription(user)
     plan = sub.get_effective_plan()
-    if plan is None:
-        return {f: False for f in _PLAN_FEATURES}
-    return {f: bool(getattr(plan, f, False)) for f in _PLAN_FEATURES}
+    base = (
+        {f: False for f in _PLAN_FEATURES} if plan is None
+        else {f: bool(getattr(plan, f, False)) for f in _PLAN_FEATURES}
+    )
+    base.update(_overrides(sub))
+    return base
 
 
 def has_feature(user, flag) -> bool:
-    """True if the user's effective plan grants `flag`."""
+    """True if the user's effective plan grants `flag` — unless an admin
+    override says otherwise (an override wins in BOTH directions)."""
     sub = get_subscription(user)
+    ov = _overrides(sub)
+    if flag in ov:
+        return ov[flag]
     plan = sub.get_effective_plan()
     return bool(plan and getattr(plan, flag, False))
 
