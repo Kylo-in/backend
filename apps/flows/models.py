@@ -313,27 +313,61 @@ class LeadCapture(models.Model):
         # form, Meta channels) goes through — into "asked about" timeline
         # events plus lead.data, so the CRM push carries it too.
         catalog_events = []
+        interest_titles = []
         if conversation is not None:
             meta = dict(getattr(conversation, "visitor_metadata", None) or {})
             stash = meta.pop("catalog_interests", None) or []
-            for it in stash:
-                title = str(it.get("title") or it.get("sku") or "")[:200]
+            # Two intent levels, two timeline shapes (mirrors
+            # tools.builtin._record_catalog_interest): items the visitor
+            # explicitly ASKED about get one event each; items merely SHOWN
+            # as cards collapse into ONE grouped browse event — a 6-card
+            # batch must never become 6 timeline rows.
+            asked = [it for it in stash if it.get("kind") == "asked"]
+            shown = [it for it in stash if it.get("kind") != "asked"]
+
+            def _title(it):
+                return str(it.get("title") or it.get("sku") or "")[:200]
+
+            common = {
+                "source": source or "",
+                "agent": touchpoint["agent"],
+                "conversation_id": touchpoint["conversation_id"],
+            }
+            for it in asked:
                 catalog_events.append({
-                    "event": "catalog_view",
-                    "item": title,
+                    "event": "catalog_view", "item": _title(it),
                     "sku": it.get("sku"),
-                    "source": source or "",
-                    "at": it.get("at") or touchpoint["at"],
-                    "agent": touchpoint["agent"],
-                    "conversation_id": touchpoint["conversation_id"],
+                    "at": it.get("at") or touchpoint["at"], **common,
                 })
+            if shown:
+                # items/skus stay parallel (title falls back to the sku) so
+                # dedupe can zip them safely.
+                catalog_events.append({
+                    "event": "catalog_browse",
+                    "items": [_title(it) for it in shown],
+                    "skus": [it.get("sku") for it in shown],
+                    "at": shown[-1].get("at") or touchpoint["at"], **common,
+                })
+            # Asked-about items lead the interest list — they're the
+            # stronger signal (email chips and CRM read this). They're ALSO
+            # kept separately in data["catalog_asked"]: "tell me more about
+            # X" is a different statement than "was shown X in a batch", and
+            # the notification email shows only the former when it exists.
+            asked_titles = list(dict.fromkeys(
+                [_title(it) for it in asked if _title(it)]
+            ))
+            interest_titles = list(dict.fromkeys(
+                asked_titles + [_title(it) for it in shown if _title(it)]
+            ))
+            if asked_titles:
+                data = dict(data)
+                data["catalog_asked"] = asked_titles
             if stash:
                 try:
                     conversation.visitor_metadata = meta
                     conversation.save(update_fields=["visitor_metadata"])
                 except Exception:
                     pass  # stash drain is best-effort; worst case = dup event
-        interest_titles = [e["item"] for e in catalog_events if e["item"]]
         if interest_titles:
             data = dict(data)
             data["catalog_interests"] = interest_titles
@@ -354,6 +388,7 @@ class LeadCapture(models.Model):
         if existing is not None:
             merged = dict(existing.data or {})
             prior_interests = list(merged.get("catalog_interests") or [])
+            prior_asked = list(merged.get("catalog_asked") or [])
             for k, v in data.items():
                 if v:
                     merged[k] = v
@@ -361,6 +396,10 @@ class LeadCapture(models.Model):
                 # Union, not overwrite — a repeat contact accumulates interests.
                 merged["catalog_interests"] = list(
                     dict.fromkeys(prior_interests + interest_titles)
+                )[:20]
+            if data.get("catalog_asked"):
+                merged["catalog_asked"] = list(
+                    dict.fromkeys(prior_asked + list(data["catalog_asked"]))
                 )[:20]
             existing.data = merged
             existing.name = existing.name or _t("name", 200)
@@ -372,14 +411,37 @@ class LeadCapture(models.Model):
                 if s and s not in srcs:
                     srcs.append(s)
             existing.sources = srcs
+            # Promote the primary (indexed) source: a capture from a REAL
+            # channel must win over a prior "other" (dashboard "Test your bot")
+            # capture, otherwise the merged lead stays source="other" and the
+            # account Leads page — which excludes "other" — hides it forever.
+            # Most-recent real channel wins.
+            _real = {cls.SOURCE_WIDGET, cls.SOURCE_MESSENGER, cls.SOURCE_INSTAGRAM,
+                     cls.SOURCE_WHATSAPP, cls.SOURCE_API}
+            if source in _real:
+                existing.source = source
             existing.capture_count = (existing.capture_count or 1) + 1
             # Catalog events go before the capture touchpoint (they happened
-            # first), deduped by sku against events already on the timeline.
-            seen_skus = {
-                t.get("sku") for t in (existing.touchpoints or [])
-                if t.get("event") == "catalog_view"
-            }
-            new_events = [e for e in catalog_events if e.get("sku") not in seen_skus]
+            # first), deduped by sku against events already on the timeline
+            # (both per-item views and grouped browse events).
+            seen_skus = set()
+            for t in existing.touchpoints or []:
+                if t.get("event") == "catalog_view":
+                    seen_skus.add(t.get("sku"))
+                elif t.get("event") == "catalog_browse":
+                    seen_skus.update(t.get("skus") or [])
+            new_events = []
+            for e in catalog_events:
+                if e.get("event") == "catalog_browse":
+                    keep = [(s, i) for s, i in zip(e.get("skus") or [],
+                                                   e.get("items") or [])
+                            if s not in seen_skus]
+                    if keep:
+                        new_events.append({**e,
+                                           "skus": [s for s, _ in keep],
+                                           "items": [i for _, i in keep]})
+                elif e.get("sku") not in seen_skus:
+                    new_events.append(e)
             existing.touchpoints = (
                 list(existing.touchpoints or []) + new_events + [touchpoint]
             )

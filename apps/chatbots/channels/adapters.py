@@ -37,6 +37,69 @@ _DEFAULT_FIELDS = [
     {"key": "phone", "label": "Phone number", "type": "tel",   "required": True},
 ]
 
+# Label + input type for each known lead field key. Used to turn the tool's
+# {field: mode} config into the {key,label,type,required} objects the widget
+# form renders.
+_FIELD_META = {
+    "name":     {"label": "Full name",        "type": "text"},
+    "email":    {"label": "Email",            "type": "email"},
+    "phone":    {"label": "Phone number",     "type": "tel"},
+    "company":  {"label": "Company",          "type": "text"},
+    "budget":   {"label": "Budget",           "type": "text"},
+    "location": {"label": "Location / City",  "type": "text"},
+    "interest": {"label": "Interest",         "type": "text"},
+    "notes":    {"label": "Notes",            "type": "text"},
+}
+
+# ── Canonical lead-config resolution ───────────────────────────────────────
+# tool_config.capture_lead.fields is a DICT {field: "required"|"optional"|
+# "skip"} over the qualifying fields below. `name` is NOT a qualifying field —
+# it is always offered (optional). This is the SINGLE source of truth used by
+# BOTH the widget form renderer and the widget_submit_lead server validator, so
+# they can never disagree (that mismatch caused the empty form + the 500).
+_QUALIFYING_FIELDS = ("email", "phone", "budget", "location", "interest")
+_DEFAULT_MODES = {
+    "email": "required", "phone": "optional",
+    "budget": "skip", "location": "skip", "interest": "skip",
+}
+
+
+def _lead_field_modes(cfg: Dict[str, Any]) -> Dict[str, str]:
+    """Effective mode per qualifying field, honoring both config shapes
+    (new {field: mode} dict and the legacy required_fields list)."""
+    cfg = cfg or {}
+    fields = cfg.get("fields")
+    if isinstance(fields, dict) and fields:
+        return {f: str(fields.get(f) or _DEFAULT_MODES[f]).lower() for f in _QUALIFYING_FIELDS}
+    req = cfg.get("required_fields")
+    legacy = ([str(f) for f in req] if isinstance(req, (list, tuple)) and req else ["email", "phone"])
+    return {f: ("required" if f in legacy else _DEFAULT_MODES[f]) for f in _QUALIFYING_FIELDS}
+
+
+def resolve_lead_fields(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Canonical widget lead-form field list [{key,label,type,required}].
+
+    Always leads with an optional Full name, then each non-skipped qualifying
+    field. Guarantees at least one contact channel (email/phone) so a lead is
+    never uncontactable and the form is never name-only.
+    """
+    modes = _lead_field_modes(cfg)
+    out: List[Dict[str, Any]] = [
+        {"key": "name", "label": _FIELD_META["name"]["label"], "type": "text", "required": False}
+    ]
+    for f in _QUALIFYING_FIELDS:
+        if modes.get(f) != "skip":
+            m = _FIELD_META[f]
+            out.append({"key": f, "label": m["label"], "type": m["type"], "required": modes[f] == "required"})
+    if not any(x["key"] in ("email", "phone") for x in out):
+        out.append({"key": "email", "label": "Email", "type": "email", "required": True})
+    return out
+
+
+def resolve_required_lead_keys(cfg: Dict[str, Any]) -> List[str]:
+    """The field keys the visitor MUST provide — same source as the form."""
+    return [f["key"] for f in resolve_lead_fields(cfg) if f.get("required")]
+
 # Missing field → Meta one-tap quick-reply content type.
 _QR_CONTENT = {"email": "user_email", "phone": "user_phone_number"}
 
@@ -121,12 +184,17 @@ class WidgetAdapter(ChannelAdapter):
         )
 
     def render_lead_request(self, req: Dict[str, Any]) -> Dict[str, Any]:
-        cfg = (req or {}).get("config") or {}
+        req = req or {}
+        cfg = req.get("config") or {}
         return {
             "lead_form": {
-                "title": cfg.get("form_title") or "Could you share your details?",
+                "title": cfg.get("form_title") or "Let's get you connected",
+                "subtitle": (
+                    cfg.get("form_subtitle")
+                    or "Share your details and our team will reach out shortly."
+                ),
                 "submit_label": cfg.get("submit_label") or "Submit",
-                "fields": cfg.get("fields") or _DEFAULT_FIELDS,
+                "fields": resolve_lead_fields(cfg),
             }
         }
 
@@ -170,7 +238,10 @@ class WidgetAdapter(ChannelAdapter):
                 "items": items,
                 "link_label": req.get("link_label") or "View details",
             }
-        chips = [str(q).strip() for q in (req.get("quick_replies") or []) if str(q).strip()]
+        # Only real string labels are tappable. Drop any non-string (e.g. a
+        # range field's {min,max,min_num,max_num} dict) so raw payloads can
+        # NEVER render as a quick-reply chip.
+        chips = [q.strip() for q in (req.get("quick_replies") or []) if isinstance(q, str) and q.strip()]
         if chips:
             out["quick_replies"] = chips[:6]
         return out
@@ -229,7 +300,10 @@ class MessengerAdapter(ChannelAdapter):
                 "items": items,
                 "link_label": req.get("link_label") or "View details",
             }
-        chips = [str(q).strip() for q in (req.get("quick_replies") or []) if str(q).strip()]
+        # Only real string labels are tappable. Drop any non-string (e.g. a
+        # range field's {min,max,min_num,max_num} dict) so raw payloads can
+        # NEVER render as a quick-reply chip.
+        chips = [q.strip() for q in (req.get("quick_replies") or []) if isinstance(q, str) and q.strip()]
         if chips:
             out["quick_replies"] = [
                 # Meta text quick replies: title ≤20 chars, payload echoed back.

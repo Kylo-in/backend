@@ -160,8 +160,37 @@ def seed_from_template(catalog: Catalog, template_id: str) -> None:
     ])
 
 
+# Control parameters of the suggest_from_catalog tool schema (see
+# apps/chatbots/tools/builtin.py). A catalog field keyed like one of these —
+# or with the exclude_ prefix, or an option equal to the OOV sentinel — would
+# collide with tool arguments and misroute filters. Field keys are
+# auto-prefixed at creation; sentinel-shaped options are dropped at write
+# time. Kept in sync with the tool by test_reserved_keys.py.
+RESERVED_FIELD_KEYS = frozenset({"item", "reset", "show_more", "filters", "exclude"})
+RESERVED_FIELD_PREFIX = "exclude_"
+_OOV_NORM = "othernotlisted"    # normalized OOV_SENTINEL from the tool schema
+
+
+def sanitize_options(options) -> list:
+    """Clean a choice-field options list: trimmed, deduped (case/punct
+    insensitive), and never containing the tool's OOV sentinel."""
+    out, seen = [], set()
+    for o in options or []:
+        s = str(o).strip()
+        n = re.sub(r"[^a-z0-9]+", "", s.lower())
+        if not s or not n or n == _OOV_NORM or n in seen:
+            continue
+        seen.add(n)
+        out.append(s)
+    return out
+
+
 def unique_field_key(catalog: Catalog, name: str) -> str:
     base = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")[:40] or "field"
+    # Reserved tool-argument names can never become field keys — a field
+    # keyed `item` or `exclude_city` would hijack the tool's own parameters.
+    if base in RESERVED_FIELD_KEYS or base.startswith(RESERVED_FIELD_PREFIX):
+        base = f"f_{base}"[:40]
     key, n = base, 2
     existing = set(catalog.fields.values_list("key", flat=True))
     while key in existing:

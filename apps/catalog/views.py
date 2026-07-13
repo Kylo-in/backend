@@ -17,7 +17,8 @@ from apps.users.services.team import account_owner, can
 from .models import Catalog, CatalogField, CatalogItem
 from .services import (
     catalog_payload, clean_card_slots, clean_unit, clean_values, field_payload,
-    generate_sku, item_payload, seed_from_template, unique_field_key,
+    generate_sku, item_payload, sanitize_options, seed_from_template,
+    unique_field_key,
     used_by_map,
 )
 from .templates import VALID_TEMPLATE_IDS
@@ -160,7 +161,7 @@ class FieldListCreateView(APIView):
             name=name[:80],
             desc=str(request.data.get("desc", ""))[:200],
             type=ftype,
-            options=[str(o).strip() for o in options if str(o).strip()] if ftype == "choice" else [],
+            options=sanitize_options(options) if ftype == "choice" else [],
             filterable=bool(request.data.get("filterable", False)),
             show_on_card=bool(request.data.get("show_on_card", True)),
             unit=unit,
@@ -194,7 +195,7 @@ class FieldDetailView(APIView):
             options = request.data["options"] or []
             if not isinstance(options, list):
                 return Response({"detail": "options must be a list."}, status=400)
-            field.options = [str(o).strip() for o in options if str(o).strip()]
+            field.options = sanitize_options(options)
         if "filterable" in request.data:
             field.filterable = bool(request.data["filterable"])
         if "show_on_card" in request.data:
@@ -251,6 +252,25 @@ class ItemListCreateView(APIView):
         except IntegrityError:
             return Response({"detail": f"An item with sku '{sku}' already exists."}, status=400)
         return Response(item_payload(item), status=status.HTTP_201_CREATED)
+
+    def delete(self, request, catalog_id):
+        """Bulk-delete items. Body: {"ids": [...]} for a selection, or
+        {"all": true} to clear the whole catalog. One request, not N."""
+        if not can(request.user, "edit"):
+            return _forbid("edit")
+        catalog = _get_catalog(request, catalog_id)
+        qs = catalog.items.all()
+        if not request.data.get("all"):
+            ids = request.data.get("ids")
+            if not (isinstance(ids, list) and ids):
+                return Response(
+                    {"detail": "Provide a non-empty 'ids' list or 'all': true."},
+                    status=400,
+                )
+            qs = qs.filter(id__in=ids)
+        count = qs.count()
+        qs.delete()
+        return Response({"deleted": count}, status=200)
 
 
 class ItemImportView(APIView):
@@ -325,12 +345,14 @@ class ItemImportView(APIView):
                     existing[sku] = item
                     created += 1
 
-            # Grow choice options with values first seen in this import.
+            # Grow choice options with values first seen in this import —
+            # sanitized, so an import can never smuggle in the tool's OOV
+            # sentinel or casing duplicates.
             for key, opts in new_options.items():
                 if not opts:
                     continue
                 f = choice_fields[key]
-                f.options = list(f.options or []) + sorted(opts)
+                f.options = sanitize_options(list(f.options or []) + sorted(opts))
                 f.save(update_fields=["options"])
 
         return Response({
