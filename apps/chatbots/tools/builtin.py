@@ -830,7 +830,14 @@ _NEGATION_TAIL_RE = re.compile(
     r"(?:in|from|at|near)?\s*|"
     r"apart\s+from\s+|other\s+than\s+|except(?:\s+for)?\s+|excluding\s+|"
     r"besides\s+|away\s+from\s+|anywhere\s+but\s+|avoid(?:ing)?\s+|"
-    r"(?:don'?t|do\s+not|doesn'?t)\s+want\s+|without\s+|no\s+)"
+    # "no X" negates ("no plots please") — but discourse-"no" corrects the
+    # PREVIOUS statement, not what follows it ("no want flats in thane",
+    # "no i need 3bhk", "no show me villas"): seen live 2026-07-13, that
+    # misfire excluded Thane and produced "215 apartments in Thane".
+    r"(?:don'?t|do\s+not|doesn'?t)\s+want\s+|without\s+|"
+    r"no\s+(?!i\b|we\b|want|need|show|give|let|make|find|looking|actually|"
+    r"wait|just|please|can\b|could|thanks|instead|sorry)"
+    r")"
     r"([^,.;!?]{1,60})",
     re.IGNORECASE,
 )
@@ -2630,12 +2637,49 @@ class SuggestFromCatalogTool(Tool):
             )
         else:
             guidance = (
-                "Nothing matched these constraints. Say so honestly. You may "
-                "relax ONE constraint and call again to offer the closest "
-                "alternatives — tell the visitor you're doing that. NEVER "
+                "Nothing matched these constraints. Say so honestly. NEVER "
                 "invent or describe a property yourself: only items returned "
                 "by this tool exist."
             )
+
+        # ── Verified alternatives on a dead end ──────────────────────────────
+        # When active filters produced ZERO matches, compute — per filter —
+        # the values that WOULD produce a match with every OTHER filter kept.
+        # The model may then suggest ONLY these (each one is provably a live
+        # combination), never a guess. Guess-suggestions cascade into dead
+        # ends: seen live 2026-07-13 ("try Eldeco" → none in Thane → "try
+        # Chennai" → no Eldeco there → "try DLF" → none → …).
+        alternatives: Dict[str, list] = {}
+        if not matched and applied:
+            for key in list(applied.keys()):
+                f = by_key.get(key)
+                if f is None or f.type != "choice":
+                    continue
+                others = {k: v for k, v in applied.items() if k != key}
+                pool = [i for i in items if _match_ok(i, others)]
+                vals = _live_options(key, pool)
+                if vals:
+                    alternatives[key] = vals
+            if alternatives:
+                parts = "; ".join(
+                    f"{by_key[k].name if k in by_key else k}: "
+                    + ", ".join(v[:6])
+                    for k, v in alternatives.items()
+                )
+                guidance += (
+                    f" VERIFIED alternatives (keeping their other filters): "
+                    f"{parts}. Suggest ONLY from these lists — every value "
+                    "here is guaranteed to have matching items with the rest "
+                    "of their constraints kept. Do NOT propose any other "
+                    "city/developer/type combination: it may not exist and "
+                    "you'd dead-end the visitor again."
+                )
+                # One-tap chips for the most decisive field (fewest options).
+                if ctx.channel in ("widget", "messenger") and not display_cards:
+                    best = min(alternatives.items(), key=lambda t: len(t[1]))
+                    ctx.catalog_request = {
+                        "quick_replies": [str(v) for v in best[1][:6]]
+                    }
 
         # Pagination guidance — applies to EVERY card-showing path (plain
         # results AND narrow-with-cards): tell the model how to get the next
@@ -2886,5 +2930,6 @@ class SuggestFromCatalogTool(Tool):
             **({"unknown_filter_keys": unknown_keys} if unknown_keys else {}),
             **({"disabled_filters": disabled_filters} if disabled_filters else {}),
             **({"not_covered": oov_fields} if oov_fields else {}),
+            **({"valid_alternatives": alternatives} if alternatives else {}),
             "guidance": guidance,
         })

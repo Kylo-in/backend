@@ -38,7 +38,7 @@ class PlanAdmin(admin.ModelAdmin):
 @admin.register(Subscription)
 class SubscriptionAdmin(admin.ModelAdmin):
     list_display = [
-        "user", "plan", "status_badge", "trial_end",
+        "user", "plan", "status_badge", "comped", "trial_end",
         "trial_messages_used", "trial_messages_total",
         "current_period_end", "cancel_at_period_end", "created_at",
     ]
@@ -46,6 +46,14 @@ class SubscriptionAdmin(admin.ModelAdmin):
     search_fields = ["user__email", "razorpay_subscription_id", "razorpay_customer_id"]
     raw_id_fields = ["user"]
     readonly_fields = ["created_at", "updated_at"]
+
+    def comped(self, obj):
+        """Which feature overrides are set, e.g. '+analytics −leads'."""
+        ov = obj.feature_overrides or {}
+        if not ov:
+            return ""
+        return " ".join(("+" if v else "−") + k for k, v in sorted(ov.items()))
+    comped.short_description = "Overrides"
 
     def status_badge(self, obj):
         colors = {

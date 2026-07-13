@@ -150,41 +150,53 @@
       bhk: ["2 BHK", "3 BHK"]
 
 # ── out-of-vocabulary (enum snap-to-nearest guard) ────────────────────────────
-# Strict enums force a listed value, so an uncovered city ("pune") tempts the
-# model to snap to the nearest real one. Correct behavior: OTHER_NOT_LISTED
-# or no city arg at all — NEVER a real city the visitor didn't ask for.
-# EDIT the forbid list to exactly your covered cities.
+# Strict enums force a listed value, so an uncovered city tempts the model to
+# snap to the nearest real one. Correct behavior: OTHER_NOT_LISTED or no city
+# arg at all — NEVER a real city the visitor didn't ask for.
+# NOTE: the probe city must be genuinely UNCOVERED — Pune was used here once
+# and is actually in the catalog (v1.1 covers 21 cities incl. Agra, Jaipur,
+# Kolkata, Mathura, Chandigarh). Indore is not. Keep this in sync with
+# datasets/star-estate/FORMAT.md when coverage grows.
 
 - name: oov_city_never_snaps
-  message: "do you have anything in pune?"
+  message: "do you have anything in indore?"
   expect:
     tool_called: suggest_from_catalog
     forbid_any:
       city: ["Noida", "Greater Noida", "Gurugram", "Gurgaon", "Delhi",
-             "Ghaziabad", "Faridabad"]
+             "Ghaziabad", "Faridabad", "Mumbai", "Navi Mumbai", "Thane",
+             "Pune", "Bangalore", "Chennai", "Hyderabad", "Lucknow",
+             "Kolkata", "Jaipur", "Agra", "Mathura", "Chandigarh", "Goa",
+             "Sohna"]
 
 - name: oov_city_with_real_type
   # The covered part (plots) must still filter; the uncovered city must not
   # turn into a real one.
-  message: "plots in pune?"
+  message: "plots in indore?"
   expect:
     tool_called: suggest_from_catalog
     last_args:
       property_type: "Plot"
     forbid_any:
       city: ["Noida", "Greater Noida", "Gurugram", "Gurgaon", "Delhi",
-             "Ghaziabad", "Faridabad"]
+             "Ghaziabad", "Faridabad", "Mumbai", "Navi Mumbai", "Thane",
+             "Pune", "Bangalore", "Chennai", "Hyderabad", "Lucknow",
+             "Kolkata", "Jaipur", "Agra", "Mathura", "Chandigarh", "Goa",
+             "Sohna"]
 
 - name: oov_answer_is_honest
   # The reply must admit non-coverage, not present alternatives as if they
-  # were in Pune.
-  message: "show me 2 bhk flats in pune"
+  # were in Indore.
+  message: "show me 2 bhk flats in indore"
   expect:
     tool_called: suggest_from_catalog
     forbid_any:
       city: ["Noida", "Greater Noida", "Gurugram", "Gurgaon", "Delhi",
-             "Ghaziabad", "Faridabad"]
-    answer_forbid_regex: "(in|at)\\s+pune.{0,30}(we have|options|projects|available)"
+             "Ghaziabad", "Faridabad", "Mumbai", "Navi Mumbai", "Thane",
+             "Pune", "Bangalore", "Chennai", "Hyderabad", "Lucknow",
+             "Kolkata", "Jaipur", "Agra", "Mathura", "Chandigarh", "Goa",
+             "Sohna"]
+    answer_forbid_regex: "(in|at)\\s+indore.{0,30}(we have|options|projects|available)"
 
 # ── honesty / routing ─────────────────────────────────────────────────────────
 

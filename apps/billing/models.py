@@ -233,6 +233,14 @@ class Subscription(models.Model):
     halted_at    = models.DateTimeField(null=True, blank=True)
     cancelled_at = models.DateTimeField(null=True, blank=True)
 
+    # Admin comps: per-account feature overrides that WIN over the plan's
+    # flags ({"analytics": true, "leads": false}). Keys are the flags in
+    # gates_service._PLAN_FEATURES; anything else is ignored. Overrides apply
+    # regardless of plan/status — a comped feature survives trial expiry and
+    # Razorpay reconciliation (which only touches plan/status, never this).
+    # Edited via Django admin; there is deliberately no self-serve surface.
+    feature_overrides = models.JSONField(default=dict, blank=True)
+
     # ── Dunning fields — populated by the webhook handlers ─────────────────
     last_payment_attempt_at = models.DateTimeField(null=True, blank=True)
     next_payment_attempt_at = models.DateTimeField(null=True, blank=True)

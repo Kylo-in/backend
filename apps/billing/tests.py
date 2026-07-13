@@ -859,6 +859,7 @@ def _upgrade_fixtures(state="MH"):
     return sub, launch, growth
 
 
+@override_settings(KYLO_STATE_CODE="MH")   # pin: the intra/inter expectations below assume MH
 class ProrationMathTest(TestCase):
     """compute_proration produces the right Decimal numbers per state."""
 
@@ -914,6 +915,7 @@ class ProrationMathTest(TestCase):
             compute_proration(sub, growth)
 
 
+@override_settings(KYLO_STATE_CODE="MH")   # pin: GST split expectations assume MH
 class CreateUpgradeOrderTest(TestCase):
     """create_upgrade_order calls Razorpay, persists draft Invoice."""
 
