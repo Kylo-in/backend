@@ -44,6 +44,127 @@ def _wants_contact(text) -> bool:
     return bool(text and _CONTACT_INTENT_RE.search(text))
 
 
+# ── Consent after an offer ────────────────────────────────────────────────────
+# When the bot just OFFERED to connect the visitor ("I can connect you with
+# our team", "would you like a site visit?"), a short affirmative reply is
+# consent — even misspelled. Seen live 2026-07-13: the visitor answered "sur"
+# (= sure) and the model read it as locality Sur, Mumbai. Context makes the
+# meaning unambiguous, so the guard is deterministic: short affirmative +
+# offer in the previous bot message → force capture_lead.
+
+_OFFER_TO_CONNECT_RE = re.compile(
+    r"(connect\s+(?:you|with)|our\s+team\s+(?:can|will|to)|share\s+pricing|"
+    r"pricing\s+(?:details|information)|arrange\s+a\s+site\s+visit|"
+    r"site\s+visit|get\s+in\s+touch|reach\s+out|follow\s+up|would\s+you\s+like|"
+    # Form-shown turns count as offers too, so "stop"/"no" right after the
+    # form appears registers as a decline (withdrawal).
+    r"contact\s+form|fill\s+(?:it|in|out|the\s+form)|share\s+your\s+details)",
+    re.IGNORECASE,
+)
+
+_AFFIRM_WORDS = (
+    "yes", "yeah", "yep", "ya", "y", "sure", "ok", "okay", "k", "fine",
+    "alright", "please", "definitely", "absolutely", "of course", "why not",
+    "go ahead", "sounds good", "yes please", "yeah sure", "ok sure",
+    "sure thing", "haan", "ha", "theek hai",
+)
+
+
+# One-edit typo tolerance (sur→sure) — single implementation shared with the
+# catalog tool's fuzzy option matching.
+from apps.chatbots.tools.builtin import _edit1  # noqa: E402
+
+
+def _is_short_affirmative(text) -> bool:
+    """'sure' / 'ok' / 'sur' / 'yess' — short consent, typo-tolerant. Longer
+    or qualified replies ('sure but later') never match."""
+    t = re.sub(r"[^a-z ]", "", (text or "").lower()).strip()
+    if not t or len(t) > 20:
+        return False
+    if t in _AFFIRM_WORDS:
+        return True
+    # Fuzzy only against words long enough that one edit can't cross into
+    # real vocabulary ('ya'→'y' is fine; 'sur'→'sure' is the point).
+    return any(_edit1(t, w) for w in _AFFIRM_WORDS if len(w) >= 3)
+
+
+def _last_bot_message(conversation_history) -> str:
+    return next(
+        (m.get("content") or "" for m in reversed(conversation_history or [])
+         if m.get("role") == "assistant"),
+        "",
+    )
+
+
+def _consented_to_offer(user_message, conversation_history) -> str:
+    """Short affirmative reply directly after a bot message that offered to
+    connect / share pricing / arrange a visit. Returns the OFFER TEXT (so the
+    caller can route: a site-visit offer + booking skill → slot picker, not
+    the contact form), or '' when this isn't consent."""
+    if not _is_short_affirmative(user_message):
+        return ""
+    last_bot = _last_bot_message(conversation_history)
+    return last_bot if _OFFER_TO_CONNECT_RE.search(last_bot) else ""
+
+
+# When the ACCEPTED offer was about a visit/demo/meeting and the booking
+# skill is on, the slot picker is the better response (it collects contact
+# details anyway) — mirrors the existing force_booking-over-capture priority.
+_BOOKING_OFFER_RE = re.compile(
+    r"site\s+visit|demo|schedule|meeting|book\b", re.IGNORECASE,
+)
+
+# The mirror of consent: a short decline after the offer. Remembered on the
+# conversation so the bot never nags — one offer, one answer.
+_DECLINE_WORDS = (
+    "no", "nope", "nah", "na", "noo", "not now", "later", "maybe later",
+    "no thanks", "no thank you", "not interested", "not really", "not yet",
+    "nahi", "skip", "leave it", "stop", "cancel", "forget it", "dont want",
+    "dont want to", "rehne do",
+)
+
+
+def _is_short_decline(text) -> bool:
+    t = re.sub(r"[^a-z ]", "", (text or "").lower()).strip()
+    if not t or len(t) > 20:
+        return False
+    if t in _DECLINE_WORDS:
+        return True
+    return any(_edit1(t, w) for w in _DECLINE_WORDS if len(w) >= 4)
+
+
+def _declined_offer(user_message, conversation_history) -> bool:
+    """Short decline directly after a bot message that offered to connect."""
+    return bool(
+        _is_short_decline(user_message)
+        and _OFFER_TO_CONNECT_RE.search(_last_bot_message(conversation_history))
+    )
+
+
+# Bare contact info: a message that IS an email or a phone number is the
+# strongest consent there is — no intent words needed ("9876543210" pasted
+# mid-chat). Phone requires 10-15 digits so budgets/pincodes never match.
+_BARE_EMAIL_RE = re.compile(r"[^\s@]+@[^\s@]+\.[^\s@]{2,}")
+_BARE_PHONE_RE = re.compile(r"(?<![\w\d])\+?\d[\d\s().\-]{8,16}\d(?![\w\d])")
+
+
+def _bare_contact_info(text) -> bool:
+    t = (text or "").strip()
+    if not t or len(t) > 120:
+        return False
+    if _BARE_EMAIL_RE.search(t):
+        return True
+    m = _BARE_PHONE_RE.search(t)
+    if not m:
+        return False
+    # Currency amounts ("₹ 5000000000") are budgets, not phone numbers.
+    start = max(0, m.start() - 4)
+    if re.search(r"(₹|rs\.?|inr)\s*$", t[start:m.start()], re.IGNORECASE):
+        return False
+    digits = re.sub(r"\D", "", m.group(0))
+    return 10 <= len(digits) <= 15
+
+
 _MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
 
 
@@ -1246,6 +1367,20 @@ class ChatbotService:
             })
         # Lead-capture behaviour nudges (only relevant when the skill is on).
         _meta = (getattr(conversation, "visitor_metadata", None) or {}) if conversation is not None else {}
+
+        # Context-dependent short replies to the bot's last offer: "sure"/
+        # "sur" = consent (returns the offer text for routing), "no thanks"/
+        # "not now" = decline (remembered — one offer, one answer, no nagging).
+        consent_offer = _consented_to_offer(user_message, conversation_history)
+        declined_now = _declined_offer(user_message, conversation_history)
+        if declined_now and conversation is not None and not _meta.get("offer_declined"):
+            try:
+                _meta = {**_meta, "offer_declined": True}
+                conversation.visitor_metadata = _meta
+                await sync_to_async(conversation.save)(update_fields=["visitor_metadata"])
+            except Exception:
+                logger.warning("could not persist offer_declined", exc_info=True)
+
         if _meta.get("lead_captured"):
             messages.append({
                 "role": "system",
@@ -1256,6 +1391,15 @@ class ChatbotService:
                     "capture_lead tool. Assume the team will follow up."
                 ),
             })
+        elif _meta.get("offer_declined"):
+            # The visitor said no to the connect offer — reactive only from
+            # here: never re-offer, never call capture_lead proactively.
+            messages.append({"role": "system", "content": (
+                "The visitor DECLINED the offer to connect with the team. "
+                "Do not offer again and do not call the capture_lead tool "
+                "proactively. Only if the visitor explicitly asks to be "
+                "contacted (or shares their contact details) may you call it."
+            )})
         elif "capture_lead" in (getattr(chatbot, "enabled_tools", []) or []):
             # The channel adapter supplies the capture guidance for this channel.
             from apps.chatbots.channels.adapters import get_adapter
@@ -1344,13 +1488,26 @@ class ChatbotService:
         force_booking = (
             "book_meeting" in instances
             and not _meta.get("meeting")
-            and _wants_booking(user_message)
+            and (
+                _wants_booking(user_message)
+                # "sure" to a site-visit/demo offer → slot picker beats form.
+                or bool(consent_offer and _BOOKING_OFFER_RE.search(consent_offer))
+            )
         )
         force_capture = (
             not force_booking
             and "capture_lead" in instances
             and not _meta.get("lead_captured")
-            and _wants_contact(user_message)
+            and not declined_now
+            and (
+                _wants_contact(user_message)
+                # "sure"/"ok"/typo'd consent right after the bot OFFERED to
+                # connect — context makes it unambiguous; never let the model
+                # reinterpret it as a filter value ("sur" → locality Sur).
+                or bool(consent_offer)
+                # A message that IS an email/phone is consent all by itself.
+                or _bare_contact_info(user_message)
+            )
         )
 
         # Track cumulative token + cost across every OpenAI call in this turn —
