@@ -176,14 +176,27 @@
         opacity: 0;
         visibility: hidden;
         pointer-events: none;
-        transform: translateY(14px) scale(0.98);
+        transform: translateY(24px) scale(0.9);
         transform-origin: ${isBottom ? 'bottom' : 'top'} ${isRight ? 'right' : 'left'};
-        transition: opacity 0.26s ease, transform 0.28s cubic-bezier(0.16,1,0.3,1), visibility 0.26s;
+        transition: opacity 0.24s ease, transform 0.42s cubic-bezier(0.26,1.36,0.42,1), visibility 0.24s;
       `;
     },
 
+    // Springy scale-up from the launcher corner on open; quicker, quieter
+    // ease-in on close (asymmetric timing feels premium).
+    _OPEN_TRANSITION:
+      'opacity 0.24s ease, transform 0.42s cubic-bezier(0.26,1.36,0.42,1), visibility 0.24s',
+    _CLOSE_TRANSITION:
+      'opacity 0.18s ease, transform 0.2s cubic-bezier(0.4,0,1,1), visibility 0.2s',
+
     showIframe: function () {
       if (!this.iframe) return;
+      // Only swap the transition on a real closed→open change. handleResize /
+      // expand also call showIframe while already visible — clobbering the
+      // transition there would kill the width/height expand animation.
+      if (this.iframe.style.opacity !== '1') {
+        this.iframe.style.transition = this._OPEN_TRANSITION;
+      }
       this.iframe.style.visibility = 'visible';
       this.iframe.style.pointerEvents = 'auto';
       this.iframe.style.opacity = '1';
@@ -192,13 +205,35 @@
 
     hideIframe: function () {
       if (!this.iframe) return;
+      this.iframe.style.transition = this._CLOSE_TRANSITION;
       this.iframe.style.opacity = '0';
-      this.iframe.style.transform = 'translateY(14px) scale(0.98)';
+      this.iframe.style.transform = 'translateY(24px) scale(0.9)';
       this.iframe.style.pointerEvents = 'none';
       this.iframe.style.visibility = 'hidden';
     },
 
     createButton: function () {
+      // Hover/active states live in a stylesheet (not JS mouse listeners) so
+      // they never fight inline styles and get proper :active handling.
+      if (!document.getElementById('kylo-launcher-styles')) {
+        const st = document.createElement('style');
+        st.id = 'kylo-launcher-styles';
+        st.textContent = `
+          #kylo-chat-button:hover {
+            transform: scale(1.07);
+            box-shadow: 0 14px 30px rgba(15,23,42,0.4);
+          }
+          #kylo-chat-button:active {
+            transform: scale(0.94);
+            transition-duration: 0.1s;
+          }
+          @media (prefers-reduced-motion: reduce) {
+            #kylo-chat-button, #kylo-chatbot-iframe { transition: none !important; }
+          }
+        `;
+        document.head.appendChild(st);
+      }
+
       const button = document.createElement('button');
       button.id = 'kylo-chat-button';
       button.type = 'button';
@@ -471,15 +506,19 @@
       }
     },
 
-    /* ── Unread badge ──────────────────────────────────────────────── */
+    /* ── Unread badge ──────────────────────────────────────────────
+       A child of the launcher itself, so it can never drift out of
+       alignment when the button moves or the page resizes. */
     createBadge: function () {
+      if (!this.button) return;
       const badge = document.createElement('div');
       badge.id = 'kylo-unread-badge';
       badge.style.cssText = `
-        position: fixed;
-        z-index: 1000000;
-        width: 18px;
-        height: 18px;
+        position: absolute;
+        top: -2px;
+        right: -2px;
+        width: 16px;
+        height: 16px;
         border-radius: 50%;
         background: #ef4444;
         border: 2px solid #ffffff;
@@ -491,24 +530,16 @@
         color: #fff;
         font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
         pointer-events: none;
-        transition: transform 0.2s ease, opacity 0.2s ease;
+        transition: transform 0.25s cubic-bezier(0.34,1.56,0.64,1), opacity 0.2s ease;
         transform: scale(0);
         opacity: 0;
       `;
-      document.body.appendChild(badge);
+      this.button.appendChild(badge);
       this.badge = badge;
-      this.repositionBadge();
     },
 
     repositionBadge: function () {
-      if (!this.badge || !this.button) return;
-      const position = this.config.position || 'bottom-right';
-      const isBottom = position.includes('bottom');
-      const isRight  = position.includes('right');
-      this.badge.style.bottom = isBottom ? '62px' : 'auto';
-      this.badge.style.top    = isBottom ? 'auto' : '62px';
-      this.badge.style.right  = isRight  ? '14px' : 'auto';
-      this.badge.style.left   = isRight  ? 'auto' : '14px';
+      /* No-op: the badge is anchored inside the launcher button. */
     },
 
     showBadge: function () {
@@ -554,6 +585,22 @@
       const hasAvatar = avatarUrl && avatarUrl.startsWith('http');
       const initial   = botName.charAt(0).toUpperCase();
 
+      // Theme-aware palette: follow the widget theme ('auto' → host page).
+      const themePref = this.config.theme || 'light';
+      const isDark = themePref === 'dark' ||
+        (themePref === 'auto' && this.detectHostTheme() === 'dark');
+      const P = isDark ? {
+        bg: '#111a2e', border: 'rgba(255,255,255,0.08)', divider: '#1a2540',
+        name: '#e6eaf2', sub: '#8b96ab', msg: '#cdd6e4', dot: '#3b4a6b',
+        closeIdle: '#8b96ab', closeHoverBg: '#1a2540', closeHover: '#cdd6e4',
+        shadow: '0 12px 40px rgba(0,0,0,0.5), 0 3px 10px rgba(0,0,0,0.3)'
+      } : {
+        bg: '#ffffff', border: 'rgba(0,0,0,0.05)', divider: '#f1f5f9',
+        name: '#0f172a', sub: '#64748b', msg: '#1e293b', dot: '#cbd5e1',
+        closeIdle: '#94a3b8', closeHoverBg: '#f1f5f9', closeHover: '#475569',
+        shadow: '0 12px 40px rgba(15,23,42,0.16), 0 3px 10px rgba(15,23,42,0.07)'
+      };
+
       // Inject CSS once (typing dots + hover only — no entrance animation)
       if (!document.getElementById('kylo-bubble-styles')) {
         const s = document.createElement('style');
@@ -598,13 +645,13 @@
         ${isBottom ? 'bottom: 90px;' : 'top: 90px;'}
         ${isRight  ? 'right: 16px;'  : 'left: 16px;'}
         width: 272px;
-        background: #ffffff;
+        background: ${P.bg};
         border-radius: 18px;
-        box-shadow: 0 12px 40px rgba(15,23,42,0.16), 0 3px 10px rgba(15,23,42,0.07);
+        box-shadow: ${P.shadow};
         z-index: 999997;
         font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
         cursor: pointer;
-        border: 1px solid rgba(0,0,0,0.05);
+        border: 1px solid ${P.border};
         overflow: visible;
         opacity: 0;
         transform: translateY(14px) scale(0.93);
@@ -616,14 +663,14 @@
       const tailRot   = isBottom ? '45deg' : '225deg';
 
       bubble.innerHTML = `
-        <div style="padding:14px 14px 12px;display:flex;align-items:center;gap:10px;border-bottom:1px solid #f1f5f9;">
+        <div style="padding:14px 14px 12px;display:flex;align-items:center;gap:10px;border-bottom:1px solid ${P.divider};">
           <div style="
             position:relative;flex-shrink:0;
             width:38px;height:38px;border-radius:50%;
             background:linear-gradient(135deg,${primary} 0%,${secondary} 100%);
             display:flex;align-items:center;justify-content:center;
             overflow:hidden;
-            box-shadow:0 0 0 3px rgba(255,255,255,1),0 0 0 5px ${primary}33;
+            box-shadow:0 0 0 3px ${P.bg},0 0 0 5px ${primary}33;
           ">
             ${hasAvatar
               ? `<img src="${avatarUrl}" style="width:100%;height:100%;object-fit:cover;border-radius:50%;" />`
@@ -631,14 +678,14 @@
             }
           </div>
           <div style="flex:1;min-width:0;">
-            <div style="font-size:13px;font-weight:700;color:#0f172a;line-height:1.3;">${botName}</div>
-            <div style="font-size:11px;color:#64748b;margin-top:1px;">Typically replies instantly</div>
+            <div style="font-size:13px;font-weight:700;color:${P.name};line-height:1.3;">${botName}</div>
+            <div style="font-size:11px;color:${P.sub};margin-top:1px;">Typically replies instantly</div>
           </div>
           <button id="kylo-bubble-close" style="
             background:transparent;border:none;cursor:pointer;
             width:26px;height:26px;border-radius:50%;
             display:flex;align-items:center;justify-content:center;
-            color:#94a3b8;font-size:16px;line-height:1;
+            color:${P.closeIdle};font-size:16px;line-height:1;
             transition:background 0.15s,color 0.15s;
             flex-shrink:0;margin-right:-2px;margin-top:-2px;
           " title="Dismiss">
@@ -649,12 +696,12 @@
         </div>
         <div style="padding:12px 14px 14px;">
           <div id="kylo-bubble-typing" style="display:flex;align-items:center;gap:5px;height:24px;">
-            <span style="width:7px;height:7px;border-radius:50%;background:#cbd5e1;animation:kyloTyping 1.2s ease-in-out infinite;"></span>
-            <span style="width:7px;height:7px;border-radius:50%;background:#cbd5e1;animation:kyloTyping 1.2s ease-in-out 0.2s infinite;"></span>
-            <span style="width:7px;height:7px;border-radius:50%;background:#cbd5e1;animation:kyloTyping 1.2s ease-in-out 0.4s infinite;"></span>
+            <span style="width:7px;height:7px;border-radius:50%;background:${P.dot};animation:kyloTyping 1.2s ease-in-out infinite;"></span>
+            <span style="width:7px;height:7px;border-radius:50%;background:${P.dot};animation:kyloTyping 1.2s ease-in-out 0.2s infinite;"></span>
+            <span style="width:7px;height:7px;border-radius:50%;background:${P.dot};animation:kyloTyping 1.2s ease-in-out 0.4s infinite;"></span>
           </div>
           <div id="kylo-bubble-msg" style="display:none;">
-            <p style="margin:0;font-size:14px;line-height:1.55;color:#1e293b;">${proactiveMsg}</p>
+            <p style="margin:0;font-size:14px;line-height:1.55;color:${P.msg};">${proactiveMsg}</p>
             <div id="kylo-bubble-cta" style="
               margin-top:11px;
               display:inline-flex;align-items:center;gap:6px;
@@ -674,9 +721,9 @@
         </div>
         <div style="
           position:absolute;${tailEdge}${tailSide}
-          width:13px;height:13px;background:#ffffff;
-          border-right:1px solid rgba(0,0,0,0.05);
-          border-bottom:1px solid rgba(0,0,0,0.05);
+          width:13px;height:13px;background:${P.bg};
+          border-right:1px solid ${P.border};
+          border-bottom:1px solid ${P.border};
           transform:rotate(${tailRot});
         "></div>
       `;
@@ -714,8 +761,8 @@
       // Hover effect on close button
       const closeBtn = bubble.querySelector('#kylo-bubble-close');
       if (closeBtn) {
-        closeBtn.onmouseenter = () => { closeBtn.style.background = '#f1f5f9'; closeBtn.style.color = '#475569'; };
-        closeBtn.onmouseleave = () => { closeBtn.style.background = 'transparent'; closeBtn.style.color = '#94a3b8'; };
+        closeBtn.onmouseenter = () => { closeBtn.style.background = P.closeHoverBg; closeBtn.style.color = P.closeHover; };
+        closeBtn.onmouseleave = () => { closeBtn.style.background = 'transparent'; closeBtn.style.color = P.closeIdle; };
         closeBtn.onclick = (e) => { e.stopPropagation(); this.dismissBubble(); };
       }
 
@@ -773,18 +820,7 @@
     },
 
     attachEventListeners: function () {
-      if (this.button) {
-        this.button.addEventListener('mouseenter', () => {
-          this.button.style.transform = 'scale(1.08)';
-          this.button.style.boxShadow = '0 14px 30px rgba(15,23,42,0.45)';
-        });
-
-        this.button.addEventListener('mouseleave', () => {
-          this.button.style.transform = 'scale(1)';
-          this.button.style.boxShadow = '0 10px 25px rgba(15,23,42,0.35)';
-        });
-      }
-
+      // Launcher hover/active handled in CSS (see createButton).
       window.addEventListener('resize', () => this.handleResize());
     },
 

@@ -725,6 +725,57 @@ def _norm_token(s) -> str:
     return re.sub(r"[^a-z0-9]+", "", str(s).lower())
 
 
+def _edit1(a: str, b: str) -> bool:
+    """True if a and b are within one edit — the typo tolerance shared by the
+    consent guard (chatbot_service imports this) and fuzzy option matching."""
+    if a == b:
+        return True
+    la, lb = len(a), len(b)
+    if abs(la - lb) > 1:
+        return False
+    if la > lb:
+        a, b, la, lb = b, a, lb, la
+    i = j = diff = 0
+    while i < la and j < lb:
+        if a[i] != b[j]:
+            diff += 1
+            if diff > 1:
+                return False
+            if la == lb:
+                i += 1
+            j += 1
+        else:
+            i += 1
+            j += 1
+    return True
+
+
+def _fuzzy_option_candidates(text, options) -> list:
+    """Options a SHORT visitor reply plausibly means. Matching, strictest
+    first: exact normalized equality; then (for replies ≥3 chars) one-edit
+    typos ('eldco' → Eldeco) and prefix completion ('eld' → Eldeco); digit
+    replies match by prefix with a non-digit boundary ('3' → '3 BHK', but
+    NEVER when '3.5 BHK' also exists — ambiguity returns both and the caller
+    binds only on a unique hit)."""
+    t = _norm_token(text)
+    if not t:
+        return []
+    out = []
+    for o in options:
+        n = _norm_token(o)
+        if not n:
+            continue
+        hit = t == n
+        if not hit and len(t) >= 3:
+            hit = _edit1(t, n) or n.startswith(t)
+        if not hit and t.isdigit() and n.startswith(t):
+            nxt = n[len(t):len(t) + 1]
+            hit = not nxt.isdigit()
+        if hit:
+            out.append(str(o))
+    return out
+
+
 def _auto_choice_filters(msg, fields, existing) -> dict:
     """Filterable CHOICE values the visitor named explicitly in `msg`.
 
@@ -892,9 +943,10 @@ _MORE_INTENT_RE = re.compile(
 )
 
 _WILDCARD_INTENT_RE = re.compile(
-    r"\b(?:show\s+(?:me\s+)?(?:all|everything)|see\s+(?:all|everything)|"
+    # ev(?:e?ry|er)thing = everything + the common typos everthing/evrything.
+    r"\b(?:show\s+(?:me\s+)?(?:all|ev(?:e?ry|er)thing)|see\s+(?:all|ev(?:e?ry|er)thing)|"
     r"all\s+(?:of\s+(?:them|it)|projects?|properties|options?|listings?|items?)|"
-    r"everything(?:\s+(?:you\s+have|available))?|start\s+(?:over|again)|"
+    r"ev(?:e?ry|er)thing(?:\s+(?:you\s+have|available))?|start\s+(?:over|again)|"
     r"forget\s+(?:that|it|the\s+filters?)|clear\s+(?:the\s+)?filters?|"
     r"whatever\s+you\s+have)\b",
     re.IGNORECASE,
@@ -1261,6 +1313,42 @@ def _save_catalog_shown(conv, sig, skus) -> None:
         meta.pop("catalog_shown", None)
     conv.visitor_metadata = meta
     conv.save(update_fields=["visitor_metadata"])
+
+
+_ORDINAL_INDEX = {
+    "first": 0, "1st": 0, "second": 1, "2nd": 1, "third": 2, "3rd": 2,
+    "fourth": 3, "4th": 3, "fifth": 4, "5th": 4, "sixth": 5, "6th": 5,
+}
+_ORDINAL_NOUNS = ("one", "option", "item", "project", "property", "card",
+                  "flat", "plot", "apartment", "villa", "listing")
+_ORDINAL_RE = re.compile(
+    r"\b(?:(the)\s+)?(first|second|third|fourth|fifth|sixth|"
+    r"1st|2nd|3rd|4th|5th|6th|last)\b(?:\s+(\w+))?",
+    re.IGNORECASE,
+)
+
+
+def _ordinal_reference(msg, count):
+    """Index into the shown cards a deictic message refers to, or None.
+
+    'the second one' / '2nd option' / 'last one' / (single card) 'that one'.
+    Guards against prose ('first time buyer'): the ordinal must be preceded
+    by 'the', followed by a card-ish noun, or sit at the end of the message.
+    """
+    t = (msg or "").strip().lower()
+    if not t or count <= 0 or len(t) > 60:
+        return None
+    if re.search(r"\b(?:this|that)\s+one\b", t):
+        return 0 if count == 1 else None
+    m = _ORDINAL_RE.search(t)
+    if not m:
+        return None
+    the, word, noun = m.group(1), m.group(2).lower(), (m.group(3) or "").lower()
+    at_end = m.end() >= len(t) - 1
+    if not (the or noun in _ORDINAL_NOUNS or (at_end and not noun)):
+        return None   # 'first time buyer', 'second floor', …
+    idx = count - 1 if word == "last" else _ORDINAL_INDEX.get(word)
+    return idx if idx is not None and idx < count else None
 
 
 def _record_catalog_interest(ctx, cards, kind="shown"):
@@ -1805,6 +1893,53 @@ class SuggestFromCatalogTool(Tool):
                 else:
                     exclude_args.pop(_ak)
 
+        # ── Context binding: the bot just ASKED a narrowing question ─────────
+        # A short reply answers THAT question, even typo'd ("eldco" → Eldeco)
+        # or numeric shorthand ("3" → "3 BHK"). Binds only when the field is
+        # still unanswered and exactly one option plausibly matches.
+        _conv0 = getattr(ctx, "conversation", None)
+        _pending_key = (_load_catalog_narrow(_conv0) or {}).get("key")
+        _short_reply = (_msg or "").strip()
+        if (_pending_key and _pending_key in by_key
+                and _pending_key not in filters
+                and 0 < len(_short_reply) <= 25):
+            _pf = by_key[_pending_key]
+            if _pf.type == "choice" and _pf.options:
+                _cands = _fuzzy_option_candidates(_short_reply, _pf.options)
+                if len(_cands) == 1:
+                    filters[_pending_key] = _cands[0]
+
+        # ── Deictic references to the cards on screen ─────────────────────────
+        # "the second one" / "2nd option" / (single card) "that one" → detail
+        # mode for that shown SKU. The pagination stash records shown SKUs in
+        # display order, which is exactly the order the visitor is pointing at.
+        if not str(args.get("item") or "").strip():
+            _shown = (_load_catalog_shown(_conv0) or {}).get("skus") or []
+            _oi = _ordinal_reference(_msg, len(_shown))
+            if _oi is not None:
+                args = {**args, "item": str(_shown[_oi])}
+
+        # ── Fuzzy value snap: typo'd choice values ────────────────────────────
+        # An incoming choice value that matches NO option but sits one edit
+        # from exactly ONE ("noda" → Noida) snaps to it. Reported back so the
+        # model can voice the interpretation and the visitor can object.
+        snapped: Dict[str, list] = {}
+        for _k, _v in list(filters.items()):
+            _f = by_key.get(_k)
+            if _f is None or _f.type != "choice" or not _f.options:
+                continue
+            _sv = str(_v)
+            _svn = _norm_token(_sv)
+            if len(_svn) < 3 or " or " in _sv.lower():
+                continue
+            _w = _choice_wants(_sv)
+            if any(_choice_match(x, o) for x in _w for o in _f.options):
+                continue   # matches already — nothing to fix
+            _c = [str(o) for o in _f.options if _edit1(_svn, _norm_token(o))]
+            if len(_c) == 1:
+                snapped[_k] = [_sv, _c[0]]
+                filters[_k] = _c[0]
+
         # ── Conversation memory ──────────────────────────────────────────────
         # Carry filters gathered earlier this conversation so a small model that
         # re-sends only the newest answer keeps the earlier ones ("3 BHK in
@@ -1863,6 +1998,26 @@ class SuggestFromCatalogTool(Tool):
                 _merge_or(exclude_args[_ek], _ev)
                 if _ek in exclude_args else _ev
             )
+
+        # ── Corrections: "i meant gurgaon", "gurgaon actually", "*gurgaon" ──
+        # Replace the REMEMBERED value for that field. Without this the
+        # correction is silently ignored whenever the model doesn't re-send
+        # the filter: the auto-filter scan skips keys that already hold a
+        # value. Affirmed values (exclusion-lifting, never narrowing) and
+        # negated values are excluded from correction.
+        if re.search(r"^\s*\*\s*\w|\bi\s+mean[t]?\b|\bactually\b|\bmake\s+(?:it|that)\b",
+                     _msg, re.IGNORECASE):
+            _excl_toks = {w for v in exclude_args.values()
+                          for w in _choice_wants(str(v))}
+            _aff_toks = {w for v in affirmed.values()
+                         for w in _choice_wants(str(v))}
+            for _ck, _cv in _vocab_hits(_msg, fields).items():
+                _cn = _norm_token(_cv)
+                if _cn in _excl_toks or _cn in _aff_toks:
+                    continue
+                if _norm_token(str(filters.get(_ck, ""))) != _cn:
+                    filters[_ck] = _cv
+                    incoming_keys.add(_ck)
 
         # Honor a category the visitor NAMED even if the model forgot to pass it
         # as a filter (e.g. "I'm looking for plots" → Property Type = "Plot").
@@ -2448,10 +2603,13 @@ class SuggestFromCatalogTool(Tool):
                 for k, (_, w) in sorted(excl_applied.items())
             )
         _shown_mem = {} if reset else _load_catalog_shown(conv)
-        seen_skus = (
-            set(_shown_mem.get("skus") or [])
-            if _shown_mem.get("sig") == page_sig else set()
+        # Ordered list (display order — deixis like "the second one" indexes
+        # into it); the set is just the fast skip-lookup for pagination.
+        seen_ordered = (
+            list(_shown_mem.get("skus") or [])
+            if _shown_mem.get("sig") == page_sig else []
         )
+        seen_skus = set(seen_ordered)
         pagination_exhausted = False
         if show_cards and seen_skus:
             fresh = [i for i in to_show if i.sku not in seen_skus]
@@ -2460,6 +2618,7 @@ class SuggestFromCatalogTool(Tool):
             else:
                 pagination_exhausted = True
                 seen_skus = set()   # reset so the carousel can restart
+                seen_ordered = []
 
         cards = [_card(i) for i in to_show[:max_cards]] if show_cards else []
 
@@ -2820,6 +2979,16 @@ class SuggestFromCatalogTool(Tool):
                     "matches their budget."
                 )
 
+        # Typo'd values we snapped to the closest catalog option: say so, so
+        # the visitor can object if we guessed wrong.
+        if snapped:
+            notes = "; ".join(f"'{a}' as {b}" for a, b in snapped.values())
+            guidance += (
+                f" NOTE: interpreted {notes} (closest catalog value). Mention "
+                "the corrected value naturally in your reply so the visitor "
+                "can correct you if that's not what they meant."
+            )
+
         # Exclusions active: keep the model's wording honest.
         if excl_applied:
             enames = ", ".join(
@@ -2892,9 +3061,12 @@ class SuggestFromCatalogTool(Tool):
             # set (or exhaustion, handled above) starts a fresh cycle.
             try:
                 if cards:
+                    # DISPLAY order, earlier batches first — "the second one"
+                    # must index into what the visitor actually saw, so this
+                    # list is never sorted.
+                    _new = [c["sku"] for c in cards if c["sku"] not in seen_skus]
                     await sync_to_async(_save_catalog_shown)(
-                        conv, page_sig,
-                        sorted(seen_skus | {c["sku"] for c in cards}),
+                        conv, page_sig, seen_ordered + _new,
                     )
             except Exception:
                 logger.warning("suggest_from_catalog: could not persist shown skus",
@@ -2931,5 +3103,8 @@ class SuggestFromCatalogTool(Tool):
             **({"disabled_filters": disabled_filters} if disabled_filters else {}),
             **({"not_covered": oov_fields} if oov_fields else {}),
             **({"valid_alternatives": alternatives} if alternatives else {}),
+            **({"interpreted": {k: {"given": a, "used": b}
+                                for k, (a, b) in snapped.items()}}
+               if snapped else {}),
             "guidance": guidance,
         })

@@ -1089,6 +1089,13 @@ class IntentDetectorTests(TestCase):
         seen = set(self.skus(r1)) | set(self.skus(r2))
         self.assertEqual(seen, {"n1", "n2"})   # stayed inside noida plots
 
+    def test_wildcard_survives_common_typos(self):
+        from apps.chatbots.tools.builtin import _WILDCARD_INTENT_RE
+        for msg in ("show me everthing", "evrything you have",
+                    "show me everything"):
+            self.assertTrue(_WILDCARD_INTENT_RE.search(msg), msg)
+        self.assertFalse(_WILDCARD_INTENT_RE.search("any plots in noida"))
+
     def test_wildcard_intent_forces_reset(self):
         conv = Conversation.objects.create(chatbot=self.bot)
         self.run_tool({"filters": {"city": "Gurgaon"}}, conv=conv,
@@ -1184,6 +1191,176 @@ class DeadEndAlternativesTests(TestCase):
                                   msg="no want flats in thane")
         self.assertEqual([i["sku"] for i in result["items"]], ["th1"])
         self.assertEqual(result["total_matches"], 1)
+
+
+class ContextBindingTests(TestCase):
+    """Tier-2 short-reply handling: a reply to the bot's own narrowing
+    question binds to THAT field (typo-tolerant, numeric shorthand), and
+    typo'd choice values snap to the unique close option."""
+
+    @classmethod
+    def setUpTestData(cls):
+        User = get_user_model()
+        cls.owner = User.objects.create_user(email="bind@example.com", password="x")
+        cls.bot = Chatbot.objects.create(user=cls.owner, name="Bot")
+        cls.catalog = Catalog.objects.create(
+            user=cls.owner, name="Projects",
+            card_slots={"image": None, "title": "name", "subtitle": "city",
+                        "price": None, "chip1": "bhk", "chip2": "developer",
+                        "chip3": None, "link": None},
+        )
+        fields = [
+            ("name", "Name", "text", [], False),
+            ("city", "City", "choice", ["Noida", "Gurugram"], True),
+            ("developer", "Developer", "choice", ["Eldeco", "ATS", "DLF"], True),
+            ("bhk", "BHK", "choice", ["2 BHK", "3 BHK", "3.5 BHK"], True),
+        ]
+        for order, (key, name, ftype, options, filterable) in enumerate(fields):
+            CatalogField.objects.create(
+                catalog=cls.catalog, key=key, name=name, type=ftype,
+                options=options, filterable=filterable, order=order,
+            )
+        data = [("e1", "Eldeco One", "Noida", "Eldeco", "3 BHK"),
+                ("e2", "Eldeco Half", "Noida", "Eldeco", "3.5 BHK"),
+                ("a1", "ATS One", "Noida", "ATS", "3 BHK"),
+                ("d1", "DLF One", "Gurugram", "DLF", "2 BHK")]
+        for sku, name, city, dev, bhk in data:
+            CatalogItem.objects.create(
+                catalog=cls.catalog, sku=sku, active=True,
+                values={"name": name, "city": [city],
+                        "developer": [dev], "bhk": [bhk]},
+            )
+
+    def run_tool(self, args, msg="", conv=None):
+        tool = SuggestFromCatalogTool(config={
+            "catalog_id": str(self.catalog.id), "max_cards": 6,
+        })
+        ctx = ToolContext(chatbot=self.bot, channel="widget",
+                          conversation=conv, user_message=msg)
+        return async_to_sync(tool.execute)(args, ctx)
+
+    def _conv_with_pending(self, key):
+        from apps.chatbots.tools.builtin import _save_catalog_narrow
+        conv = Conversation.objects.create(chatbot=self.bot)
+        _save_catalog_narrow(conv, "", key)
+        return conv
+
+    def skus(self, result):
+        return sorted(i["sku"] for i in result["items"])
+
+    # ── candidate matching semantics ─────────────────────────────────────────
+
+    def test_fuzzy_candidates(self):
+        from apps.chatbots.tools.builtin import _fuzzy_option_candidates as fc
+        devs = ["Eldeco", "ATS", "DLF"]
+        bhks = ["2 BHK", "3 BHK", "3.5 BHK"]
+        self.assertEqual(fc("eldco", devs), ["Eldeco"])     # one-edit typo
+        self.assertEqual(fc("eld", devs), ["Eldeco"])       # prefix ≥3 chars
+        self.assertEqual(fc("ats", devs), ["ATS"])          # exact
+        self.assertEqual(fc("3", bhks), ["3 BHK"])          # digit boundary:
+        self.assertEqual(fc("35", bhks), ["3.5 BHK"])       #   3 ≠ 3.5
+        self.assertEqual(fc("2", bhks), ["2 BHK"])
+        self.assertEqual(fc("xyz", devs), [])               # nonsense: nothing
+        self.assertEqual(fc("a", devs), [])                 # 1 letter: too loose
+
+    # ── binding to the pending question ─────────────────────────────────────
+
+    def test_typo_reply_binds_to_asked_field(self):
+        conv = self._conv_with_pending("developer")
+        r = self.run_tool({}, msg="eldco", conv=conv)
+        self.assertEqual(self.skus(r), ["e1", "e2"])        # Eldeco only
+
+    def test_numeric_shorthand_binds_with_boundary(self):
+        conv = self._conv_with_pending("bhk")
+        r = self.run_tool({}, msg="3", conv=conv)
+        self.assertEqual(self.skus(r), ["a1", "e1"])        # 3 BHK, not 3.5
+
+    def test_no_pending_question_no_binding(self):
+        conv = Conversation.objects.create(chatbot=self.bot)
+        r = self.run_tool({}, msg="eldco", conv=conv)
+        self.assertEqual(r["total_matches"], 4)             # safe no-op
+
+    def test_model_answer_wins_over_binding(self):
+        # The model already mapped the reply — binding must not override.
+        conv = self._conv_with_pending("developer")
+        r = self.run_tool({"developer": "ATS"}, msg="ats please", conv=conv)
+        self.assertEqual(self.skus(r), ["a1"])
+
+    # ── fuzzy value snap ─────────────────────────────────────────────────────
+
+    def test_typo_value_snaps_to_unique_option(self):
+        r = self.run_tool({"city": "noda"}, msg="plots in noda")
+        self.assertEqual(self.skus(r), ["a1", "e1", "e2"])  # Noida items
+        self.assertEqual(r["interpreted"]["city"],
+                         {"given": "noda", "used": "Noida"})
+        self.assertIn("interpreted 'noda' as Noida", r["guidance"])
+
+    def test_matching_value_never_snapped(self):
+        r = self.run_tool({"developer": "eldeco"}, msg="")
+        self.assertNotIn("interpreted", r)
+        self.assertEqual(self.skus(r), ["e1", "e2"])
+
+    # ── ordinal references to shown cards ────────────────────────────────────
+
+    def test_ordinal_reference_parsing(self):
+        from apps.chatbots.tools.builtin import _ordinal_reference as ref
+        self.assertEqual(ref("tell me more about the second one", 5), 1)
+        self.assertEqual(ref("the first", 5), 0)
+        self.assertEqual(ref("2nd option", 5), 1)
+        self.assertEqual(ref("last one", 5), 4)
+        self.assertEqual(ref("that one", 1), 0)
+        self.assertIsNone(ref("that one", 5))              # ambiguous
+        self.assertIsNone(ref("im a first time buyer", 5)) # prose
+        self.assertIsNone(ref("second floor apartments", 5))
+        self.assertIsNone(ref("the fourth one", 3))        # out of range
+        self.assertIsNone(ref("the second one", 0))        # nothing shown
+
+    def test_ordinal_opens_detail_of_shown_card(self):
+        from apps.chatbots.tools.builtin import _save_catalog_shown
+        conv = Conversation.objects.create(chatbot=self.bot)
+        tool = SuggestFromCatalogTool(config={
+            "catalog_id": str(self.catalog.id), "max_cards": 6,
+        })
+        c1 = ToolContext(chatbot=self.bot, channel="widget", conversation=conv,
+                         user_message="show me noida options")
+        r1 = async_to_sync(tool.execute)({"city": "Noida"}, c1)
+        shown = [i["sku"] for i in r1["items"]]
+        self.assertGreaterEqual(len(shown), 2)
+        c2 = ToolContext(chatbot=self.bot, channel="widget", conversation=conv,
+                         user_message="tell me more about the second one")
+        r2 = async_to_sync(tool.execute)({}, c2)
+        self.assertEqual(r2.get("mode"), "detail")
+        self.assertEqual(r2["item"]["sku"], shown[1])
+
+    # ── corrections ──────────────────────────────────────────────────────────
+
+    def test_correction_replaces_remembered_value(self):
+        conv = Conversation.objects.create(chatbot=self.bot)
+        self.run_tool({"city": "Noida"}, msg="options in noida", conv=conv)
+        # Model sends nothing — the correction detector must rebind city.
+        r = self.run_tool({}, msg="i meant gurugram", conv=conv)
+        self.assertEqual(self.skus(r), ["d1"])
+        r2 = self.run_tool({}, msg="*noida", conv=conv)     # chat-typo style
+        self.assertEqual(sorted(self.skus(r2)), ["a1", "e1", "e2"])
+
+    def test_correction_never_narrows_on_affirmation(self):
+        # "actually noida is fine" lifts a rejection — it must NOT become a
+        # positive city filter via the correction path.
+        conv = Conversation.objects.create(chatbot=self.bot)
+        self.run_tool({"exclude_city": "Noida"}, msg="not noida", conv=conv)
+        r = self.run_tool({}, msg="actually noida is fine", conv=conv)
+        self.assertEqual(r["total_matches"], 4)             # all items back
+
+    def test_unambiguous_typo_snaps_even_on_bhk(self):
+        # '3bh' is one edit from '3 BHK' only (two from '3.5 BHK') → snaps.
+        r = self.run_tool({"bhk": "3bh"}, msg="")
+        self.assertEqual(r["interpreted"]["bhk"]["used"], "3 BHK")
+
+    def test_ambiguous_typo_not_snapped(self):
+        # 'bhk' is one edit from BOTH '2 BHK' and '3 BHK' → ambiguous, leave
+        # it alone (the unknown-value honesty path handles it instead).
+        r = self.run_tool({"bhk": "bhk"}, msg="")
+        self.assertNotIn("interpreted", r)
 
 
 class ExclusionMemoryTests(TestCase):

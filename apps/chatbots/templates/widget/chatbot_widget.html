@@ -31,8 +31,13 @@
     })();
   </script>
 
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+
   <style>
     :root {
+      --font: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       --primary: {{ config.primary_color|default:"#6366f1" }};
       --primary-soft: {{ config.primary_color|default:"#818cf8" }};
       --accent: {{ config.secondary_color|default:"#4f46e5" }};
@@ -69,14 +74,15 @@
     }
 
     :root[data-theme="dark"] {
-      --bg: #020617;
-      --bg-elevated: #020617;
-      --surface: #020617;
-      --surface-alt: #0f172a;
-      --border: #1f2937;
-      --text: #e5e7eb;
-      --muted: #9ca3af;
-      --bot-bubble: #111827;
+      /* Slate ladder with real elevation steps — softer than flat near-black. */
+      --bg: #0b1220;
+      --bg-elevated: #0d1526;
+      --surface: #111a2e;
+      --surface-alt: #1a2540;
+      --border: #263352;
+      --text: #e6eaf2;
+      --muted: #8b96ab;
+      --bot-bubble: #182238;
     }
 
     * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -87,7 +93,10 @@
     html, body { height: 100%; overflow: hidden; background: transparent; }
 
     body {
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-family: var(--font);
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+      text-rendering: optimizeLegibility;
       /* Transparent so the iframe shows ONLY the card. A filled body painted a
          full-size light box behind the card during the open animation (card
          fades in from opacity 0), which read as a big white flash. */
@@ -118,6 +127,7 @@
     .chat-card {
       width: 100%;
       height: 100%;
+      position: relative;   /* anchor for the "New message" pill */
       background: var(--surface);
       /* Match the iframe's corner radius (set in widget.js) so the filled card
          and the iframe round together — no transparent corner slivers. */
@@ -137,20 +147,13 @@
       overflow: hidden;
     }
 
+    /* Subtle static sheen — premium depth without the distracting pulse. */
     .header::before {
       content: '';
       position: absolute;
-      top: -50%;
-      right: -50%;
-      width: 200%;
-      height: 200%;
-      background: radial-gradient(circle, rgba(255,255,255,0.12) 0%, transparent 70%);
-      animation: pulse 8s ease-in-out infinite;
-    }
-
-    @keyframes pulse {
-      0%, 100% { transform: scale(1); opacity: 0.5; }
-      50% { transform: scale(1.05); opacity: 0.9; }
+      inset: 0;
+      background: linear-gradient(180deg, rgba(255,255,255,0.10) 0%, transparent 55%);
+      pointer-events: none;
     }
 
     .avatar-wrapper {
@@ -160,20 +163,25 @@
     }
 
     .avatar {
-      width: 48px;
-      height: 48px;
+      width: 46px;
+      height: 46px;
       border-radius: 50%;
-      background: linear-gradient(135deg, #fbbf24 0%, #f97316 100%);
+      /* Same treatment as the in-thread .message-avatar so the two icons
+         match; a white ring separates it from the header gradient behind. */
+      background: linear-gradient(135deg,
+        color-mix(in srgb, var(--primary) 82%, #fff) 0%,
+        color-mix(in srgb, var(--accent) 78%, #000) 100%);
       display: flex;
       align-items: center;
       justify-content: center;
-      font-size: 22px;
+      font-size: 20px;
       font-weight: 700;
-      color: #fefce8;
+      color: #ffffff;
       overflow: hidden;
       box-shadow: 0 4px 12px rgba(0,0,0,0.18);
-      border: 3px solid rgba(255,255,255,0.5);
+      border: 2px solid rgba(255,255,255,0.85);
     }
+
 
     .avatar img {
       width: 100%;
@@ -184,11 +192,12 @@
     .header-text { flex: 1; z-index: 1; }
 
     .header-name {
-      font-size: 18px;
+      font-size: 17px;
       font-weight: 700;
       line-height: 1.2;
       letter-spacing: -0.02em;
     }
+
 
     .header-actions {
       display: flex;
@@ -249,48 +258,102 @@
       background: var(--bg-elevated);
       padding: 20px;
       overflow-y: auto;
+      overflow-x: hidden;   /* only the card rail scrolls horizontally */
       display: flex;
       flex-direction: column;
       gap: 16px;
-      scroll-behavior: smooth;
-      scrollbar-width: thin;
-      scrollbar-color: #cbd5e1 transparent;
+      /* No CSS smooth scrolling — per-frame streaming scrolls rubber-band with
+         it. Discrete events use scrollTo({behavior:'smooth'}) from JS instead. */
+      /* Native scrollbar hidden entirely — a custom OVERLAY thumb (painted by
+         JS over the content, .scroll-thumb below) replaces it: zero gutter,
+         ghost auto-hide, draggable. */
+      scrollbar-width: none;
+    }
+
+    /* Custom overlay scrollbar thumb — floats over the thread's right edge. */
+    .scroll-thumb {
+      position: absolute;
+      right: 3px;
+      width: 5px;
+      border-radius: 999px;
+      background: color-mix(in srgb, var(--muted) 55%, transparent);
+      opacity: 0;
+      transition: opacity 0.25s ease, background 0.15s ease;
+      z-index: 6;
+      cursor: default;
+    }
+
+    .scroll-thumb.visible { opacity: 1; }
+
+    .scroll-thumb:hover,
+    .scroll-thumb.dragging {
+      background: color-mix(in srgb, var(--muted) 80%, transparent);
     }
     /* Children of the scrolling column must never be flex-squashed. Items
        with overflow != visible (e.g. the card carousel) lose their automatic
        min-height and collapse to ~0px once the thread overflows. */
     .messages > * { flex-shrink: 0; }
 
-    .messages::-webkit-scrollbar { width: 6px; }
-    .messages::-webkit-scrollbar-track { background: transparent; }
-    .messages::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 10px; }
-    .messages::-webkit-scrollbar-thumb:hover { background: #94a3b8; }
+    .messages::-webkit-scrollbar { display: none; }
 
 
     .message-row {
       display: flex;
       align-items: flex-end;
       gap: 10px;
-      animation: messageSlide 0.25s ease-out;
     }
 
-    @keyframes messageSlide {
-      from { opacity: 0; transform: translateY(10px); }
-      to { opacity: 1; transform: translateY(0); }
+    /* Distinct spring entrances: bot rises from the left, the user's own
+       message pops from the right with a slight overshoot. */
+    .message-row.bot {
+      animation: msgInBot 0.34s cubic-bezier(0.21, 1.02, 0.55, 1) both;
+      transform-origin: bottom left;
     }
 
-    .message-row.user { justify-content: flex-end; }
+    .message-row.user {
+      justify-content: flex-end;
+      animation: msgInUser 0.3s cubic-bezier(0.34, 1.45, 0.64, 1) both;
+      transform-origin: bottom right;
+    }
+
+    @keyframes msgInBot {
+      from { opacity: 0; transform: translateY(8px) scale(0.97); }
+      to   { opacity: 1; transform: translateY(0) scale(1); }
+    }
+
+    @keyframes msgInUser {
+      from { opacity: 0; transform: translateY(10px) scale(0.94); }
+      to   { opacity: 1; transform: translateY(0) scale(1); }
+    }
 
     /* ── Timestamp + read receipt ─────────────────────────────────── */
+    /* Hidden by default; hovering the message (or the meta itself) reveals it.
+       Keeps the thread clean without losing the information. */
     .message-meta {
       display: flex;
       align-items: center;
       gap: 4px;
       font-size: 10px;
       color: var(--muted);
-      margin-top: 3px;
-      animation: fadeIn 0.3s ease-out;
+      margin-top: -10px;
+      opacity: 0;
+      transition: opacity 0.18s ease;
     }
+
+    .message-row:hover + .message-meta,
+    .message-row:hover + .rating-row + .message-meta,
+    .message-meta:hover {
+      opacity: 1;
+    }
+
+    /* Touch devices have no hover — keep meta always visible there. */
+    @media (hover: none) {
+      .message-meta { opacity: 1; margin-top: 0; }
+    }
+
+    /* Read receipt colour states: grey when sent, brand when read. */
+    .read-tick { color: #94a3b8; }
+    .read-tick.read { color: var(--primary); }
 
     .message-row.user .message-meta {
       justify-content: flex-end;
@@ -529,6 +592,55 @@
 
     .retry-btn svg { display: block; }
 
+    /* ── Streaming caret: blinking bar at the live tip of the reply ── */
+    .stream-caret {
+      display: inline-block;
+      width: 2px;
+      height: 1em;
+      margin-left: 2px;
+      vertical-align: text-bottom;
+      background: var(--primary);
+      border-radius: 1px;
+      animation: caretBlink 0.9s steps(2, start) infinite;
+    }
+
+    @keyframes caretBlink {
+      to { visibility: hidden; }
+    }
+
+    /* ── "New message" pill: appears when content lands while the visitor
+       has scrolled up; click returns to the bottom. ── */
+    .new-msg-pill {
+      position: absolute;
+      left: 50%;
+      transform: translateX(-50%) translateY(8px);
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 7px 14px;
+      border: none;
+      border-radius: 999px;
+      background: linear-gradient(135deg, var(--primary) 0%, var(--accent) 100%);
+      color: #fff;
+      font-size: 12px;
+      font-weight: 600;
+      font-family: inherit;
+      cursor: pointer;
+      box-shadow: var(--glow-primary-strong);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.22s ease, transform 0.22s cubic-bezier(0.34,1.45,0.64,1);
+      z-index: 5;
+    }
+
+    .new-msg-pill.show {
+      opacity: 1;
+      pointer-events: auto;
+      transform: translateX(-50%) translateY(0);
+    }
+
+    .new-msg-pill svg { display: block; }
+
     .typing-dots {
       display: flex;
       gap: 4px;
@@ -589,7 +701,7 @@
       display: flex;
       flex-wrap: wrap;
       gap: 8px;
-      margin: 8px 0 0 54px;
+      margin: 8px 0 0 42px;   /* aligned with bot bubbles (avatar 32 + gap 10) */
       animation: fadeIn 0.35s ease-out 0.25s both;
     }
 
@@ -658,64 +770,68 @@
       box-shadow: 0 4px 12px var(--primary-a20);
     }
 
-    /* ── Message rating ─────────────────────────────────────────────────── */
+    /* ── Message rating ─────────────────────────────────────────────────
+       Quiet by default: small ghost icons that only surface on hover of the
+       message (always visible on touch), instead of a labelled row under
+       every reply. Once rated, the thank-you note stays visible. */
     .rating-row {
       display: flex;
       align-items: center;
-      gap: 6px;
-      margin: 6px 0 0 42px;
+      gap: 4px;
+      margin: 2px 0 0 42px;
       opacity: 0;
-      transform: translateY(4px);
-      transition: opacity 0.25s ease, transform 0.25s ease;
-      height: 0;
-      overflow: hidden;
+      transform: translateY(2px);
+      transition: opacity 0.2s ease, transform 0.2s ease;
+      min-height: 24px;
     }
 
-    .rating-row.visible {
+    .rating-row.visible:hover,
+    .message-row.bot:hover + .rating-row.visible,
+    .rating-row.visible.rated {
       opacity: 1;
       transform: translateY(0);
-      height: auto;
-      overflow: visible;
     }
 
-    .rating-label {
-      font-size: 11px;
-      color: var(--muted);
-      font-weight: 500;
-      white-space: nowrap;
+    /* Touch devices: no hover — keep them visible (but still subtle). */
+    @media (hover: none) {
+      .rating-row.visible { opacity: 0.75; transform: none; }
     }
+
+    .rating-label { display: none; }
 
     .rating-btn {
       background: none;
-      border: 1.5px solid var(--border);
-      border-radius: 999px;
-      width: 30px;
-      height: 30px;
+      border: none;
+      border-radius: 8px;
+      width: 26px;
+      height: 26px;
       display: flex;
       align-items: center;
       justify-content: center;
       cursor: pointer;
-      font-size: 14px;
-      transition: border-color 0.18s ease, background 0.18s ease, transform 0.18s ease;
+      color: var(--muted);
+      transition: color 0.15s ease, background 0.15s ease, transform 0.15s ease;
       flex-shrink: 0;
       line-height: 1;
       padding: 0;
     }
 
+    .rating-btn svg { display: block; }
+
     .rating-btn:hover {
-      border-color: var(--primary-soft);
-      background: var(--primary-a08);
-      transform: scale(1.1);
+      color: var(--primary);
+      background: var(--primary-a10);
+      transform: scale(1.08);
     }
 
     .rating-btn.selected-up {
+      color: #22c55e;
       background: rgba(34,197,94,0.12);
-      border-color: #22c55e;
     }
 
     .rating-btn.selected-down {
+      color: #ef4444;
       background: rgba(239,68,68,0.1);
-      border-color: #ef4444;
     }
 
     .rating-btn.dimmed {
@@ -808,15 +924,17 @@
       height: 32px;
       border-radius: 50%;
       overflow: hidden;
-      background: linear-gradient(135deg, #fbbf24 0%, #f97316 100%);
+      background: linear-gradient(135deg,
+        color-mix(in srgb, var(--primary) 82%, #fff) 0%,
+        color-mix(in srgb, var(--accent) 78%, #000) 100%);
       display: flex;
       align-items: center;
       justify-content: center;
-      font-size: 16px;
+      font-size: 15px;
       font-weight: 700;
-      color: #fefce8;
+      color: #ffffff;
       flex-shrink: 0;
-      box-shadow: 0 2px 8px rgba(0,0,0,0.18);
+      box-shadow: 0 2px 8px rgba(0,0,0,0.14);
     }
 
     .message-avatar img {
@@ -847,7 +965,7 @@
       background: #ffffff;
       box-shadow: 0 0 0 3px var(--primary-a16);
     }
-    :root[data-theme="dark"] .input-inner:focus-within { background: #020617; }
+    :root[data-theme="dark"] .input-inner:focus-within { background: #0d1526; }
 
     .input {
       border: none;
@@ -898,6 +1016,17 @@
       opacity: 0.5;
       cursor: not-allowed;
       box-shadow: none;
+    }
+
+    /* Micro-feedback: quick pop when a message is fired. */
+    .send-btn.sent-pop {
+      animation: sendPop 0.3s cubic-bezier(0.34, 1.56, 0.64, 1);
+    }
+
+    @keyframes sendPop {
+      0% { transform: scale(1); }
+      40% { transform: scale(0.85); }
+      100% { transform: scale(1); }
     }
 
     .branding {
@@ -953,8 +1082,8 @@
     }
     /* Accessibility: no entrance motion for visitors who opted out. */
     @media (prefers-reduced-motion: reduce) {
-      .kylo-card, .kylo-lead-form, .kylo-lead-form > *, .kylo-slots,
-      .kylo-lead-form__done, .quick-replies, .quick-reply {
+      .kylo-card, .kylo-carousel, .kylo-lead-form, .kylo-lead-form > *,
+      .kylo-slots, .kylo-lead-form__done, .quick-replies, .quick-reply {
         animation: none !important;
       }
     }
@@ -1065,8 +1194,15 @@
     /* ── Inline catalog card carousel (suggest_from_catalog skill) ──────
        Fixed card anatomy: image / title / subtitle / price / chips / link.
        Horizontal scroll-snap carousel; theme tokens like the lead form. */
-    /* Carousel shell: hosts the rail + desktop nav arrows + edge fades. */
-    .kylo-carousel { position: relative; flex: none; margin: 10px 0 6px; }
+    /* Carousel shell: hosts the rail + desktop nav arrows + edge fades.
+       Enters as one soft unit (fade + rise) while the cards inside stagger,
+       so it never slams into the thread after the streamed text. */
+    .kylo-carousel {
+      position: relative; flex: none; margin: 10px 0 6px;
+      /* Pure fade — the height-reveal wrapper supplies the motion, so a
+         translate here would double up and wobble inside the clip. */
+      animation: fadeIn .45s ease .08s both;
+    }
     .kylo-cards {
       display: flex; gap: 10px;
       flex: none;               /* belt & braces vs. flex squash (see .messages > *) */
@@ -1076,13 +1212,21 @@
       scrollbar-width: none;
     }
     .kylo-cards::-webkit-scrollbar { display: none; }
-    /* Desktop (fine pointer): a slim scrollbar is an honest affordance. */
+    /* Desktop (fine pointer): ghost rail scrollbar — appears only while the
+       cursor is over the carousel, matching the thread's auto-hide bar. */
     @media (hover: hover) and (pointer: fine) {
-      .kylo-cards { scrollbar-width: thin; scrollbar-color: var(--border) transparent; }
+      .kylo-cards { cursor: grab; }
+      .kylo-cards.dragging { cursor: grabbing; }
+      .kylo-cards.dragging .kylo-card { pointer-events: none; }  /* no hover states mid-drag */
+      .kylo-cards { scrollbar-width: thin; scrollbar-color: transparent transparent; }
+      .kylo-carousel:hover .kylo-cards {
+        scrollbar-color: color-mix(in srgb, var(--muted) 40%, transparent) transparent;
+      }
       .kylo-cards::-webkit-scrollbar { display: block; height: 5px; }
       .kylo-cards::-webkit-scrollbar-track { background: transparent; }
-      .kylo-cards::-webkit-scrollbar-thumb {
-        background: var(--border); border-radius: 999px;
+      .kylo-cards::-webkit-scrollbar-thumb { background: transparent; border-radius: 999px; }
+      .kylo-carousel:hover .kylo-cards::-webkit-scrollbar-thumb {
+        background: color-mix(in srgb, var(--muted) 40%, transparent);
       }
       .kylo-cards::-webkit-scrollbar-thumb:hover { background: var(--muted); }
     }
@@ -1101,6 +1245,31 @@
     }
     .kylo-carousel.at-start::before, .kylo-carousel.at-end::after,
     .kylo-carousel.no-overflow::before, .kylo-carousel.no-overflow::after { opacity: 0; }
+    /* Until JS measures overflow (first sync), keep BOTH fades hidden — they
+       otherwise paint over the first card for a frame and read as a blink. */
+    .kylo-carousel:not(.ready)::before,
+    .kylo-carousel:not(.ready)::after { opacity: 0; }
+
+    /* ── Height reveal: the carousel GROWS open instead of landing at full
+       height in one frame (the layout snap that reads as a hard blink). ── */
+    .kylo-reveal {
+      display: grid;
+      grid-template-rows: 0fr;
+      /* Pin the single column to the container width — otherwise the track
+         sizes to the rail's full max-content width and the whole chat pane
+         grows a horizontal scrollbar. */
+      grid-template-columns: minmax(0, 1fr);
+      max-width: 100%;
+      transition: grid-template-rows 0.5s cubic-bezier(.22, .9, .26, 1);
+    }
+    .kylo-reveal.open { grid-template-rows: 1fr; }
+    .kylo-reveal > .kylo-reveal__inner { overflow: hidden; min-height: 0; min-width: 0; }
+    /* After the growth finishes, release the clip so nav arrows / card
+       shadows can overhang the box again. */
+    .kylo-reveal.done > .kylo-reveal__inner { overflow: visible; }
+    @media (prefers-reduced-motion: reduce) {
+      .kylo-reveal { transition: none; }
+    }
     /* Nav arrows: desktop-only (touch users swipe). */
     .kylo-carousel__nav {
       position: absolute; top: 50%; transform: translateY(-50%); z-index: 2;
@@ -1146,7 +1315,12 @@
     }
     .kylo-card__media img {
       width: 100%; height: 100%; object-fit: cover; display: block;
+      /* Fade in when the network delivers the image — no pop-in blink. The
+         tinted media background acts as the placeholder underneath. */
+      opacity: 0;
+      transition: opacity 0.35s ease;
     }
+    .kylo-card__media img.img-loaded { opacity: 1; }
     .kylo-card__initial {
       font-size: 30px; font-weight: 800; color: #fff; letter-spacing: -.02em;
       text-shadow: 0 1px 3px rgba(15, 23, 42, .25);
@@ -1208,7 +1382,7 @@
       .message-row.bot .message-bubble { border-bottom-left-radius: 4px; }
       .message-row.user .message-bubble { border-bottom-right-radius: 4px; }
       .message-avatar { width: 28px; height: 28px; font-size: 14px; }
-      .quick-replies { margin: 6px 0 0 38px; gap: 6px; }
+      .quick-replies { margin: 6px 0 0 36px; gap: 6px; }
       .quick-reply { padding: 7px 12px; font-size: 12px; }
       .input-wrapper { padding: 12px 12px 12px; padding-bottom: max(12px, env(safe-area-inset-bottom)); }
       .input-inner { padding: 6px 10px 6px 16px; gap: 10px; border-radius: 20px; }
@@ -1216,7 +1390,6 @@
       .send-btn { width: 36px; height: 36px; }
       .send-icon { width: 14px; height: 14px; }
       .branding { font-size: 11px; padding: 8px 0 8px; padding-bottom: max(8px, env(safe-area-inset-bottom)); }
-      .messages::-webkit-scrollbar { width: 4px; }
     }
 
     @media (max-width: 360px) {
@@ -1708,9 +1881,145 @@
         if (convId) try { localStorage.setItem(CONV_KEY, convId); } catch (e) {}
       }
 
-      /* ── Scroll ───────────────────────────────────────────────── */
-      function scroll() {
-        requestAnimationFrame(function () { msgs.scrollTop = msgs.scrollHeight; });
+      /* ── Scroll (bottom-sticky, respects the reader) ─────────────
+         Auto-scroll only while the visitor is at (or near) the bottom. If
+         they've scrolled up to re-read, new content shows a "New message"
+         pill instead of yanking them down. scroll(true) forces (used right
+         after the visitor sends — they expect to follow their own message). */
+      var stickToBottom = true;
+      var newMsgPill = null;
+
+      /* ── Custom overlay scrollbar (ghost + zero gutter) ──────────
+         Native bar is hidden; this thumb floats OVER the content, shows
+         while scrolling or hovering the thread, fades after idle, and can
+         be dragged like a real scrollbar. */
+      var scrollThumb = null;
+      var thumbFadeTimer = null;
+      var thumbDrag = null;
+
+      function ensureScrollThumb() {
+        if (scrollThumb) return scrollThumb;
+        var t = document.createElement('div');
+        t.className = 'scroll-thumb';
+        t.setAttribute('aria-hidden', 'true');
+        (document.querySelector('.chat-card') || document.body).appendChild(t);
+
+        // Draggable like a real scrollbar.
+        t.addEventListener('pointerdown', function (e) {
+          e.preventDefault();
+          thumbDrag = { y: e.clientY, top: msgs.scrollTop };
+          t.classList.add('dragging');
+          try { t.setPointerCapture(e.pointerId); } catch (err) {}
+        });
+        t.addEventListener('pointermove', function (e) {
+          if (!thumbDrag) return;
+          var trackH = msgs.clientHeight - 8;
+          var h = parseFloat(t.style.height) || 28;
+          var range = msgs.scrollHeight - msgs.clientHeight;
+          if (trackH - h <= 0 || range <= 0) return;
+          msgs.scrollTop = thumbDrag.top +
+            (e.clientY - thumbDrag.y) * range / (trackH - h);
+        });
+        function endThumbDrag() {
+          if (!thumbDrag) return;
+          thumbDrag = null;
+          t.classList.remove('dragging');
+          scheduleThumbFade();
+        }
+        t.addEventListener('pointerup', endThumbDrag);
+        t.addEventListener('pointercancel', endThumbDrag);
+
+        scrollThumb = t;
+        return t;
+      }
+
+      function updateScrollThumb() {
+        var t = ensureScrollThumb();
+        var sh = msgs.scrollHeight, ch = msgs.clientHeight;
+        if (sh <= ch + 4) { t.classList.remove('visible'); return; }
+        var trackTop = msgs.offsetTop + 4;
+        var trackH = ch - 8;
+        var h = Math.max(28, trackH * ch / sh);
+        var top = trackTop + (trackH - h) * (msgs.scrollTop / (sh - ch));
+        t.style.height = h + 'px';
+        t.style.top = top + 'px';
+      }
+
+      function showScrollThumb() {
+        updateScrollThumb();
+        var sh = msgs.scrollHeight, ch = msgs.clientHeight;
+        if (sh <= ch + 4) return;
+        ensureScrollThumb().classList.add('visible');
+        scheduleThumbFade();
+      }
+
+      function scheduleThumbFade() {
+        clearTimeout(thumbFadeTimer);
+        thumbFadeTimer = setTimeout(function () {
+          if (thumbDrag) return;                       // never hide mid-drag
+          if (scrollThumb) scrollThumb.classList.remove('visible');
+        }, 900);
+      }
+
+      msgs.addEventListener('mouseenter', showScrollThumb);
+      msgs.addEventListener('scroll', function () {
+        var nearBottom = msgs.scrollHeight - msgs.scrollTop - msgs.clientHeight < 48;
+        stickToBottom = nearBottom;
+        if (nearBottom) hideNewMsgPill();
+        showScrollThumb();
+      }, { passive: true });
+
+      function ensurePill() {
+        if (newMsgPill) return newMsgPill;
+        var p = document.createElement('button');
+        p.type = 'button';
+        p.className = 'new-msg-pill';
+        p.innerHTML =
+          '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">' +
+            '<path d="M12 5v14"/><path d="m19 12-7 7-7-7"/>' +
+          '</svg>New message';
+        p.onclick = scrollSmooth;
+        var card = document.querySelector('.chat-card') || document.body;
+        card.appendChild(p);
+        newMsgPill = p;
+        return p;
+      }
+
+      function showNewMsgPill() {
+        var p = ensurePill();
+        var card = p.parentNode;
+        // Sit just above the bottom edge of the messages viewport.
+        p.style.bottom = Math.max(8,
+          card.clientHeight - (msgs.offsetTop + msgs.clientHeight) + 14) + 'px';
+        p.classList.add('show');
+      }
+
+      function hideNewMsgPill() {
+        if (newMsgPill) newMsgPill.classList.remove('show');
+      }
+
+      function scrollSmooth() {
+        stickToBottom = true;
+        hideNewMsgPill();
+        msgs.scrollTo({ top: msgs.scrollHeight, behavior: 'smooth' });
+      }
+
+      function scroll(force) {
+        if (force) { stickToBottom = true; hideNewMsgPill(); }
+        requestAnimationFrame(function () {
+          if (stickToBottom) msgs.scrollTop = msgs.scrollHeight;
+          else showNewMsgPill();
+        });
+      }
+
+      /* Gentle variant for discrete post-stream inserts (carousel, forms):
+         glides down smoothly instead of snapping — but still respects a
+         reader who has scrolled up (they get the pill instead). */
+      function scrollGentle() {
+        requestAnimationFrame(function () {
+          if (stickToBottom) msgs.scrollTo({ top: msgs.scrollHeight, behavior: 'smooth' });
+          else showNewMsgPill();
+        });
       }
 
       /* ── Avatar element ─────────────────────────────────────────  */
@@ -1740,12 +2049,20 @@
       function attachRating(row, messageId) {
         if (!messageId) return;
 
+        var THUMB_UP_SVG =
+          '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
+            '<path d="M7 10v12"/><path d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88Z"/>' +
+          '</svg>';
+        var THUMB_DOWN_SVG =
+          '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
+            '<path d="M17 14V2"/><path d="M9 18.12 10 14H4.17a2 2 0 0 1-1.92-2.56l2.33-8A2 2 0 0 1 6.5 2H20a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2.76a2 2 0 0 0-1.79 1.11L12 22a3.13 3.13 0 0 1-3-3.88Z"/>' +
+          '</svg>';
+
         var ratingRow = document.createElement('div');
         ratingRow.className = 'rating-row';
         ratingRow.innerHTML =
-          '<span class="rating-label">Was this helpful?</span>' +
-          '<button class="rating-btn" data-r="up" title="Helpful">👍</button>' +
-          '<button class="rating-btn" data-r="down" title="Not helpful">👎</button>';
+          '<button class="rating-btn" data-r="up" title="Helpful" aria-label="Helpful">' + THUMB_UP_SVG + '</button>' +
+          '<button class="rating-btn" data-r="down" title="Not helpful" aria-label="Not helpful">' + THUMB_DOWN_SVG + '</button>';
 
         var upBtn   = ratingRow.querySelector('[data-r="up"]');
         var downBtn = ratingRow.querySelector('[data-r="down"]');
@@ -1759,13 +2076,16 @@
         }
 
         function markDone(rating) {
+          ratingRow.classList.add('rated');
           ratingRow.innerHTML =
             '<span class="rating-done">' +
-            (rating === 'up' ? '👍 Thanks for the feedback!' : '👎 Thanks, we\'ll work on it.') +
+            (rating === 'up' ? 'Thanks for the feedback!' : 'Thanks, we\'ll work on it.') +
             '</span>';
         }
 
         upBtn.onclick = function () {
+          upBtn.classList.add('selected-up');
+          ratingRow.classList.add('rated');
           submitRating('up', '');
           markDone('up');
           // Remove any open comment box
@@ -1774,7 +2094,8 @@
         };
 
         downBtn.onclick = function () {
-          // Visual: select down, dim up
+          // Visual: select down, dim up; keep the row pinned visible
+          ratingRow.classList.add('rated');
           downBtn.classList.add('selected-down');
           upBtn.classList.add('dimmed');
 
@@ -1878,12 +2199,12 @@
           var timeStr = formatTime(when ? new Date(when) : new Date());
 
           if (role === 'user') {
-            // Sent tick (single grey → double blue after bot replies)
+            // Sent tick (single grey → double brand-colored after bot replies)
             meta.innerHTML =
               '<span>' + timeStr + '</span>' +
               '<span class="read-tick" title="Sent">' +
                 '<svg width="14" height="10" viewBox="0 0 14 10" fill="none">' +
-                  '<path d="M1 5L4.5 8.5L9 3" stroke="#94a3b8" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>' +
+                  '<path d="M1 5L4.5 8.5L9 3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>' +
                 '</svg>' +
               '</span>';
             // Mark as "Read" after bot responds
@@ -1906,10 +2227,11 @@
         if (!rows.length) return;
         var lastRow = rows[rows.length - 1];
         if (lastRow && lastRow._readTickEl) {
+          lastRow._readTickEl.classList.add('read');
           lastRow._readTickEl.innerHTML =
             '<svg width="18" height="10" viewBox="0 0 18 10" fill="none">' +
-              '<path d="M1 5L4.5 8.5L9 3" stroke="#6366f1" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>' +
-              '<path d="M6 5L9.5 8.5L14 3" stroke="#6366f1" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>' +
+              '<path d="M1 5L4.5 8.5L9 3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>' +
+              '<path d="M6 5L9.5 8.5L14 3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>' +
             '</svg>';
           lastRow._readTickEl.title = 'Read';
         }
@@ -1918,6 +2240,7 @@
       /* ── Stream text character-by-character with markdown re-render ── */
       function streamText(fullText, onComplete) {
         if (!streamingState) return;
+        clearErrorRows();   // a (late) reply makes any Retry bubble stale
 
         var bubble = streamingState.bubble;
         // Clear typing dots immediately — show text right away
@@ -1934,10 +2257,12 @@
           if (!streamingState) return;  // aborted
           if (i >= fullText.length) {
             // Final render: full markdown parse when streaming is done
+            var extras = streamingState.afterReveal || [];
             renderMarkdown(bubble, fullText);
             streamingState = null;
             scroll();
             if (typeof onComplete === 'function') onComplete();
+            extras.forEach(function (x) { setTimeout(x.fn, x.delay); });
             return;
           }
 
@@ -1945,11 +2270,11 @@
           last = now;
           var end = Math.min(i + step, fullText.length);
           i = end;
-          // Throttle the markdown re-parse to ~30/s.
+          // Throttle the tail re-render to ~30/s (stable blocks parse once).
           if (now - lastRender >= 33 || end >= fullText.length) {
             lastRender = now;
             streamingState.rawText = fullText.slice(0, end);
-            renderMarkdown(bubble, streamingState.rawText);
+            renderStreamingFrame(streamingState, streamingState.rawText);
             scroll();
           }
           requestAnimationFrame(tick);
@@ -1966,8 +2291,8 @@
          from lagging far behind on long answers. textContent (not innerHTML)
          is XSS-safe and avoids per-tick reflow; the markdown parse happens once
          in finalizeStream when the buffer is fully drained. */
-      var STREAM_CPS = 35;      // typewriter speed (characters/sec) — lower = slower
-      var STREAM_MAX_LAG = 3.5; // catch-up window (s): big bursts spread over
+      var STREAM_CPS = 120;     // typewriter speed (characters/sec) — lower = slower
+      var STREAM_MAX_LAG = 1.5; // catch-up window (s): big bursts spread over
                                 // this long instead of dumping at once
 
       function balanceMarkers(text) {
@@ -1981,11 +2306,47 @@
         return t;
       }
 
-      function renderStreamMarkdown(bubble, text) {
-        // Reuse the same markdown parser as finalized messages (it escapes HTML
-        // first → XSS-safe), but balance unclosed markers so partial bold never
-        // flashes its ** markers while typing.
-        renderMarkdown(bubble, balanceMarkers(text));
+      /* ── Flicker-free streaming renderer ─────────────────────────
+         Replacing the WHOLE bubble's innerHTML 30×/s recreated every DOM node
+         per frame — visible flicker, lost text selection, layout churn. Split
+         instead at the last completed block (double newline): the STABLE part
+         is parsed once and left alone; only the small TAIL re-renders per
+         frame, with a blinking caret at the live tip. */
+      var CARET_HTML = '<span class="stream-caret"></span>';
+
+      function ensureStreamEls(state) {
+        if (state.streamWrap) return;
+        state.bubble.innerHTML = '';
+        var wrap = document.createElement('div');
+        wrap.className = 'md-content';
+        // Soft crossfade from the typing dots into the first text.
+        wrap.style.animation = 'fadeIn 0.18s ease';
+        var stable = document.createElement('div');
+        var tail = document.createElement('div');
+        wrap.appendChild(stable);
+        wrap.appendChild(tail);
+        state.bubble.appendChild(wrap);
+        state.streamWrap = wrap;
+        state.stableEl = stable;
+        state.tailEl = tail;
+        state.stableLen = 0;
+      }
+
+      function renderStreamingFrame(state, text) {
+        ensureStreamEls(state);
+        var cut = text.lastIndexOf('\n\n');
+        var stableText = cut > -1 ? text.slice(0, cut + 2) : '';
+        if (stableText.length !== state.stableLen) {
+          // A block completed — parse it once; it never re-renders again.
+          state.stableEl.innerHTML = parseMarkdown(stableText);
+          state.stableLen = stableText.length;
+        }
+        var html = parseMarkdown(balanceMarkers(text.slice(stableText.length)));
+        // Caret goes INSIDE the last paragraph so it blinks at the text tip,
+        // not on its own line below it.
+        if (/<\/p>\s*$/.test(html)) html = html.replace(/<\/p>\s*$/, CARET_HTML + '</p>');
+        else html += CARET_HTML;
+        state.tailEl.innerHTML = html;
       }
 
       function startPump() {
@@ -2005,10 +2366,10 @@
             var step = Math.max(1, Math.round(cps * dt / 1000));
             shown = Math.min(buf.length, shown + step);
             streamingState.shown = shown;
-            // Throttle the markdown re-parse to ~30/s (cheap for bounded replies).
+            // Throttle the tail re-render to ~30/s (cheap — only the tail).
             if (!streamingState._lastRender || now - streamingState._lastRender >= 33 || shown >= buf.length) {
               streamingState._lastRender = now;
-              renderStreamMarkdown(streamingState.bubble, buf.slice(0, shown));
+              renderStreamingFrame(streamingState, buf.slice(0, shown));
               scroll();
             }
           }
@@ -2016,7 +2377,11 @@
             if (streamingState.done) {
               streamingState.pumping = false;
               var cb = streamingState.onDrained; streamingState.onDrained = null;
+              var extras = streamingState.afterReveal || [];
               if (cb) cb();
+              // Rich content (cards, forms, chips) queued to appear only
+              // AFTER the text reveal fully finishes.
+              extras.forEach(function (x) { setTimeout(x.fn, x.delay); });
               return;
             }
             // Caught up; wait for more tokens — the next delta restarts the pump.
@@ -2057,11 +2422,25 @@
          the text in at once. */
       function drainThenFinalize(fullText, messageId) {
         if (!streamingState) return;
+        clearErrorRows();   // a (late) reply makes any Retry bubble stale
         streamingState.buffer = fullText || streamingState.buffer || '';
         if (streamingState.shown == null) streamingState.shown = 0;
         streamingState.done = true;
         streamingState.onDrained = function () { finalizeStream(fullText, messageId); };
         startPump();
+      }
+
+      /* ── Run fn only after the current text reveal fully finishes ──
+         If a reveal is in flight, queue on it (fires post-drain + delay);
+         otherwise fall back to a plain timeout. Keeps catalog cards, lead
+         forms and quick replies from landing mid-typewriter. */
+      function afterReveal(fn, delay) {
+        if (streamingState) {
+          (streamingState.afterReveal = streamingState.afterReveal || [])
+            .push({ fn: fn, delay: delay || 0 });
+        } else {
+          setTimeout(fn, delay || 0);
+        }
       }
 
       /* ── Finalize streaming bubble with full markdown parse ─────── */
@@ -2070,7 +2449,8 @@
         var row    = streamingState.row;
         var bubble = streamingState.bubble;
         var mid    = messageId || streamingState.messageId;
-        renderMarkdown(bubble, fullText || streamingState.rawText);
+        // Full one-time parse; also removes the streaming caret.
+        renderMarkdown(bubble, fullText || streamingState.buffer || streamingState.rawText || '');
 
         // Add timestamp for bot message now that it's finalized
         var meta = document.createElement('div');
@@ -2276,7 +2656,7 @@
         });
         msgs.appendChild(wrap);
         leadFormEl = wrap;
-        scroll();
+        scrollGentle();
       }
 
       /* ── Inline meeting slot picker (agent-triggered via book_meeting) ──
@@ -2483,7 +2863,7 @@
         }
 
         build(picker, null);
-        scroll();
+        scrollGentle();
       }
 
       /* ── Inline catalog card carousel (suggest_from_catalog) ────────────
@@ -2508,9 +2888,9 @@
         items.forEach(function (it, ci) {
           var card = document.createElement('div');
           card.className = 'kylo-card';
-          // Staggered entrance: cards rise in one after another instead of
-          // the whole carousel popping at once.
-          card.style.animationDelay = (ci * 90) + 'ms';
+          // Staggered entrance: the shell fades in first (~120ms head start),
+          // then cards rise one after another instead of popping at once.
+          card.style.animationDelay = (120 + ci * 90) + 'ms';
 
           var media = document.createElement('div');
           media.className = 'kylo-card__media';
@@ -2520,7 +2900,9 @@
             el.alt = String(it.title || '');
             el.loading = 'lazy';
             el.onerror = function () { el.remove(); paintPlaceholder(); };
+            el.onload = function () { el.classList.add('img-loaded'); };
             el.src = img;
+            if (el.complete) el.classList.add('img-loaded');   // cached hit
             media.appendChild(el);
           } else {
             paintPlaceholder();
@@ -2640,9 +3022,21 @@
           shell.classList.toggle('no-overflow', max <= 2);
           shell.classList.toggle('at-start', rail.scrollLeft <= 2);
           shell.classList.toggle('at-end', rail.scrollLeft >= max - 2);
+          shell.classList.add('ready');   // fades stay hidden until measured
         }
         rail.addEventListener('scroll', syncCarouselState, { passive: true });
         window.addEventListener('resize', syncCarouselState);
+
+        // Scroll-snap fights small wheel deltas (a single mouse notch moves
+        // ~100px, less than half a card, so proximity snap pulls it straight
+        // back — "the scroll doesn't work"). Suspend snapping during wheel /
+        // drag interactions and restore it after a beat of idle.
+        var snapTimer = null;
+        function suspendSnap() {
+          rail.style.scrollSnapType = 'none';
+          clearTimeout(snapTimer);
+          snapTimer = setTimeout(function () { rail.style.scrollSnapType = ''; }, 450);
+        }
 
         // Mouse wheel over the rail scrolls it horizontally — without this a
         // desktop mouse user has no way to reach the clipped cards.
@@ -2653,19 +3047,80 @@
           // Let vertical scrolling pass through once the rail hits its end.
           if ((d > 0 && rail.scrollLeft >= max - 1) || (d < 0 && rail.scrollLeft <= 1)) return;
           e.preventDefault();
+          suspendSnap();
           rail.scrollLeft += d;
         }, { passive: false });
 
-        msgs.appendChild(shell);
+        // Drag-to-scroll with the mouse (touch already native-scrolls). The
+        // click that ends a real drag is swallowed so cards don't open.
+        var dragState = null;
+        rail.addEventListener('pointerdown', function (e) {
+          if (e.pointerType !== 'mouse' || e.button !== 0) return;
+          dragState = { x: e.clientX, left: rail.scrollLeft, moved: false, id: e.pointerId };
+        });
+        rail.addEventListener('pointermove', function (e) {
+          if (!dragState) return;
+          var dx = e.clientX - dragState.x;
+          if (!dragState.moved) {
+            if (Math.abs(dx) < 4) return;   // dead zone: keep plain clicks
+            dragState.moved = true;
+            try { rail.setPointerCapture(dragState.id); } catch (err) {}
+            rail.classList.add('dragging');
+          }
+          suspendSnap();
+          rail.scrollLeft = dragState.left - dx;
+        });
+        function endRailDrag() {
+          if (!dragState) return;
+          if (dragState.moved) {
+            rail.classList.remove('dragging');
+            var kill = function (ev) {
+              ev.stopPropagation(); ev.preventDefault();
+              rail.removeEventListener('click', kill, true);
+            };
+            rail.addEventListener('click', kill, true);
+            setTimeout(function () { rail.removeEventListener('click', kill, true); }, 50);
+          }
+          dragState = null;
+        }
+        rail.addEventListener('pointerup', endRailDrag);
+        rail.addEventListener('pointercancel', endRailDrag);
+
+        // Insert inside a height-reveal wrapper: the block GROWS open over
+        // ~0.5s with the thread pinned to the bottom, instead of landing at
+        // full height in one frame (layout snap + competing smooth-scroll —
+        // the "blink").
+        var reveal = document.createElement('div');
+        reveal.className = 'kylo-reveal';
+        var revealInner = document.createElement('div');
+        revealInner.className = 'kylo-reveal__inner';
+        revealInner.appendChild(shell);
+        reveal.appendChild(revealInner);
+        msgs.appendChild(reveal);
+
         // Fades/arrows need layout to exist before measuring.
         requestAnimationFrame(syncCarouselState);
         setTimeout(syncCarouselState, 150);
-        // Scroll now and again after layout settles — in the compact widget
-        // the rating row can land after the first scroll, hiding the cards
-        // a viewport-height below the fold.
-        scroll();
-        setTimeout(scroll, 120);
-        setTimeout(scroll, 400);
+
+        requestAnimationFrame(function () {
+          reveal.classList.add('open');
+          if (stickToBottom) {
+            // Pin to the bottom every frame while the box grows — reads as
+            // content smoothly pushing up, never a jump.
+            var t0 = performance.now();
+            (function pin(now) {
+              msgs.scrollTop = msgs.scrollHeight;
+              if (now - t0 < 620) requestAnimationFrame(pin);
+            })(t0);
+          } else {
+            showNewMsgPill();
+          }
+        });
+
+        setTimeout(function () {
+          reveal.classList.add('done');   // release clip for arrows/shadows
+          syncCarouselState();
+        }, 560);
       }
 
       /* ── Suggested prompts (from template, shown on welcome) ──────── */
@@ -2686,9 +3141,12 @@
         container.className = 'suggested-prompts';
         container.id = 'suggested-prompts-container';
 
-        SUGGESTED_PROMPTS.forEach(function (prompt) {
+        SUGGESTED_PROMPTS.forEach(function (prompt, pi) {
           var btn = document.createElement('button');
           btn.className = 'suggested-prompt';
+          // Cascade in one by one, after the container's own fade.
+          btn.style.animation = 'kyloLeadIn .4s cubic-bezier(.22,.9,.26,1) both';
+          btn.style.animationDelay = (450 + pi * 60) + 'ms';
           btn.textContent = prompt;
           btn.onclick = function () {
             // Remove all suggested prompts once user picks one
@@ -2804,7 +3262,9 @@
          produced by a worker. Poll the status endpoint until it's ready. */
       function pollReply(taskId, attempt, onPartial) {
         attempt = attempt || 0;
-        var MAX_ATTEMPTS = 180;  // ~90s ceiling at 500ms
+        var MAX_ATTEMPTS = 120;  // ~60s ceiling at 500ms — must stay BELOW the
+                                 // 75s reply backstop so the visitor gets the
+                                 // retry UI from ONE place, not both.
         var DELAY_MS = 500;      // tighter poll → smoother live streaming
         function again() {
           return new Promise(function (resolve) {
@@ -2812,7 +3272,8 @@
           });
         }
         if (attempt > MAX_ATTEMPTS) {
-          return Promise.resolve({ response: 'Sorry, that took too long. Please try again.' });
+          // Reject → the delivery chain's catch shows the Retry bubble.
+          return Promise.reject(new Error('reply_timeout'));
         }
         return fetch(STATUS_URL + '?task_id=' + encodeURIComponent(taskId))
           .then(function (r) { return r.ok ? r.json() : null; })
@@ -2826,7 +3287,14 @@
             }
             return again();   // still pending / streaming
           })
-          .catch(function () { return again(); });
+          .catch(function (e) {
+            // Transient fetch failures keep polling; the give-up signal from
+            // a DESCENDANT poll must rethrow — re-polling on it would spawn
+            // a retry per ancestor (exponential storm, caught by the widget
+            // test harness before it ever shipped).
+            if (e && e.message === 'reply_timeout') throw e;
+            return again();
+          });
       }
 
       /* ── Agent bubble (human reply, left-aligned like the bot) ──── */
@@ -2843,7 +3311,7 @@
         var meta = document.createElement('div');
         meta.className = 'message-meta';
         meta.innerHTML =
-          '<span style="font-weight:600;color:#6366f1;">Agent</span>' +
+          '<span style="font-weight:600;color:var(--primary);">Agent</span>' +
           '<span>· ' + formatTime(new Date()) + '</span>';
         msgs.appendChild(meta);
         scroll();
@@ -3010,24 +3478,19 @@
                 streamingState.buffer = content || streamingState.buffer || '';
                 if (streamingState.shown == null) streamingState.shown = 0;
                 streamingState.done = true;
-                var _leadForm = data.lead_form || null;
-                var _slotPicker = data.slot_picker || null;
-                var _catalogCards = data.catalog_cards || null;
                 streamingState.onDrained = function () {
                   finalizeStream(content, msgId);
-                  if (_leadForm) renderLeadForm(_leadForm);
-                  if (_slotPicker) renderSlotPicker(_slotPicker);
-                  if (_catalogCards) renderCatalogCards(_catalogCards);
                 };
                 startPump();
               }
 
-              // ── Render quick-reply buttons from flow nodes ──────────
+              // Rich content waits for the FULL text reveal, then a beat of
+              // breathing room — never lands mid-typewriter.
+              if (data.lead_form) afterReveal(function () { renderLeadForm(data.lead_form); }, 260);
+              if (data.slot_picker) afterReveal(function () { renderSlotPicker(data.slot_picker); }, 260);
+              if (data.catalog_cards) afterReveal(function () { renderCatalogCards(data.catalog_cards); }, 350);
               if (data.quick_replies && data.quick_replies.length) {
-                // Small delay so the text animation finishes first
-                setTimeout(function () {
-                  showQuickReplies(data.quick_replies);
-                }, 300);
+                afterReveal(function () { showQuickReplies(data.quick_replies); }, 300);
               }
             }
           } catch (err) {
@@ -3042,6 +3505,10 @@
           wsReady = false;
           wsConnecting = false;
           ws = null;
+          // The socket died while a reply was pending. The worker still
+          // generates and SAVES the reply server-side — recover it through
+          // history polling instead of spinning until the reply timer.
+          if (sending) startPolling();
         };
       }
 
@@ -3049,8 +3516,19 @@
          A failed send keeps the user's message in the thread and offers a
          Retry button that re-dispatches the same text — without adding a
          duplicate user bubble. */
+      function clearErrorRows() {
+        // A reply (even a late one, after a timeout) makes any lingering
+        // Retry bubble stale — tapping it would double-send.
+        var stale = msgs.querySelectorAll('.error-bubble');
+        for (var i = 0; i < stale.length; i++) {
+          var r = stale[i].closest ? stale[i].closest('.message-row') : stale[i].parentNode;
+          if (r && r.parentNode) r.parentNode.removeChild(r);
+        }
+      }
+
       function addErrorRetry(originalText) {
         clearSkeleton();
+        clearErrorRows();   // at most one Retry bubble at a time
         var row = document.createElement('div');
         row.className = 'message-row bot';
         var bubble = document.createElement('div');
@@ -3085,7 +3563,12 @@
         addMsg('user', t);
         input.value = '';
         input.style.height = 'auto';
-        scroll();
+        scroll(true);   // visitor sent — always follow their own message
+
+        // Send-button pop micro-feedback.
+        send.classList.remove('sent-pop');
+        void send.offsetWidth;   // restart the animation
+        send.classList.add('sent-pop');
 
         deliver(t);
       }
@@ -3096,14 +3579,17 @@
         addMsg('bot', '', true);   // typing indicator
 
         // Safety net: if no reply (or error) frame lands, re-enable sending so a
-        // visitor is never permanently locked out by a stalled backend.
+        // visitor is never permanently locked out by a stalled backend. Offers
+        // RETRY (one tap re-sends the same text) instead of a dead-end apology.
+        // 75s > the REST poll ceiling (60s), so the poll gives up (with its own
+        // retry UI) before this backstop — this mainly guards the WS path.
         if (replyTimer) clearTimeout(replyTimer);
         replyTimer = setTimeout(function () {
           if (!sending) return;
           if (streamingState) { streamingState.row.remove(); streamingState = null; }
           setSending(false);
-          addMsg('bot', "Sorry, that took too long — please try again.");
-        }, 60000);
+          addErrorRetry(t);
+        }, 75000);
 
         // Try WS first; fall back to REST if not ready
         if (ws && wsReady) {
@@ -3140,13 +3626,14 @@
             } else if (streamingState) {
               streamingState.row.remove(); streamingState = null;
             }
-            // Inline catalog cards in the dashboard test chat too.
+            // Inline catalog cards in the dashboard test chat too — queued
+            // to appear only after the text reveal completes.
             if (data && data.catalog_cards) {
-              setTimeout(function () { renderCatalogCards(data.catalog_cards); }, 200);
+              afterReveal(function () { renderCatalogCards(data.catalog_cards); }, 350);
             }
             // Narrowing chips from AI tools (catalog options).
             if (data && data.quick_replies && data.quick_replies.length) {
-              setTimeout(function () { showQuickReplies(data.quick_replies); }, 300);
+              afterReveal(function () { showQuickReplies(data.quick_replies); }, 300);
             }
           }).catch(function () {
             setSending(false);
@@ -3211,22 +3698,19 @@
             streamingState.row.remove(); streamingState = null;
           }
 
-          // Show quick-reply buttons from flow nodes
+          // Rich content queued behind the text reveal (afterReveal), so it
+          // never lands mid-typewriter — mirrors the WebSocket path.
           if (data && data.quick_replies && data.quick_replies.length) {
-            setTimeout(function () { showQuickReplies(data.quick_replies); }, 300);
+            afterReveal(function () { showQuickReplies(data.quick_replies); }, 300);
           }
-          // Inline lead form (capture_lead) — mirror the WebSocket path so the
-          // poll/REST fallback renders it too, not only the live socket.
           if (data && data.lead_form) {
-            setTimeout(function () { renderLeadForm(data.lead_form); }, 200);
+            afterReveal(function () { renderLeadForm(data.lead_form); }, 260);
           }
-          // Inline meeting slot picker (book_meeting) — same mirroring.
           if (data && data.slot_picker) {
-            setTimeout(function () { renderSlotPicker(data.slot_picker); }, 200);
+            afterReveal(function () { renderSlotPicker(data.slot_picker); }, 260);
           }
-          // Inline catalog card carousel (suggest_from_catalog) — same mirroring.
           if (data && data.catalog_cards) {
-            setTimeout(function () { renderCatalogCards(data.catalog_cards); }, 200);
+            afterReveal(function () { renderCatalogCards(data.catalog_cards); }, 350);
           }
         }).catch(function () {
           setSending(false);
@@ -3303,14 +3787,14 @@
         if (c.header_text_color) root.style.setProperty('--header-text', c.header_text_color);
 
         if (c.theme === 'dark') {
-          root.style.setProperty('--bg', '#020617');
-          root.style.setProperty('--bg-elevated', '#020617');
-          root.style.setProperty('--surface', '#020617');
-          root.style.setProperty('--surface-alt', '#0f172a');
-          root.style.setProperty('--border', '#1f2937');
-          root.style.setProperty('--text', '#e5e7eb');
-          root.style.setProperty('--muted', '#9ca3af');
-          root.style.setProperty('--bot-bubble', '#111827');
+          root.style.setProperty('--bg', '#0b1220');
+          root.style.setProperty('--bg-elevated', '#0d1526');
+          root.style.setProperty('--surface', '#111a2e');
+          root.style.setProperty('--surface-alt', '#1a2540');
+          root.style.setProperty('--border', '#263352');
+          root.style.setProperty('--text', '#e6eaf2');
+          root.style.setProperty('--muted', '#8b96ab');
+          root.style.setProperty('--bot-bubble', '#182238');
         } else if (c.theme === 'light') {
           root.style.setProperty('--bg', '#f3f4f6');
           root.style.setProperty('--bg-elevated', '#f8fafc');
