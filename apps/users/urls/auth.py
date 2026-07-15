@@ -14,7 +14,8 @@ from apps.users.views.auth import (
     PasswordResetConfirmView,
     EmailVerificationView,
     FirstLoginCompleteView,
-    TwoFAVerifyView
+    TwoFAVerifyView,
+    ImpersonateConsumeView,
 )
 # Public invite lookup / decline (Epic 3) live with the other pre-login,
 # token-based flows even though the views are defined in views/profile.py.
@@ -46,6 +47,9 @@ urlpatterns = [
 
     # Two-Factor Authentication
     path("2fa/verify/",             TwoFAVerifyView.as_view(),           name="auth-2fa-verify"),
+
+    # Admin impersonation (token minted by the Django admin "Open in app" link)
+    path("impersonate/",            ImpersonateConsumeView.as_view(),    name="auth-impersonate"),
 
     # Team invites (Epic 3) — public lookup + decline by token
     path("invite/",                 InviteInfoView.as_view(),            name="auth-invite-info"),

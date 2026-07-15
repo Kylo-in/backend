@@ -497,3 +497,62 @@ class TwoFAVerifyView(generics.GenericAPIView):
         tokens = issue_jwt_for_user(user, response, request)
         response.data["tokens"] = tokens
         return response
+
+
+# ─── Admin impersonation ──────────────────────────────────────────────────────
+# A superuser clicks "Open in app" on the Django admin users table. The admin
+# view (apps/users/admin.py) mints a short-lived signed token and redirects to
+# FRONTEND_URL/impersonate?token=…  The frontend POSTs that token here and, if
+# valid, receives a normal JWT session for the target user (access in body,
+# refresh in the httpOnly cookie) — bypassing password/2FA on purpose.
+
+IMPERSONATION_SALT = "admin.impersonate"
+IMPERSONATION_MAX_AGE = 60  # seconds — link is consumed immediately
+
+
+class ImpersonateConsumeView(APIView):
+    """Exchange a one-time admin impersonation token for a JWT session."""
+    permission_classes = [permissions.AllowAny]
+    throttle_classes = [AnonRateThrottle]
+
+    def post(self, request):
+        from django.core import signing
+        from django.core.cache import cache
+
+        token = (request.data.get("token") or "").strip()
+        if not token:
+            return Response({"detail": "Token is required."}, status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            payload = signing.loads(
+                token, salt=IMPERSONATION_SALT, max_age=IMPERSONATION_MAX_AGE
+            )
+        except signing.SignatureExpired:
+            return Response({"detail": "Impersonation link expired."}, status=status.HTTP_400_BAD_REQUEST)
+        except signing.BadSignature:
+            return Response({"detail": "Invalid impersonation token."}, status=status.HTTP_400_BAD_REQUEST)
+
+        # Single use — burn the nonce.
+        nonce_key = f"impersonate:{payload.get('nonce')}"
+        if not cache.add(nonce_key, 1, timeout=IMPERSONATION_MAX_AGE * 2):
+            return Response({"detail": "Impersonation link already used."}, status=status.HTTP_400_BAD_REQUEST)
+
+        user = User.objects.filter(pk=payload.get("uid"), is_active=True, is_deleted=False).first()
+        if not user:
+            return Response({"detail": "User not found."}, status=status.HTTP_400_BAD_REQUEST)
+
+        logger.info(
+            "Admin impersonation: staff user id=%s logged in as user id=%s (%s)",
+            payload.get("by"), user.pk, user.email,
+        )
+
+        response = Response(
+            {
+                "user": {"email": user.email, "full_name": user.full_name},
+                "impersonated": True,
+            },
+            status=status.HTTP_200_OK,
+        )
+        tokens = issue_jwt_for_user(user, response, request)
+        response.data["tokens"] = tokens
+        return response
