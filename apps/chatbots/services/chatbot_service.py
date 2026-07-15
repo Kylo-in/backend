@@ -165,6 +165,30 @@ def _bare_contact_info(text) -> bool:
     return 10 <= len(digits) <= 15
 
 
+def _strip_self_prefix(answer: str, chatbot) -> str:
+    """Remove a leading "BotName:" speaker label from the model's reply.
+
+    Some bots' custom instructions contain scripted dialogue examples
+    ("Support Assistant: Hi!…"), which makes the model imitate the transcript
+    format and prefix every reply with its own name. The widget renders the
+    name in the bubble already, so the label is pure noise — strip it from
+    the start of the reply (repeatedly, in case it doubles up)."""
+    if not answer:
+        return answer
+    try:
+        name = re.escape(_resolve_bot_name(chatbot))
+        pattern = re.compile(rf"^\s*{name}\s*[:：—-]\s*", re.IGNORECASE)
+        out = answer
+        for _ in range(3):
+            new = pattern.sub("", out, count=1)
+            if new == out:
+                break
+            out = new
+        return out.strip() or answer
+    except Exception:
+        return answer
+
+
 _MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
 
 
@@ -359,8 +383,19 @@ def render_system_prompt(chatbot) -> str:
             base = (raw.replace("{bot_name}", bot_name)
                        .replace("{business_context}", business_context))
 
+    # Anti-speaker-label guard: bots whose custom instructions contain
+    # scripted dialogue ("BotName: Hi!…") make the model imitate that format
+    # and prefix every reply with its own name. The widget already shows the
+    # name on the bubble, so forbid the label outright (belt) — and
+    # _strip_self_prefix removes any that slip through (suspenders).
+    no_label = (
+        f"Write each reply as the message itself. NEVER prefix replies with "
+        f"your name or a speaker label such as \"{bot_name}:\" — even if "
+        f"example dialogues in these instructions are written that way."
+    )
     directive = _reply_length_directive(chatbot)
-    return f"{base}\n\n{directive}" if directive else base
+    parts = [base, no_label] + ([directive] if directive else [])
+    return "\n\n".join(parts)
 
 
 def _reply_length_directive(chatbot) -> str:
@@ -927,7 +962,7 @@ class ChatbotService:
                 )
 
             response = await _call()
-            answer = response.choices[0].message.content
+            answer = _strip_self_prefix(response.choices[0].message.content, chatbot)
             logger.info(f"[{chatbot.id}] LLM-only response generated.")
             return {
                 "answer": answer,
@@ -1148,10 +1183,10 @@ class ChatbotService:
                             if now - last_emit >= 0.10:   # throttle relay writes
                                 last_emit = now
                                 try:
-                                    on_delta("".join(parts))
+                                    on_delta(_strip_self_prefix("".join(parts), chatbot))
                                 except Exception:
                                     pass
-                    answer = "".join(parts)
+                    answer = _strip_self_prefix("".join(parts), chatbot)
                     try:
                         on_delta(answer)   # final flush so the last tokens always land
                     except Exception:
@@ -1174,7 +1209,7 @@ class ChatbotService:
                     )
 
                 response = await _call_openai()
-                answer = response.choices[0].message.content
+                answer = _strip_self_prefix(response.choices[0].message.content, chatbot)
                 usage  = response.usage
 
             llm_latency = time.perf_counter() - llm_start
@@ -1260,9 +1295,28 @@ class ChatbotService:
 
             stream = await _call_openai_stream()
 
+            # Buffer the head so a leading "BotName:" speaker label can be
+            # stripped before the first token reaches the visitor. Once the
+            # buffer is long enough to know the label is gone (or absent), we
+            # flush and stream the rest verbatim.
+            head = ""
+            flushed = False
+            name = _resolve_bot_name(chatbot)
             for event in stream:
                 if hasattr(event.choices[0].delta, "content") and event.choices[0].delta.content:
-                    yield event.choices[0].delta.content
+                    piece = event.choices[0].delta.content
+                    if flushed:
+                        yield piece
+                        continue
+                    head += piece
+                    if len(head) <= len(name) + 4:
+                        continue  # keep buffering until we can decide
+                    cleaned = _strip_self_prefix(head, chatbot)
+                    flushed = True
+                    if cleaned:
+                        yield cleaned
+            if not flushed and head:
+                yield _strip_self_prefix(head, chatbot)
 
         except Exception as e:
             logger.error(f"Streaming error for chatbot {chatbot.id}: {e}")
@@ -1540,7 +1594,7 @@ class ChatbotService:
 
         def _resp(answer):
             r = {
-                "answer": _strip_md_images(answer),
+                "answer": _strip_md_images(_strip_self_prefix(answer, chatbot)),
                 "sources": ctx.sources,
                 "handoff": ctx.handoff,
                 "lead_id": str(ctx.lead.id) if ctx.lead else None,
